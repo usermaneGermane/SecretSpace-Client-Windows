@@ -218,9 +218,12 @@ def _all_done(app, run):
                      "until you update")
         kind = "warn"
     if changes.gone:
-        parts.append("no longer on the server for you (deleted, or you were "
-                     "removed), kept on this PC only: " +
+        parts.append("deleted on another device, kept on this PC only: " +
                      ", ".join(changes.gone) + " (see Vaults)")
+        kind = "warn"
+    if changes.removed:
+        parts.append("no longer shared with you, so removed from this PC: " +
+                     ", ".join(changes.removed))
         kind = "warn"
     if changes.server_too_old:
         parts.append("this server keeps only the Personal vault — the others "

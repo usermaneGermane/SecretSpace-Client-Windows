@@ -555,14 +555,18 @@ def test_a_removed_member_cannot_open_what_is_written_afterwards(team, server, d
     assert sites(alice, vault_id) == ["AfterBob", "Router"]
     with pytest.raises(CryptoError):
         account_crypto.decrypt_vault(old_key, server_blob(server, vault_id))
-    # the server lets him in no more, and his copy is kept but marked
+    # the server lets him in no more, and his device deletes its copy
+    # (owner, 2026-11-28: a removed member keeps nothing)
     device("b")
     with pytest.raises(SyncError):
         with_server(bob, lambda s: s.get_vault(vault_id))
+    vault_path = bob.vault_file(vault_id).path
     changes = sync_all(bob)
-    assert changes.gone == ["Team"]
-    assert bob.vault_record(vault_id)["gone_from_server"] is True
-    assert sites(bob, vault_id) == ["Router"]
+    assert changes.removed == ["Team"] and changes.gone == []
+    assert vault_id not in bob.vault_ids()
+    assert not os.path.exists(vault_path)
+    assert vault_id not in accounts.unlock("bob", PW).vault_ids()
+    assert not sync_all(bob).removed                # once, and it stays gone
 
 
 def test_the_earlier_revisions_under_the_old_key_are_dropped(team, server):
@@ -691,15 +695,38 @@ def test_an_owner_deleting_the_vault_takes_it_from_every_member(team, device):
     alice, bob, vault_id = team
     account_sync.delete_vault(alice, vault_id)
     device("b")
-    assert sync_all(bob).gone == ["Team"]
-    assert sites(bob, vault_id) == ["Router"]       # kept on his device
+    assert sync_all(bob).removed == ["Team"]
+    assert vault_id not in bob.vault_ids()          # gone from his device too
+
+
+def test_a_co_owner_keeps_the_vault_when_it_disappears(team, device):
+    alice, bob, vault_id = team
+    with_server(alice, lambda s: s.put_member(vault_id, "bob",
+                                              accounts.ROLE_OWNER))
+    device("b")
+    sync_all(bob)
+    assert bob.vault_role(vault_id) == accounts.ROLE_OWNER
+    device("a")
+    account_sync.delete_vault(alice, vault_id)
+    device("b")
+    changes = sync_all(bob)
+    assert changes.gone == ["Team"] and changes.removed == []
+    assert sites(bob, vault_id) == ["Router"]       # an owner's copy is kept
 
 
 def test_a_vault_put_back_starts_as_ones_own_again(team, device):
+    # Only an owner's copy is kept to be put back (a removed member's goes).
     alice, bob, vault_id = team
-    rotate(alice, vault_id, remove=["bob"])
+    with_server(alice, lambda s: s.put_member(vault_id, "bob",
+                                              accounts.ROLE_OWNER))
+    rotate(alice, vault_id)
     device("b")
     sync_all(bob)
+    assert bob.vault_record(vault_id)["key_generation"] == 1
+    device("a")
+    account_sync.delete_vault(alice, vault_id)
+    device("b")
+    assert sync_all(bob).gone == ["Team"]
     account_sync.put_vault_back(bob, vault_id)
     record = bob.vault_record(vault_id)
     assert (record["role"], record["key_generation"], record["members"]) == \

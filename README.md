@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 4** (4.12.1). It has everything
+**This README describes SecretSpace 4** (4.13.0). It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
 [Upgrading from 3.x](#upgrading-from-3x) first: your account is converted
@@ -88,8 +88,9 @@ one or more vaults.
   server from slipping in its own key. The vault's key reaches a member only
   wrapped to their public key; the server never holds it. **Remove** takes
   a member out *and* gives the vault a new key in the same step, so they can
-  open nothing written afterwards (what they had already seen they may have
-  kept — and any member can export what they can read). A member can
+  open nothing written afterwards, and their devices delete their copy of
+  the vault at their next sync *(4.13)*. What they had already seen they may
+  have noted down — and any member can export what they can read. A member can
   **leave**; an owner can change the key on its own.
 - **Vault keys are signed.** Every vault key carries a signature of the
   account that made it. The app takes a key only when it is signed by your
@@ -129,6 +130,20 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 4.13: a removed member keeps no copy
+
+When an owner removes you from a shared vault — or deletes it — your
+devices delete their copy of it at their next sync, and say so: *no longer
+shared with you, so removed from this PC*. Before, the last copy stayed,
+marked. A vault you **own** is still kept when it disappears from the server
+(deleted on another of your devices, or lost by the server), so you can
+*Put back* — a sync never deletes an owner's vault.
+
+No app can take back what a removed member already saw, wrote down or
+exported, and a device that never syncs again keeps its copy: change the
+passwords that matter. Update every device to 4.13 (Linux 2.11, Android
+0.13) for this to hold everywhere.
 
 ## Fixed in 4.12.1: a quote inside an imported password
 
