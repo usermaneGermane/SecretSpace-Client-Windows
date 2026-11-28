@@ -586,13 +586,15 @@ class VaultChanges:
         self.added = []          # names: came from the server to this device
         self.uploaded = []       # names: made here, now on the server too
         self.gone = []           # names: no longer on the server, kept here
+        self.removed = []        # names: someone else's, no longer ours, deleted here
         self.renamed = []        # (old, new): renamed on another device
         self.rekeyed = []        # names: the vault got a new key
         self.roles = []          # (name, role): what this account may do changed
         self.server_too_old = False
 
     def __bool__(self):
-        return bool(self.added or self.uploaded or self.gone or self.renamed
+        return bool(self.added or self.uploaded or self.gone or self.removed
+                    or self.renamed
                     or self.rekeyed or self.roles or self.server_too_old)
 
 
@@ -605,9 +607,13 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
     - A vault the server has and this device does not is added here (its
       entries arrive with its first sync).
     - A vault made here goes onto the server.
-    - A vault that was on the server and is no longer there was deleted from
-      another device. It is **kept** on this one, marked, and left out of the
-      sync: deleting someone's entries is their decision, not a sync's.
+    - A vault of this account's (it is an owner) that was on the server and
+      is no longer there was deleted from another device. It is **kept** on
+      this one, marked, and left out of the sync: deleting someone's entries
+      is their decision, not a sync's.
+    - Someone else's vault (this account is an editor or reader) that is no
+      longer there: this account was removed from it, or its owner deleted
+      it. It is **deleted** on this device too (owner, 2026-11-28).
     - A name changed here is told to the server; one changed elsewhere is
       taken over.
 
@@ -640,6 +646,16 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
         file = account.vault_file(vault_id)
         there = listed.get(vault_id)
         if there is None:
+            if record.get("on_server") \
+                    and account.vault_role(vault_id) != accounts.ROLE_OWNER:
+                # Someone else's vault, no longer listed for this account:
+                # it was removed from it, or an owner deleted the vault. Its
+                # copy goes from this device too (owner, 2026-11-28). An
+                # owner's copy is kept below, so a server that lost a vault
+                # cannot take it from everyone.
+                account.delete_vault(vault_id)
+                changes.removed.append(file.name)
+                continue
             if record.get("on_server"):
                 if not record.get("gone_from_server"):
                     account.mark_vault(vault_id, gone_from_server=True)

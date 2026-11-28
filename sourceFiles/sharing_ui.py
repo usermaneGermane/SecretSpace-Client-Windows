@@ -247,9 +247,11 @@ def members_dialog(app, vault_id, changed=None):
                 f"Remove {who}",
                 f"Remove {who} from “{name}”?\n\n"
                 "The vault gets a new key in the same step, so they can open "
-                "nothing that is written from now on. What they have already "
-                "seen they may have kept: change those passwords if it "
-                "matters.\n\nThe vault is synced first." + unchecked(who)):
+                "nothing that is written from now on, and their devices "
+                "delete their copy of the vault when they next sync. What "
+                "they have already seen they may have noted down: change "
+                "those passwords if it matters.\n\nThe vault is synced "
+                "first." + unchecked(who)):
             return
         run(lambda server: account_sync.change_key(
             account, server, vault_id, app.vaults[vault_id], remove=[who]),
