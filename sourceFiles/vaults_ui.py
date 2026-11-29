@@ -163,7 +163,9 @@ def _vault_row(app, parent, index, vault_id, changed):
     def delete():
         _delete_vault(app, vault_id, name, changed)
 
-    if record.get("gone_from_server") and account.server:
+    # Only an owner's copy is put back: someone else's vault still on the
+    # server would be refused there (and a removed member keeps nothing).
+    if record.get("gone_from_server") and account.server and owner:
         small_button(buttons, "Put back", put_back, accent=True,
                      width=84).pack(side="left", padx=(0, SP.s))
     elif owner:

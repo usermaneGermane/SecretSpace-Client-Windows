@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 4** (4.13.0). It has everything
+**This README describes SecretSpace 4** (4.13.1). It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
 [Upgrading from 3.x](#upgrading-from-3x) first: your account is converted
@@ -130,6 +130,16 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## Fixed in 4.13.1: a removed vault that was put back blocked every sync
+
+Before 4.13, a removed member's copy was kept, marked, with **Put
+back**. Putting it back made the next sync try to upload it as a new
+vault, which the server refuses (it still holds that vault for its
+members): *The server already has another vault with the id of …*, and
+nothing synced. Now such a copy is deleted at the next sync, as a removed
+member's copy is (*no longer shared with you, so removed …*), and the sync
+goes on. **Put back** is offered only for a vault you own.
 
 ## New in 4.13: a removed member keeps no copy
 

@@ -731,6 +731,25 @@ def test_a_vault_put_back_starts_as_ones_own_again(team, device):
     record = bob.vault_record(vault_id)
     assert (record["role"], record["key_generation"], record["members"]) == \
         (accounts.ROLE_OWNER, 0, 1)
+    changes = sync_all(bob)                         # its id is free again
+    assert changes.uploaded == ["Team"] and changes.removed == []
+    assert sites(bob, vault_id) == ["Router"]
+
+
+def test_a_removed_members_put_back_copy_goes_at_the_next_sync(team, device):
+    # Owner, 2026-11-29: a copy kept and put back by an older version, after
+    # its member was removed, made every sync fail ("already has another
+    # vault"). The server still has the vault, so the copy goes instead.
+    alice, bob, vault_id = team
+    rotate(alice, vault_id, remove=["bob"])
+    device("b")
+    account_sync.put_vault_back(bob, vault_id)      # what the old Put back did
+    vault_path = bob.vault_file(vault_id).path
+    changes = sync_all(bob)
+    assert changes.removed == ["Team"] and changes.uploaded == []
+    assert vault_id not in bob.vault_ids()
+    assert not os.path.exists(vault_path)
+    assert not sync_all(bob)
 
 
 def test_moving_to_another_server_forgets_roles_and_generations(team):
