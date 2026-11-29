@@ -66,6 +66,12 @@ FEATURE_SIGNED_KEYS = "signed-keys"
 FEATURE_FORMAT_2 = "format-2"
 MIN_SERVER = "2.1.0"
 
+#: ... and of one with the server admin API (SecretSpace Server 2.5.0 on
+#: Linux, 2.4.0 on Windows): Settings -> Sync -> Server admin (admin_ui.py).
+FEATURE_ADMIN = "admin"
+ADMIN_TOO_OLD = ("This server is too old for the admin window: it needs "
+                 "SecretSpace Server 2.5.0 (Linux) / 2.4.0 (Windows) or newer.")
+
 
 class NeedsNewerApp(SyncError):
     """This vault was changed by a newer SecretSpace, and there are changes
@@ -149,6 +155,46 @@ class AccountServer(SyncClient):
     def has_signed_keys(self) -> bool:
         self.has_vaults()
         return FEATURE_SIGNED_KEYS in self._features
+
+    def has_admin(self) -> bool:
+        self.has_vaults()
+        return FEATURE_ADMIN in self._features
+
+    # -- the server admin (DESIGN-ADMIN.md) ---------------------------------
+    # Only for an account on the server's admin list (which only root on the
+    # server changes). The server's refusals arrive as its own words: 403
+    # says the setup command to run, 400 that this is the admin's own
+    # account, 409 which vaults keep an account from being deleted.
+    def admin_status(self) -> dict:
+        return self._request("GET", "/v2/admin/status")
+
+    def admin_accounts(self) -> list:
+        return list(self._request("GET", "/v2/admin/accounts")
+                    .get("accounts") or [])
+
+    def admin_set_disabled(self, username: str, disabled: bool) -> None:
+        self._request("POST", "/v2/admin/accounts/" + urllib.parse.quote(
+            username, safe="") + ("/disable" if disabled else "/enable"), body={})
+
+    def admin_delete_account(self, username: str) -> dict:
+        return self._request("DELETE", "/v2/admin/accounts/" + urllib.parse.quote(
+            username, safe=""))
+
+    def admin_signup(self) -> dict:
+        return self._request("GET", "/v2/admin/signup")
+
+    def admin_new_signup_code(self) -> dict:
+        return self._request("POST", "/v2/admin/signup", body={"action": "new"})
+
+    def admin_close_signup(self) -> dict:
+        return self._request("POST", "/v2/admin/signup", body={"action": "off"})
+
+    def admin_log(self, limit: int = 200) -> dict:
+        """``events`` (the log of logins and admin actions) and ``access``
+        (the server's recent access lines), both newest first."""
+        reply = self._request("GET", f"/v2/admin/log?limit={int(limit)}")
+        return {"events": list(reply.get("events") or []),
+                "access": [str(line) for line in reply.get("access") or []]}
 
     def put_key_sig(self, vault_id: str, key_sig: str) -> None:
         self._request("PUT", f"/v2/vaults/{vault_id}/key-sig",
@@ -386,6 +432,7 @@ def logged_in(account: accounts.Account, server: AccountServer = None) -> Accoun
         raise SyncError("Lock and unlock the account once, then sync.")
     server.check_api()
     account.server_version = server.version
+    account.server_features = list(server._features or [])
     try:
         _login(server, account)
     except LoginFailed:
@@ -393,6 +440,26 @@ def logged_in(account: accounts.Account, server: AccountServer = None) -> Accoun
             "The server did not accept this account's login. If the master "
             "password was changed on another device, use “Sign in from a "
             "server” on the login screen with the new password.") from None
+    return server
+
+
+def server_features(account: accounts.Account) -> list:
+    """What the account's server says it can do (/health "features"), asked
+    now, without logging in; also kept on the account for Settings."""
+    server = server_for(account)
+    features = list(server.health().get("features") or [])
+    account.server_features = features
+    return features
+
+
+def admin_session(account: accounts.Account) -> AccountServer:
+    """A logged-in session for the admin window, on a server that has the
+    admin API. Whether this account may use it is the server's answer to
+    the first admin call (403 with the setup command if not)."""
+    server = logged_in(account)
+    if not server.has_admin():
+        server.logout()
+        raise SyncError(ADMIN_TOO_OLD)
     return server
 
 

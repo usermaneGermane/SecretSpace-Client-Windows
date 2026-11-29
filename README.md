@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 4** (4.13.1). It has everything
+**This README describes SecretSpace 4** (4.14.0). It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
 [Upgrading from 3.x](#upgrading-from-3x) first: your account is converted
@@ -130,6 +130,38 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 4.14: the server admin window
+
+*Settings → Sync → **Server admin…*** manages the SecretSpace Server the
+account syncs with, without a terminal on the server. After your master
+password it shows four parts:
+
+- **Status** — the server's version, since when it runs, its platform, the
+  disk (free / total), the numbers of accounts and vaults, HTTPS with the
+  certificate's expiry date and SHA-256, whether sign-up is open, and the admins.
+- **Accounts** — every account with when it was made, its last login, its
+  vaults and their size. **Disable** logs it out at once and keeps it out
+  until **Enable**; **Delete** (you type the account's name to confirm)
+  deletes the account, its personal vault and every vault only it was in,
+  and takes it out of the vaults it shares with others. An account that is
+  the only owner of a shared vault is not deleted: make another member an
+  owner first. Your own account is not changed here.
+- **Sign-up code** — the code new accounts are made with (at first the
+  server's token), with **Copy**, **New code** (the old code stops working
+  for new sign-ups; existing accounts and the 2.x vault sync are not
+  affected) and **Turn off sign-up**.
+- **Log** — logins, failed logins, recoveries, accounts made and every admin
+  action, newest first, and the server's recent requests.
+
+The window is off until the server's own admin names an admin account, once,
+on the server: `sudo secretspace-setup admin add NAME` (Linux; on a Windows
+server `SecretSpace-Server-Setup.exe admin add NAME` from an administrator
+terminal). Nobody can make themselves an admin over the network. It needs
+SecretSpace Server 2.5.0 (Linux) / 2.4.0 (Windows) or newer; with an older
+server the button says so. An admin sees accounts and settings, **never what
+is in a vault**: the vaults are encrypted on the devices, and the server
+cannot read them either.
 
 ## Fixed in 4.13.1: a removed vault that was put back blocked every sync
 
@@ -721,6 +753,7 @@ SecretSpace-Client-Windows/
     ├── accounts.py      3.0: account folders, unlock, password change, Emergency Kit
     ├── account_sync.py  3.0: the account on a server (API v2): connect, sync, sign in
     ├── account_sync_ui.py  3.0: its screens (Set up, Sync, Sign in from a server)
+    ├── admin_ui.py      the server admin window (Settings → Sync → Server admin)
     ├── secret_store.py  3.0: how this PC keeps the Secret Key (DPAPI)
     ├── bip39_words.py   the BIP39 word list for the recovery phrase
     ├── importers.py     CSV/JSON parsing from other password managers
@@ -1098,6 +1131,9 @@ Windows and Linux apps, side by side with them:
   can say that an app is too old. A vault can say which version it needs: an
   older app that knows the check opens it **read-only** instead of damaging
   it. Nothing asks for that yet. Older servers and apps work as before.
+- **The Server admin window** needs Windows 4.14 / Linux 2.12 and server
+  2.5.0 (Linux) / 2.4.0 (Windows). Older servers keep working with every
+  app; the window then says the server is too old.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
 <!-- compatibility:end -->

@@ -20,6 +20,7 @@ from tkinter import filedialog
 import account_crypto
 import account_sync
 import account_sync_ui
+import admin_ui
 import accounts
 import ai_access
 import ai_ui
@@ -894,6 +895,7 @@ def settings_dialog(app):
             "Edit…", lambda: (top.destroy(),
                               account_sync_ui.server_dialog(app)),
             width=150).pack()
+        admin_ui.settings_row(app, top, syn, hint)
         app._ghost_button(
             setting_row(syn, "Stop syncing on this PC",
                         "The server keeps its copy; connect again any time.",
