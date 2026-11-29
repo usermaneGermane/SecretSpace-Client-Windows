@@ -667,8 +667,15 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
                     sign_key(account, vault_id, file.generation,
                              account.username, record["wrapped_key"]))
             except Conflict409:
-                raise SyncError(f"The server already has another vault with the "
-                                f"id of “{file.name}”. Nothing was changed.") from None
+                # The server still has this vault, but not for this account:
+                # it was removed from it, and its copy was put back (as
+                # SecretSpace before 4.13 / 2.11 allowed). A vault deleted on
+                # the server frees its id, so this is no owner's lost vault.
+                # It goes, as a removed member's copy does (owner, 2026-11-29:
+                # it blocked every sync with "already has another vault").
+                account.delete_vault(vault_id)
+                changes.removed.append(file.name)
+                continue
             account.mark_vault(vault_id, on_server=True, gone_from_server=False,
                                key_signer=account.username)
             changes.uploaded.append(file.name)
