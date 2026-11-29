@@ -12,7 +12,7 @@ has 0).
 
 import re
 
-__version__ = "4.13.1"
+__version__ = "4.14.0"
 
 #: Which app this is, for the server and for "needs at least" (9c).
 PLATFORM = "windows"

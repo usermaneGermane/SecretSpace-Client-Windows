@@ -324,6 +324,8 @@ class Account:
         self._too_new = {}
         # What the server last said its version is ("" = it does not say).
         self.server_version = None
+        # ... and its /health "features" (None = not asked since the unlock).
+        self.server_features = None
 
     @property
     def mode(self) -> str:
