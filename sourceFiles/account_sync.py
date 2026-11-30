@@ -835,6 +835,39 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
     return changes
 
 
+def check_membership(account: accounts.Account) -> list:
+    """
+    Right after every unlock, whatever "Sync when I unlock" says (owner,
+    2026-11-30): is this account still a member of each shared vault? A
+    vault of someone else's (this account is an editor or reader) that the
+    server no longer lists for it -- it was removed, or the owner deleted
+    the vault -- is deleted here, as the next sync would. Nothing else is
+    changed and nothing is sent: entries, names and keys wait for a sync.
+
+    Returns the names of the vaults deleted. A server that cannot be
+    reached raises (the caller says nothing: the vaults stay as they were
+    until the server answers).
+    """
+    server = logged_in(account)
+    try:
+        if not server.has_vaults() or not server.has_signed_keys():
+            return []
+        listed = {v.get("id") for v in server.me().get("vaults", [])}
+    finally:
+        server.logout()
+    removed = []
+    for vault_id in account.vault_ids():
+        if vault_id == account.personal_id or vault_id in listed:
+            continue
+        if not account.vault_record(vault_id).get("on_server") \
+                or account.vault_role(vault_id) == accounts.ROLE_OWNER:
+            continue                # made here, or an owner's: the sync decides
+        name = account.vault_file(vault_id).name
+        account.delete_vault(vault_id)
+        removed.append(name)
+    return removed
+
+
 def syncable_vaults(account: accounts.Account, server: AccountServer) -> list:
     """Ids of the vaults a sync covers: the personal one, and every other
     that is on the server."""

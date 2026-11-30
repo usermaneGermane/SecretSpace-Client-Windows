@@ -1223,7 +1223,8 @@ class PasswordManagerGUI:
 
     def _sync_after_unlock(self):
         """
-        Settings -> Sync -> "Sync when I unlock", off by default. Started a
+        Settings -> Sync -> "Sync when I unlock", off by default; without
+        it, the membership check alone (always). Started a
         moment after the main window is up, so the window draws first; a
         server that cannot be reached is a warning, not an error -- the vault
         is open and usable either way.
@@ -1231,6 +1232,12 @@ class PasswordManagerGUI:
         account = getattr(self, "account", None)
         if not (account_sync.sync_on_unlock(account) if account
                 else sync_client.sync_on_unlock(self.vault)):
+            if account is not None and account.server:
+                # Always, setting or not (owner, 2026-11-30): a vault this
+                # account was removed from goes now, not at the next Sync.
+                session = self._session
+                self.root.after(400, lambda: self._session == session
+                                and account_sync_ui.check_membership(self))
             return
         session = self._session
 
