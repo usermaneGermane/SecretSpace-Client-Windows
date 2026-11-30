@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 4** (4.14.0). It has everything
+**This README describes SecretSpace 4** (4.14.1). It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
 [Upgrading from 3.x](#upgrading-from-3x) first: your account is converted
@@ -162,6 +162,16 @@ SecretSpace Server 2.5.0 (Linux) / 2.4.0 (Windows) or newer; with an older
 server the button says so. An admin sees accounts and settings, **never what
 is in a vault**: the vaults are encrypted on the devices, and the server
 cannot read them either.
+
+## New in 4.14.1: removed from a shared vault? It goes at unlock
+
+Right after you unlock, the app asks the server which shared vaults you
+are still in, **every time** — it is not a setting. A vault you were
+removed from (or whose owner deleted it) goes from this device at once and
+the app says so: *No longer shared with you, so removed from this device*.
+Nothing else is synced by this check; **Sync when I unlock** still decides
+whether a full sync runs too. If the server cannot be reached, nothing
+changes and nothing is said.
 
 ## Fixed in 4.13.1: a removed vault that was put back blocked every sync
 

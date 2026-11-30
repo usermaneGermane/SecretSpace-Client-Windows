@@ -302,16 +302,26 @@ def account_window(on, server=True):
     return w
 
 
-def test_an_account_syncs_at_unlock_only_when_asked_to():
+def test_an_account_syncs_at_unlock_only_when_asked_to(monkeypatch):
+    import account_sync_ui
+    checked = []
+    monkeypatch.setattr(account_sync_ui, "check_membership", checked.append)
     w = account_window(True)
     w._sync_after_unlock()
     assert w.syncs == []
     w.root.run_next()
     assert "can't be reached" in w.syncs[0]["offline_hint"]
+    assert checked == []
     for w in (account_window(None), account_window(False),
-              account_window("yes"), account_window(True, server=False)):
+              account_window("yes")):
         w._sync_after_unlock()
-        assert w.root.scheduled.empty()
+        w.root.run_next()
+        # No sync -- only the membership check, which always runs (owner,
+        # 2026-11-30; test_membership_at_unlock.py).
+        assert w.syncs == [] and checked[-1] is w
+    w = account_window(True, server=False)
+    w._sync_after_unlock()
+    assert w.root.scheduled.empty()
 
 
 def test_the_choice_is_kept_on_this_device(tmp_path, monkeypatch):

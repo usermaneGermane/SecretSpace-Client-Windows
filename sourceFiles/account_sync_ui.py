@@ -74,6 +74,38 @@ def run_sync(app, offline_hint=""):
                    if _still_open(app, attempt) else None)
 
 
+def check_membership(app):
+    """
+    Right after every unlock (account_sync.check_membership): the vaults
+    this account was removed from go from this device at once, not at the
+    next Sync. Quiet unless one went; a server that cannot be reached
+    leaves everything as it was.
+    """
+    if app.account is None or not app.account.server \
+            or getattr(app, "_syncing", False):
+        return
+    app._syncing = True                 # no Sync press runs alongside
+    account = app.account
+    attempt = {"session": getattr(app, "_session", 0)}
+
+    def done(removed):
+        if not _still_open(app, attempt):
+            return
+        app._syncing = False
+        if removed:
+            app.load_vaults()
+            app.refresh_account_list()
+            app.toast("No longer shared with you, so removed from this "
+                      "device: " + ", ".join(removed), "warn")
+
+    def failed(_error):
+        if _still_open(app, attempt):
+            app._syncing = False
+
+    _in_background(app, lambda: account_sync.check_membership(account),
+                   done, on_error=failed)
+
+
 def _failed(app, attempt, error):
     if attempt.get("offline_hint") and isinstance(
             error, sync_client.ServerUnreachable):
