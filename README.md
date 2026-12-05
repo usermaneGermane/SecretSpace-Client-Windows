@@ -157,8 +157,9 @@ keys later. **Post-quantum protection** adds a second, quantum-safe layer.
   member has published checked post-quantum keys (for you: your switch is
   on) and the vault is in the current format; otherwise it is classic, as
   before. Your new vaults, sharing and **Change key** all follow this.
-- **Members** shows each member's copy as *post-quantum* or *classic* (when
-  this PC wrapped it; the server does not list the wraps themselves).
+- **Members** shows each member's copy as *post-quantum* or *classic*, as
+  the server reports it (an older server does not: then only the copies
+  this PC wrapped are marked).
 - **Upgrade to post-quantum.** A key that was already wrapped the classic
   way may already have been copied, so wrapping the same key again does not
   help. For a vault you own whose members all have post-quantum keys,

@@ -1123,10 +1123,15 @@ def _note_wrap_kinds(account: accounts.Account, vault_id: str, kinds: dict,
     account.mark_vault(vault_id, wrap_kinds=known)
 
 
-def wrap_kind_of(account: accounts.Account, vault_id: str, member: str) -> str:
-    """"pq", "classic", or "" when this device does not know: the server
-    does not list members' wrapped keys, so only what this account holds
-    itself and what this device wrapped are known."""
+def wrap_kind_of(account: accounts.Account, vault_id: str, member: str,
+                 listed: dict = None) -> str:
+    """"pq", "classic", or "" when not known. A server with pq1 says it for
+    every member in /members ("wrap", from the stored wrapped key's length);
+    an older one does not, and then only what this account holds itself
+    and what this device wrapped are known."""
+    if listed is not None and "wrap" in listed:
+        found = str(listed.get("wrap") or "")
+        return found if found in ("pq", "classic") else ""
     record = account.vault_record(vault_id)
     if member == account.username and record.get("wrapped_key"):
         return account_crypto.wrap_kind(record["wrapped_key"])
@@ -1150,8 +1155,10 @@ def pq_upgrade_offered(account: accounts.Account, server: AccountServer,
     listing = server.members(vault_id)
     if not members_converted(listing):
         return False
-    names = [m.get("username", "") for m in listing.get("members") or []]
-    if all(wrap_kind_of(account, vault_id, n) == "pq" for n in names):
+    listed = list(listing.get("members") or [])
+    names = [m.get("username", "") for m in listed]
+    if all(wrap_kind_of(account, vault_id, m.get("username", ""), m) == "pq"
+           for m in listed):
         return False
     for name in names:
         if name == account.username:
@@ -1204,8 +1211,8 @@ def list_members(account: accounts.Account, server: AccountServer,
                       "added_at": member.get("added_at", ""),
                       "me": name == account.username,
                       "verified": bool(seen and seen["verified"]),
-                      # "pq", "classic" or "" (not known on this device)
-                      "wrap": wrap_kind_of(account, vault_id, name)})
+                      # "pq", "classic" or "" (not known)
+                      "wrap": wrap_kind_of(account, vault_id, name, member)})
     account.mark_vault(vault_id, members=max(1, len(found)))
     return found
 

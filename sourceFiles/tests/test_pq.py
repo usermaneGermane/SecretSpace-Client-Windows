@@ -530,3 +530,105 @@ def test_an_old_format_vault_never_gets_a_hybrid_wrap(device):
     assert unb64(wrapped)[0] == 1 and ac.wrap_format(wrapped) is ac.OLD
     assert unb64(account.wrap_for_self(key, vault_id))[0] == 3
     assert ac.unwrap_key(account.keyset, wrapped, vault_id, "olda") == key
+
+
+# ===========================================================================
+# F. The server's "wrap" per member (/members), and the fallback without it
+# ===========================================================================
+def without_wrap_field(monkeypatch):
+    """The server answers /members as one from before it listed "wrap"."""
+    real = account_sync.AccountServer.members
+
+    def members(self, vault_id):
+        found = dict(real(self, vault_id))
+        found["members"] = [{k: v for k, v in m.items() if k != "wrap"}
+                            for m in found.get("members") or []]
+        return found
+    monkeypatch.setattr(account_sync.AccountServer, "members", members)
+
+
+def marks(account, vault_id):
+    return {m["username"]: m["wrap"] for m in with_server(
+        account, lambda s: account_sync.list_members(account, s, vault_id))}
+
+
+def offered_to(account, vault_id):
+    return with_server(account, lambda s: account_sync.pq_upgrade_offered(
+        account, s, vault_id))
+
+
+def test_the_servers_wrap_field_marks_every_member(server, device, team, carol):
+    alice, bob, vault_id = team
+    account_sync.set_pq_protection(alice, True)
+    pq_on(device, bob, "b")
+    share(alice, vault_id, "carol")
+    rotate(alice, vault_id)                 # alice + bob hybrid, carol classic
+    alice.mark_vault(vault_id, wrap_kinds={})       # forget what this PC wrote
+    assert marks(alice, vault_id) == {"alice": "pq", "bob": "pq",
+                                      "carol": "classic"}
+    # bob's device wrapped nothing, and still sees everyone's
+    device("b")
+    sync_all(bob)
+    assert marks(bob, vault_id) == {"alice": "pq", "bob": "pq",
+                                    "carol": "classic"}
+
+
+def test_after_the_upgrade_every_member_shows_pq(server, device, team):
+    alice, bob, vault_id = team
+    account_sync.set_pq_protection(alice, True)
+    pq_on(device, bob, "b")
+    assert marks(alice, vault_id) == {"alice": "classic", "bob": "classic"}
+    assert offered_to(alice, vault_id)
+    rotate(alice, vault_id)
+    alice.mark_vault(vault_id, wrap_kinds={})       # the server's word only
+    assert marks(alice, vault_id) == {"alice": "pq", "bob": "pq"}
+    assert not offered_to(alice, vault_id)
+    device("b")
+    sync_all(bob)
+    assert marks(bob, vault_id) == {"alice": "pq", "bob": "pq"}
+
+
+def test_the_server_field_wins_over_what_this_pc_remembers(server, device, team):
+    alice, bob, vault_id = team
+    account_sync.set_pq_protection(alice, True)
+    pq_on(device, bob, "b")
+    # A stale local note says bob is pq; the server says classic.
+    alice.mark_vault(vault_id, wrap_kinds={"bob": "pq"})
+    assert marks(alice, vault_id)["bob"] == "classic"
+    assert offered_to(alice, vault_id)
+
+
+def test_without_the_field_only_this_pcs_knowledge_counts(server, device, team,
+                                                           monkeypatch):
+    alice, bob, vault_id = team
+    account_sync.set_pq_protection(alice, True)
+    pq_on(device, bob, "b")
+    rotate(alice, vault_id)
+    without_wrap_field(monkeypatch)
+    assert marks(alice, vault_id) == {"alice": "pq", "bob": "pq"}   # wrote them
+    assert not offered_to(alice, vault_id)
+    alice.mark_vault(vault_id, wrap_kinds={})
+    assert marks(alice, vault_id) == {"alice": "pq", "bob": ""}     # unknown
+    assert offered_to(alice, vault_id)          # unknown counts as not pq
+    device("b")
+    sync_all(bob)
+    assert marks(bob, vault_id) == {"alice": "", "bob": "pq"}
+
+
+def test_an_empty_server_wrap_is_unknown_not_this_pcs_guess(server, device, team,
+                                                             monkeypatch):
+    alice, bob, vault_id = team
+    account_sync.set_pq_protection(alice, True)
+    pq_on(device, bob, "b")
+    rotate(alice, vault_id)
+    real = account_sync.AccountServer.members
+
+    def members(self, vid):
+        found = dict(real(self, vid))
+        found["members"] = [dict(m, wrap="") if m["username"] == "bob" else m
+                            for m in found["members"]]
+        return found
+    monkeypatch.setattr(account_sync.AccountServer, "members", members)
+    assert alice.vault_record(vault_id)["wrap_kinds"]["bob"] == "pq"
+    assert marks(alice, vault_id)["bob"] == ""
+    assert offered_to(alice, vault_id)
