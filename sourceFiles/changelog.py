@@ -27,6 +27,7 @@ a member with an older app still opens gets its new lines the old way too.
 Pure: dicts in, dicts out. Nothing here touches a file, a server or a widget.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -308,7 +309,27 @@ def _clean_seal(seal):
                 and isinstance(pair[1], str) and _HASH.fullmatch(pair[1])):
             return None
         clean.append([pair[0], pair[1]])
+    # Content-addressed: the id is the hash of the seal's own signature, so
+    # a seal cannot take another's id with a signature of its own.
+    if seal_id != seal_id_of(sig):
+        return None
     return {"id": seal_id, "by": by, "at": at, "covers": clean, "sig_pq": sig}
+
+
+def seal_id_of(sig_pq: str):
+    """A seal's id: the first 16 hex of SHA-256 over the raw bytes of its
+    ``sig_pq``, or None when that is not base64."""
+    try:
+        raw = base64.b64decode(sig_pq, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def seal_key(seal: dict) -> str:
+    """A cleaned seal as one string: two copies are the same seal when
+    these are equal."""
+    return _plain(seal)
 
 
 def seals_of(data) -> list:
@@ -326,10 +347,11 @@ def line_hash(vault_hex: str, line: dict) -> str:
 
 
 def seal_message(vault_hex: str, seal: dict) -> bytes:
-    """What a seal's ML-DSA-65 signature covers: the vault, the seal's id,
-    author and time, and every (line id, line hash) it lists."""
+    """What a seal's ML-DSA-65 signature covers: the vault, the seal's
+    author and time, and every (line id, line hash) it lists. Not its id,
+    which is made from the signature (:func:`seal_id_of`)."""
     label = account_crypto.NOW.label("change seal")
-    return json.dumps([label.decode("ascii"), vault_hex, seal["id"], seal["by"],
+    return json.dumps([label.decode("ascii"), vault_hex, seal["by"],
                        seal["at"], [list(p) for p in seal["covers"]]],
                       separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
@@ -354,8 +376,11 @@ def seal_valid(seal: dict, vault_hex: str, mldsa_key) -> bool:
 
 def merge_seals(*lists, log) -> list:
     """
-    The seals of several copies of a vault, each once (by id), oldest
-    first. A seal is kept while it lists at least one line still in ``log``
+    The seals of several copies of a vault, each once, oldest first. Ids
+    are content-addressed (a seal whose id is not the hash of its own
+    signature is junk, dropped by :func:`_clean_seal`); copies are united
+    on the WHOLE seal, so a doctored copy that reuses a genuine seal's
+    signature, and so its id, is kept beside it and can never displace it. A seal is kept while it lists at least one line still in ``log``
     (the merged log); of those the newest SEALS_LIMIT stay. Deterministic,
     like :func:`merge`: two devices with the same seals and log agree.
     """
@@ -366,14 +391,10 @@ def merge_seals(*lists, log) -> list:
             seal = _clean_seal(raw)
             if seal is None:
                 continue
-            was = found.get(seal["id"])
-            # Two different seals under one id cannot both be genuine: the
-            # same one is chosen on every device.
-            if was is None or _plain(seal) < _plain(was):
-                found[seal["id"]] = seal
+            found.setdefault(seal_key(seal), seal)   # exact duplicates: once
     kept = [s for s in found.values()
             if any(pair[0] in live for pair in s["covers"])]
-    kept.sort(key=lambda s: (s["at"], s["id"]))
+    kept.sort(key=lambda s: (s["at"], s["id"], seal_key(s)))
     return kept[-SEALS_LIMIT:]
 
 
@@ -420,10 +441,10 @@ def make_seal(keyset: dict, vault_hex: str, username: str, lines,
     pending = unsealed(keyset, vault_hex, username, lines, seals)
     if not pending:
         return None
-    seal = {"id": os.urandom(8).hex(), "by": username, "at": vault.history_now(),
+    seal = {"by": username, "at": vault.history_now(),
             "covers": [[l["id"], line_hash(vault_hex, l)] for l in pending]}
-    seal["sig_pq"] = account_crypto.sign_pq(keyset, seal_message(vault_hex, seal))
-    return seal
+    sig = account_crypto.sign_pq(keyset, seal_message(vault_hex, seal))
+    return {"id": seal_id_of(sig), **seal, "sig_pq": sig}
 
 
 def pq_checked(line: dict, seals, vault_hex: str, mldsa_key) -> bool:

@@ -37,14 +37,18 @@ What is in it:
 - ``pq_change_seals`` (step 2b, DESIGN-PQC.md §13): fixed change-log lines
   (Ed25519-signed, deterministic) with each line's ``hash`` (SHA-256 of
   changelog.message), the authors' keys, and seals made here. Verify only
-  (ML-DSA signing is randomised). Each seal case gives the seal, its
+  (ML-DSA signing is randomised). A seal's ``id`` is content-addressed:
+  the first 16 hex of SHA-256 over the raw ``sig_pq`` bytes; the signature
+  does not cover the id. Each seal case gives the seal, ``id_valid`` (is
+  the id that hash; a seal whose id is not is junk and dropped), its
   ``message`` (changelog.seal_message, deterministic from the seal),
-  ``sig_valid`` (does ``sig_pq`` verify with the ML-DSA key of the seal's
-  ``by``) and ``checks``: the ids of the lines that seal alone makes
-  post-quantum checked (changelog.pq_checked with each line author's key).
-  Bad cases: a seal by another author than the lines, a name changed
-  after signing, a line hash changed (re-signed and not), a signature
-  byte changed, a seal signed with another account's key.
+  ``sig_valid`` (the id is valid AND ``sig_pq`` verifies with the ML-DSA
+  key of the seal's ``by``) and ``checks``: the ids of the lines that seal
+  alone makes post-quantum checked (changelog.pq_checked with each line
+  author's key). Bad cases: a seal by another author than the lines, a
+  name changed after signing, a line hash changed (re-signed and not), a
+  signature byte changed (id left, and id made anew), an id that is not
+  its signature's hash, a seal signed with another account's key.
 
 Running this script keeps the groups already in ``pq-vectors.json`` as they
 are (their random parts would otherwise change on every run) and adds the
@@ -260,14 +264,15 @@ def change_seals(people) -> dict:
     keys = {alex: ac.mldsa_public_of(alex_ks), maria: ac.mldsa_public_of(maria_ks)}
 
     def seal(n, by, covered, signer, hashes=None):
-        found = {"id": seeded(430 + n)[:8].hex(), "by": by,
-                 "at": f"2026-12-05T11:0{n}:00+00:00",
+        found = {"by": by, "at": f"2026-12-05T11:0{n}:00+00:00",
                  "covers": [[l["id"], (hashes or {}).get(
                      l["id"], changelog.line_hash(vault_hex, l))]
                      for l in covered]}
-        found["sig_pq"] = ac.sign_pq(signer, changelog.seal_message(vault_hex,
-                                                                    found))
-        return found
+        sig = ac.sign_pq(signer, changelog.seal_message(vault_hex, found))
+        return {"id": changelog.seal_id_of(sig), **found, "sig_pq": sig}
+
+    def resigned(found):
+        return dict(found, id=changelog.seal_id_of(found["sig_pq"]))
 
     alex_lines = [l for l in lines if l["by"] == alex]
     good = seal(0, alex, alex_lines, alex_ks)
@@ -282,8 +287,11 @@ def change_seals(people) -> dict:
              ("line hash changed and re-signed (the line itself is not that)",
               seal(3, alex, alex_lines, alex_ks,
                    {alex_lines[0]["id"]: "0" * 64})),
-             ("signature byte changed", dict(good, sig_pq=_flip(good["sig_pq"],
-                                                                 100))),
+             ("signature byte changed (the id left as it was)",
+              dict(good, sig_pq=_flip(good["sig_pq"], 100))),
+             ("signature byte changed (the id made anew from it)",
+              resigned(dict(good, sig_pq=_flip(good["sig_pq"], 100)))),
+             ("id not the hash of its signature", dict(good, id="0" * 16)),
              ("signed with another account's key (Mária's, by says alex)",
               seal(4, alex, alex_lines, maria_ks))]
     out = []
@@ -291,12 +299,18 @@ def change_seals(people) -> dict:
         valid = changelog.seal_valid(found, vault_hex, keys[found["by"]])
         checks = [l["id"] for l in lines
                   if changelog.pq_checked(l, [found], vault_hex, keys[l["by"]])]
-        out.append({"why": why, "seal": found, "sig_valid": valid,
+        out.append({"why": why, "seal": found,
+                    "id_valid": found["id"] == changelog.seal_id_of(
+                        found["sig_pq"]),
+                    "sig_valid": valid,
                     "message": b64(changelog.seal_message(vault_hex, found)),
                     "checks": checks})
-    expect = [(True, 3), (True, 1), (True, 0), (False, 0), (False, 0),
-              (True, 2), (False, 0), (False, 0)]
-    if [(c["sig_valid"], len(c["checks"])) for c in out] != expect:
+    expect = [(True, True, 3), (True, True, 1), (True, True, 0),
+              (True, False, 0), (True, False, 0), (True, True, 2),
+              (False, False, 0), (True, False, 0), (False, False, 0),
+              (True, False, 0)]
+    if [(c["id_valid"], c["sig_valid"], len(c["checks"])) for c in out] \
+            != expect:
         raise SystemExit("unexpected seal results: "
                          + repr([(c["why"], c["sig_valid"], c["checks"])
                                  for c in out]))

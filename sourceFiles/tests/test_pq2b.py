@@ -16,6 +16,7 @@ Also: the step 2a back-fill skips a listed copy whose wrapped key is junk.
 
 import base64
 import copy
+import hashlib
 import json
 
 import pytest
@@ -76,11 +77,13 @@ def test_a_seal_round_trip_covers_the_authors_new_lines_once(people):
     assert not changelog.pq_checked(lines[0], [seal], VAULT, None)
     # nothing new: no seal; one new line: a seal of that line alone
     assert changelog.make_seal(ks, VAULT, "alice", lines, [seal]) is None
+    assert seal["id"] == changelog.seal_id_of(seal["sig_pq"]) \
+        == hashlib.sha256(unb64(seal["sig_pq"])).hexdigest()[:16]
     more = lines + [line_by(ks, "alice", 3)]
     second = changelog.make_seal(ks, VAULT, "alice", more, [seal])
     assert [c[0] for c in second["covers"]] == [more[3]["id"]]
     assert changelog.seal_message(VAULT, seal) == json.dumps(
-        ["SecretSpace4 change seal", VAULT, seal["id"], "alice", seal["at"],
+        ["SecretSpace4 change seal", VAULT, "alice", seal["at"],
          seal["covers"]], separators=(",", ":")).encode()
 
 
@@ -124,16 +127,22 @@ def test_a_line_changed_after_sealing_is_not_pq_checked(people):
 def test_a_seal_by_another_author_never_checks_a_line(people):
     line = line_by(people["alice"], "alice", 1)
     # bob seals alice's line (a valid seal of his, over the right hash)
-    seal = {"id": "0123456789abcdef", "by": "bob", "at": "2026-12-05T11:00:00",
-            "covers": [[line["id"], changelog.line_hash(VAULT, line)]]}
-    seal["sig_pq"] = ac.sign_pq(people["bob"], changelog.seal_message(VAULT, seal))
+    seal = signed_seal(people["bob"], "bob", [line])
     assert changelog.seal_valid(seal, VAULT, key(people, "bob"))
     for who in ("alice", "bob"):
         assert not changelog.pq_checked(line, [seal], VAULT, key(people, who))
     # ... nor does one that says "alice" but is signed by bob
-    seal = dict(seal, by="alice")
-    seal["sig_pq"] = ac.sign_pq(people["bob"], changelog.seal_message(VAULT, seal))
+    seal = signed_seal(people["bob"], "alice", [line])
     assert not changelog.pq_checked(line, [seal], VAULT, key(people, "alice"))
+
+
+def signed_seal(keyset, by, lines, at="2026-12-05T11:00:00", hashes=None):
+    """A seal over ``lines`` saying ``by``, signed with ``keyset``."""
+    seal = {"by": by, "at": at, "covers": [
+        [l["id"], (hashes or {}).get(l["id"], changelog.line_hash(VAULT, l))]
+        for l in lines]}
+    sig = ac.sign_pq(keyset, changelog.seal_message(VAULT, seal))
+    return {"id": changelog.seal_id_of(sig), **seal, "sig_pq": sig}
 
 
 def test_a_bad_seal_is_ignored_and_noted_and_never_makes_a_line_bad(people):
@@ -142,12 +151,13 @@ def test_a_bad_seal_is_ignored_and_noted_and_never_makes_a_line_bad(people):
     seal = changelog.make_seal(ks, VAULT, "alice", [line])
     raw = bytearray(unb64(seal["sig_pq"]))
     raw[50] ^= 1
-    broken = dict(seal, sig_pq=base64.b64encode(bytes(raw)).decode())
+    sig = base64.b64encode(bytes(raw)).decode()
+    broken = dict(seal, id=changelog.seal_id_of(sig), sig_pq=sig)
     assert not changelog.pq_checked(line, [broken], VAULT, key(people, "alice"))
     assert changelog.check(line, VAULT, ac.signing_key_of(ks)) == changelog.OK
     assert changelog.seal_problems([line], [broken], VAULT,
                                    lambda who: key(people, who)) \
-        == [(seal["id"], "alice", "signature")]
+        == [(broken["id"], "alice", "signature")]
     # no key for the author: not judged, not noted
     assert changelog.seal_problems([line], [broken], VAULT, lambda who: None) == []
     # a good seal beside the broken one still checks the line
@@ -158,8 +168,10 @@ def test_a_bad_seal_is_ignored_and_noted_and_never_makes_a_line_bad(people):
 # B. Merging
 # ===========================================================================
 def fake_seal(n, covers, by="alice", at=None):
-    return {"id": f"{n:016x}", "by": by, "at": at or f"2026-12-05T{n:08d}",
-            "covers": [[c, "0" * 64] for c in covers], "sig_pq": "AAAA"}
+    sig = base64.b64encode(n.to_bytes(4, "big")).decode()
+    return {"id": changelog.seal_id_of(sig), "by": by,
+            "at": at or f"2026-12-05T{n:08d}",
+            "covers": [[c, "0" * 64] for c in covers], "sig_pq": sig}
 
 
 def test_merge_unites_by_id_and_is_the_same_either_way():
@@ -169,13 +181,50 @@ def test_merge_unites_by_id_and_is_the_same_either_way():
     merged = changelog.merge_seals([one, two], [two, three], log=log)
     assert [s["id"] for s in merged] == [one["id"], two["id"], three["id"]]
     assert merged == changelog.merge_seals([two, three], [one, two], log=log)
-    # junk is dropped; two different seals under one id: the same one wins
-    other = dict(one, at="2026-12-04T00000000")
+    # junk is dropped; an exact duplicate is one seal
     junk = [None, "x", {"id": "zz"}, dict(one, covers=[["a", "short"]]),
-            dict(one, sig_pq=""), dict(one, covers=[])]
-    assert changelog.merge_seals([one] + junk, [other], log=log) \
-        == changelog.merge_seals([other], [one] + junk, log=log) \
-        and len(changelog.merge_seals([one], [other], log=log)) == 1
+            dict(one, sig_pq=""), dict(one, covers=[]),
+            dict(one, id="0" * 16), dict(one, sig_pq=two["sig_pq"])]
+    assert changelog.merge_seals([one] + junk, [dict(one)], log=log) == [one]
+    assert changelog.seals_of({"change_seals": junk + [one]}) == [one]
+
+
+def test_a_seal_whose_id_is_not_the_hash_of_its_signature_is_dropped():
+    log = [{"id": "a", "at": "t", "by": "alice", "action": "added"}]
+    one = fake_seal(1, ["a"])
+    assert changelog.merge_seals([one], log=log) == [one]
+    for bad in (dict(one, id=one["id"][::-1]), dict(one, id="0" * 16),
+                dict(one, sig_pq=fake_seal(2, ["a"])["sig_pq"])):
+        assert changelog.merge_seals([bad], log=log) == []
+        assert changelog.seals_of({"change_seals": [bad]}) == []
+
+
+def test_a_junk_seal_with_a_genuine_seals_id_never_displaces_it(people):
+    ks = people["alice"]
+    lines = [line_by(ks, "alice", n) for n in range(2)]
+    genuine = changelog.make_seal(ks, VAULT, "alice", lines)
+    mldsa = key(people, "alice")
+    # another signature under the genuine id: not its hash, dropped
+    other = signed_seal(people["bob"], "alice", lines)
+    forged_id = dict(other, id=genuine["id"])
+    # the genuine signature (so the genuine id) copied onto changed content
+    # -- sorting first in every order a tie-break could use -- kept beside
+    # it, never instead of it, and checking nothing
+    copied = dict(genuine, at="0000", covers=[[lines[0]["id"], "0" * 64]])
+    assert copied["id"] == genuine["id"]
+    for junk in (forged_id, copied):
+        for merged in (changelog.merge_seals([junk], [genuine], log=lines),
+                       changelog.merge_seals([genuine], [junk], log=lines),
+                       changelog.merge_seals([genuine, junk], log=lines),
+                       changelog.merge_seals([junk, genuine], log=lines)):
+            assert genuine in merged
+            assert all(changelog.pq_checked(l, merged, VAULT, mldsa)
+                       for l in lines)
+    assert changelog.merge_seals([forged_id], [genuine], log=lines) == [genuine]
+    assert changelog.merge_seals([copied], [genuine], log=lines) \
+        == changelog.merge_seals([genuine], [copied], log=lines) \
+        == [copied, genuine]
+    assert not changelog.seal_valid(copied, VAULT, mldsa)
 
 
 def test_merge_keeps_a_seal_while_one_of_its_lines_is_in_the_log():
@@ -379,8 +428,11 @@ def test_a_tampered_seal_from_the_server_is_ignored_and_noted(server, device,
     file = bob.vault_file(vault_id)
     data = file.load()
     [seal] = data["change_seals"]
-    # under alice's name, but not signed by her: a new id over her line
-    data["change_seals"] = [seal, dict(seal, id="f" * 16)]
+    # under alice's name, but signed by bob, over her line
+    forged = {"by": "alice", "at": seal["at"], "covers": seal["covers"]}
+    sig = ac.sign_pq(bob.keyset, changelog.seal_message(vault_id, forged))
+    data["change_seals"] = [seal, {"id": changelog.seal_id_of(sig), **forged,
+                                   "sig_pq": sig}]
     file.save(data)
     session = account_sync.logged_in(bob)
     try:
@@ -434,8 +486,12 @@ def test_the_change_seal_vectors():
     cases = group["seals"]
     assert sum(c["sig_valid"] for c in cases) >= 3
     assert sum(not c["sig_valid"] for c in cases) >= 3
+    assert sum(not c["id_valid"] for c in cases) >= 2
     for c in cases:
         seal = c["seal"]
+        assert (seal["id"] == hashlib.sha256(unb64(seal["sig_pq"]))
+                .hexdigest()[:16]) is c["id_valid"], c["why"]
+        assert (changelog.seals_of({"change_seals": [seal]}) != [])             is c["id_valid"], c["why"]
         assert base64.b64encode(changelog.seal_message(vault_hex, seal)) \
             .decode() == c["message"], c["why"]
         assert changelog.seal_valid(seal, vault_hex, authors[seal["by"]][

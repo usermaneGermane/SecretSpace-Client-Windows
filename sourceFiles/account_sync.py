@@ -803,10 +803,11 @@ class AccountSync:
         self._remote_seals = changelog.seals_of(remote)
         local_seals = changelog.seals_of(local_vault)
         seals = changelog.merge_seals(local_seals, self._remote_seals, log=log)
-        ids = {s["id"] for s in seals}
-        self._seals_in = bool(ids - {s["id"] for s in local_seals})
+        found = {changelog.seal_key(s) for s in seals}
+        self._seals_in = bool(found - {changelog.seal_key(s)
+                                       for s in local_seals})
         self._seals_out = on_server and bool(
-            ids - {s["id"] for s in self._remote_seals})
+            found - {changelog.seal_key(s) for s in self._remote_seals})
         self._seal_due = False
         if self.file.can_write and self.account.pq_ready:
             try:
