@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 4** (4.15.0). It has everything
+**This README describes SecretSpace 4** (4.16.0). It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
 [Upgrading from 3.x](#upgrading-from-3x) first: your account is converted
@@ -130,6 +130,23 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 4.16: post-quantum signatures on vault keys
+
+Every copy of a vault key on the server carries its owner's signature, so a
+server cannot hand out a key of its own making. With **Post-quantum
+protection** on, that signature now comes twice: **Ed25519** as before and
+**ML-DSA-65** over the same thing, so it holds against a quantum forger too.
+
+- Written at new vaults, sharing and **Change key**, once your post-quantum
+  keys are published and the server keeps the new signature (SecretSpace
+  Server 2.7.0 Linux / 2.6.0 Windows or newer); with an older server
+  nothing changes.
+- Keys you signed earlier get the second signature at your next sync, with
+  no new key.
+- A key whose post-quantum signature does not check out against the
+  signer's checked post-quantum keys is **refused**, and nothing is changed.
+  A key with no post-quantum signature is taken on Ed25519 alone, as before.
 
 ## New in 4.15: post-quantum protection
 

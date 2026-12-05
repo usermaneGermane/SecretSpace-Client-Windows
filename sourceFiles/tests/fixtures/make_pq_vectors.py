@@ -28,6 +28,16 @@ What is in it:
   wrong vault).
 - ``pq_key_messages``: what the signature on a hybrid wrapped key covers
   (account_sync.key_message) and its Ed25519 signature.
+- ``pq_key_sigs`` (step 2a): ``key_sig_pq``, the ML-DSA-65 signature over
+  the same key_message, with the signer's ML-DSA public key. Verify only
+  (ML-DSA signing is randomised). Each case says ``valid``: the good ones
+  (with what key_message is made of, and the Ed25519 ``key_sig`` beside it)
+  must verify; the bad ones (tampered, another message, another key, wrong
+  length, empty, junk) must NOT -- and must not crash the verifier.
+
+Running this script keeps the groups already in ``pq-vectors.json`` as they
+are (their random parts would otherwise change on every run) and adds the
+missing ones. Delete the file to make every group anew.
 """
 
 import base64
@@ -173,12 +183,57 @@ def groups() -> dict:
             "vault_hex": vault_hex, "generation": 3, "member": wrap["member"],
             "wrapped": wrap["wrapped"], "signer": "alex",
             "message": b64(message), "signature": ac.sign(owner, message)})
+
+    v["pq_key_sigs"] = []
+    signer_public = ac.mldsa_public_of(owner)
+    for n, wrap in enumerate(v["pq_wraps"][:3]):
+        vault_hex = base64.b64decode(wrap["vault_id"]).hex()
+        message = account_sync.key_message(vault_hex, n, wrap["member"],
+                                           wrap["wrapped"], "alex")
+        sig = ac.sign_pq(owner, message)
+        assert ac.verify_pq(signer_public, message, sig)
+        v["pq_key_sigs"].append({
+            "why": "good", "valid": True,
+            "vault_hex": vault_hex, "generation": n, "member": wrap["member"],
+            "wrapped": wrap["wrapped"], "signer": "alex",
+            "signing_key": b64(ac.signing_key_of(owner)),
+            "key_sig": ac.sign(owner, message),
+            "mldsa_public": b64(signer_public), "message": b64(message),
+            "key_sig_pq": sig})
+    first = v["pq_key_sigs"][0]
+    other_message = base64.b64decode(v["pq_key_sigs"][1]["message"])
+    bad = [
+        ("signature byte changed", first["mldsa_public"], first["message"],
+         _flip(first["key_sig_pq"], 100)),
+        ("message changed", first["mldsa_public"],
+         _flip(first["message"], 3), first["key_sig_pq"]),
+        ("signature over another key message", first["mldsa_public"],
+         first["message"], ac.sign_pq(owner, other_message)),
+        ("another account's ML-DSA key", b64(ac.mldsa_public_of(people[1][1])),
+         first["message"], first["key_sig_pq"]),
+        ("signed by another account", first["mldsa_public"], first["message"],
+         ac.sign_pq(people[1][1], base64.b64decode(first["message"]))),
+        ("one byte short", first["mldsa_public"], first["message"],
+         b64(base64.b64decode(first["key_sig_pq"])[:-1])),
+        ("empty", first["mldsa_public"], first["message"], ""),
+        ("not base64", first["mldsa_public"], first["message"], "not base64 !"),
+    ]
+    for why, public, message, sig in bad:
+        if ac.verify_pq(base64.b64decode(public), base64.b64decode(message), sig):
+            raise SystemExit("expected a refusal: " + why)
+        v["pq_key_sigs"].append({"why": why, "valid": False,
+                                 "mldsa_public": public, "message": message,
+                                 "key_sig_pq": sig})
     return v
 
 
 if __name__ == "__main__":
     data = {"source": "SecretSpace-Client-Windows sourceFiles/account_crypto.py "
                       "(tests/fixtures/make_pq_vectors.py)", **groups()}
+    if os.path.exists(OUT):
+        # The groups the ports already hold stay byte for byte as they are.
+        with open(OUT, encoding="utf-8") as f:
+            data.update(json.load(f))
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, indent=1, ensure_ascii=False)
         f.write("\n")

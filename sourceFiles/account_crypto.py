@@ -577,6 +577,27 @@ def verify_pq_keys(signing_key: bytes, username: str, fields: dict):
     return mlkem_pub, mldsa_pub
 
 
+def sign_pq(keyset: dict, message: bytes) -> str:
+    """ML-DSA-65 signature (3309 bytes, base64) by the account's PQ key --
+    step 2a: ``key_sig_pq`` next to the Ed25519 ``key_sig``. ML-DSA signing
+    is randomised, so two signatures over one message differ; both verify."""
+    return _b64(_mldsa_private(keyset).sign(message))
+
+
+def verify_pq(mldsa_public: bytes, message: bytes, signature: str) -> bool:
+    """Did the owner of ``mldsa_public`` (ML-DSA-65) sign ``message``?
+    Never raises: junk, a wrong length or no PQ library is simply no."""
+    try:
+        _, mldsa = _pq()
+        raw = base64.b64decode(signature, validate=True)
+        if len(raw) != MLDSA_SIG_LEN or len(mldsa_public) != MLDSA_PUBLIC_LEN:
+            return False
+        mldsa.MLDSA65PublicKey.from_public_bytes(mldsa_public).verify(raw, message)
+        return True
+    except Exception:
+        return False
+
+
 def _pq_wrap_key(ss_k: bytes, ss_x: bytes, eph_pub: bytes, ct: bytes,
                  x_pub: bytes, mlkem_pub: bytes) -> bytes:
     return _hkdf(ss_k + ss_x,
