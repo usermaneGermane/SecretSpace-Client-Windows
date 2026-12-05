@@ -1,5 +1,5 @@
 # SecretSpace dependencies
-cryptography>=44      # AES-GCM + PBKDF2 vaults; 44+ for Argon2id (3.0 accounts)
+cryptography>=49      # AES-GCM + PBKDF2 vaults; Argon2id (44+); ML-KEM + ML-DSA (49+, post-quantum)
 pyperclip>=1.8        # copy username/password to clipboard
 customtkinter>=5.2    # modern UI toolkit
 Pillow>=10            # logo image rendering on the login screen

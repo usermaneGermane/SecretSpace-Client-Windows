@@ -339,6 +339,22 @@ MAX_VAULTS_PER_ACCOUNT = 50
 #: A vault key wrapped to a member (account_crypto.wrap_key on the client):
 #: version, a one-off X25519 public key, a nonce, the key and its tag.
 WRAPPED_KEY_LEN = 1 + 32 + 12 + 32 + 16
+#: ... or the hybrid X25519 + ML-KEM-768 wrap (DESIGN-PQC.md §4): version 3,
+#: the X25519 key, the ML-KEM-768 ciphertext, a nonce, the key and its tag.
+WRAPPED_KEY_LEN_PQ = 1 + 32 + 1088 + 12 + 32 + 16
+
+#: An account's post-quantum public keys and their two signatures, set once
+#: (PUT /v2/me/pq-keys). The server only checks their lengths.
+PQ_KEY_FIELDS = {"mlkem_public": 1184, "mldsa_public": 1952, "pq_sig": 64,
+                 "pq_sig_mldsa": 3309}
+
+
+def _wrapped_key(value, what: str) -> str:
+    """A wrapped vault key as stored: classic or hybrid, by its length."""
+    raw = _unb64(value, what)
+    if len(raw) not in (WRAPPED_KEY_LEN, WRAPPED_KEY_LEN_PQ):
+        raise V2Error(400, f"{what} has the wrong length.")
+    return _b64(raw)
 
 #: With each wrapped key comes a signature by the account that wrapped it
 #: (Ed25519, 64 bytes). A device accepts a vault key only with a signature
@@ -733,6 +749,7 @@ class AccountStore:
                 vaults.append(view)
         return {"username": record["username"], "public_key": record["public_key"],
                 "signing_key": record.get("signing_key", ""),
+                **{k: record.get(k, "") for k in PQ_KEY_FIELDS},
                 "can_recover": bool(record.get("recovery_check")),
                 "keyset": record["keyset"], "recovery": record["recovery"],
                 "kdf": record["kdf"], "personal_vault": vault_id,
@@ -792,6 +809,25 @@ class AccountStore:
             if not had:
                 record["signing_key"] = key
                 self._write_json(self._account_path(username), record)
+
+    def set_pq_keys(self, username: str, body: dict) -> None:
+        """
+        The account's post-quantum public keys and their signatures. Set
+        once, like the signing key: a replacement is refused (409). The
+        server checks only the lengths; the devices check the signatures.
+        """
+        fields = {k: _b64(_unb64(body.get(k), f"The field {k}", n))
+                  for k, n in PQ_KEY_FIELDS.items()}
+        with _lock:
+            record = self.account(username)
+            had = {k: record.get(k, "") for k in PQ_KEY_FIELDS}
+            if had["mlkem_public"]:
+                if had != fields:
+                    raise V2Error(409, "This account already has post-quantum "
+                                       "keys; they cannot be replaced.")
+                return
+            record.update(fields)
+            self._write_json(self._account_path(username), record)
 
     # -- recovery (phase 5) -----------------------------------------------------
     def set_recovery_proof(self, username: str, body: dict) -> None:
@@ -917,7 +953,8 @@ class AccountStore:
                                "server.")
         return {"username": record["username"],
                 "public_key": record["public_key"],
-                "signing_key": record.get("signing_key", "")}
+                "signing_key": record.get("signing_key", ""),
+                **{k: record.get(k, "") for k in PQ_KEY_FIELDS}}
 
     # -- vaults -------------------------------------------------------------
     @staticmethod
@@ -941,8 +978,7 @@ class AccountStore:
         if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id):
             raise V2Error(400, "The vault id is not valid.")
         name = self._sealed_name(body)
-        wrapped = _b64(_unb64(body.get("wrapped_key"), "The vault key",
-                              WRAPPED_KEY_LEN))
+        wrapped = _wrapped_key(body.get("wrapped_key"), "The vault key")
         key_sig = _key_sig(body.get("key_sig"))
         with _lock:
             record = self.account(username)
@@ -1095,8 +1131,7 @@ class AccountStore:
                 people[who]["role"] = role
                 self._write_json(self._members_path(vault_id), members)
                 return {"username": who, "role": role, "added": False}
-            wrapped = _b64(_unb64(body.get("wrapped_key"), "The vault key",
-                                  WRAPPED_KEY_LEN))
+            wrapped = _wrapped_key(body.get("wrapped_key"), "The vault key")
             key_sig = _key_sig(body.get("key_sig"))
             if self.vault_format(members) > self.account_format(target):
                 raise V2Error(409, f"“{who}” has to update SecretSpace and "
@@ -1169,8 +1204,8 @@ class AccountStore:
             if not isinstance(wrapped, dict) or sorted(wrapped) != sorted(staying):
                 raise V2Error(409, "The members of this vault changed in the "
                                    "meantime. Sync, then try again.")
-            clean = {name: _b64(_unb64(wrapped[name], "A vault key",
-                                       WRAPPED_KEY_LEN)) for name in staying}
+            clean = {name: _wrapped_key(wrapped[name], "A vault key")
+                     for name in staying}
             sigs = body.get("key_sigs") or {}
             if not isinstance(sigs, dict) or \
                     (sigs and sorted(sigs) != sorted(staying)):
@@ -1528,7 +1563,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "api": [1, 2],
                                     "features": ["vaults", "sharing",
                                                  "recovery", "signed-keys",
-                                                 "format-2", "admin"]})
+                                                 "format-2", "admin", "pq1"]})
         if self._refused():
             return None
         if self._is_v2():
@@ -1803,6 +1838,12 @@ class Handler(BaseHTTPRequestHandler):
             if body is None:
                 return None
             accounts.set_signing_key(username, body)
+            return self._send(200, {})
+        if route == ("PUT", "me", 2) and parts[1] == "pq-keys":
+            body = self._read_body()
+            if body is None:
+                return None
+            accounts.set_pq_keys(username, body)
             return self._send(200, {})
         if route == ("PUT", "me", 2) and parts[1] == "recovery-proof":
             body = self._read_body()

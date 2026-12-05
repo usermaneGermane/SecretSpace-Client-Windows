@@ -72,6 +72,13 @@ FEATURE_ADMIN = "admin"
 ADMIN_TOO_OLD = ("This server is too old for the admin window: it needs "
                  "SecretSpace Server 2.5.0 (Linux) / 2.4.0 (Windows) or newer.")
 
+#: ... and of one that keeps accounts' post-quantum keys and hybrid wrapped
+#: keys (DESIGN-PQC.md step 1: SecretSpace Server 2.6.0 Linux / 2.5.0 Windows).
+FEATURE_PQ = "pq1"
+PQ_TOO_OLD = ("This server cannot keep post-quantum keys yet: it needs "
+              "SecretSpace Server 2.6.0 (Linux) / 2.5.0 (Windows) or newer. "
+              "Post-quantum protection stays off.")
+
 
 class NeedsNewerApp(SyncError):
     """This vault was changed by a newer SecretSpace, and there are changes
@@ -159,6 +166,18 @@ class AccountServer(SyncClient):
     def has_admin(self) -> bool:
         self.has_vaults()
         return FEATURE_ADMIN in self._features
+
+    def has_pq(self) -> bool:
+        self.has_vaults()
+        return FEATURE_PQ in self._features
+
+    def put_pq_keys(self, fields: dict) -> None:
+        """The account's post-quantum public keys and their two signatures
+        (account_crypto.sign_pq_keys). Set once; the server refuses a
+        replacement (409)."""
+        self._request("PUT", "/v2/me/pq-keys", body={
+            k: fields[k] for k in ("mlkem_public", "mldsa_public", "pq_sig",
+                                   "pq_sig_mldsa")})
 
     # -- the server admin (DESIGN-ADMIN.md) ---------------------------------
     # Only for an account on the server's admin list (which only root on the
@@ -699,6 +718,7 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
         # An account made before changes were signed: the server learns its
         # signing key now, once, so other members can check its lines.
         server.put_signing_key(account.signing_key)
+    publish_pq_keys(account, server, me)
     if server.has_recovery() and not me.get("can_recover"):
         # Likewise what lets the server recover the account with its phrase.
         server.put_recovery_proof(account_crypto.recovery_proof(account.keyset))
@@ -728,6 +748,7 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
                     account.mark_vault(vault_id, gone_from_server=True)
                     changes.gone.append(file.name)
                 continue
+            record = _own_wrap_for_server(account, server, vault_id, record)
             try:
                 server.create_vault(
                     vault_id, file.sealed_name(), record["wrapped_key"],
@@ -744,7 +765,9 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
                 changes.removed.append(file.name)
                 continue
             account.mark_vault(vault_id, on_server=True, gone_from_server=False,
-                               key_signer=account.username)
+                               key_signer=account.username,
+                               wrap_kinds={account.username: account_crypto.wrap_kind(
+                                   record["wrapped_key"])})
             changes.uploaded.append(file.name)
             continue
         if not record.get("on_server") or record.get("gone_from_server"):
@@ -940,22 +963,206 @@ def lookup_contact(account: accounts.Account, server: AccountServer,
                         "share vaults yet. Ask them to update and sync once.")
     if name == account.username:
         raise SyncError("That is your own account.")
+    # Post-quantum keys (DESIGN-PQC.md §3): taken only when both signatures
+    # hold -- Ed25519 by the signing key above, ML-DSA by the new key itself.
+    # A bad signature means no PQ keys, never trusted ones.
+    mlkem = mldsa = None
+    pq_warning = ""
+    if any(reply.get(k) for k in ("mlkem_public", "mldsa_public", "pq_sig",
+                                  "pq_sig_mldsa")):
+        try:
+            mlkem, mldsa = account_crypto.verify_pq_keys(signing, name, reply)
+        except CryptoError:
+            pq_warning = (f"The server's post-quantum keys for “{name}” do not "
+                          "check out; they were ignored.")
     seen = account.contact(name)
     status, verified = "new", False
     if seen is not None:
         same = seen["public_key"] == public and seen["signing_key"] == signing
+        # PQ keys are set once: different ones, or none where there were
+        # some, is a change like the other keys. (Some where there were none
+        # is the account turning post-quantum on.)
+        if seen.get("mlkem_public") and (seen["mlkem_public"] != mlkem
+                                         or seen.get("mldsa_public") != mldsa):
+            same = False
         status = "known" if same else "changed"
         verified = same and seen["verified"]
     return {"username": name, "public_key": public, "signing_key": signing,
             "fingerprint": account_crypto.account_fingerprint(public, signing),
-            "status": status, "verified": verified}
+            "status": status, "verified": verified,
+            "mlkem_public": mlkem, "mldsa_public": mldsa,
+            "pq_warning": pq_warning}
 
 
 def trust_contact(account: accounts.Account, keys: dict, verified: bool) -> None:
     """Remember ``keys`` (from :func:`lookup_contact`) for that account;
     ``verified`` when the user compared the fingerprint with its owner."""
     account.remember_contact(keys["username"], keys["public_key"],
-                             keys["signing_key"], verified)
+                             keys["signing_key"], verified,
+                             keys.get("mlkem_public"), keys.get("mldsa_public"))
+
+
+def note_pq_keys(account: accounts.Account, keys: dict) -> None:
+    """A known contact who has since published checked PQ keys: remember
+    them, keeping whether the fingerprint was compared."""
+    seen = account.contact(keys["username"])
+    if keys["status"] == "known" and keys.get("mlkem_public") and seen \
+            and not seen.get("mlkem_public"):
+        trust_contact(account, keys, seen["verified"])
+
+
+# ---------------------------------------------------------------------------
+# Post-quantum protection (DESIGN-PQC.md; owner decisions D1, D2)
+# ---------------------------------------------------------------------------
+def publish_pq_keys(account: accounts.Account, server: AccountServer,
+                    me: dict = None) -> bool:
+    """
+    The account's PQ keys onto its server, once, when its switch is on and
+    the server has pq1. Notes whether the server holds THIS account's PQ
+    keys (account.pq_published). Returns that.
+    """
+    if not server.has_pq() or not account_crypto.pq_available():
+        return False
+    me = me if me is not None else server.me()
+    ours = account_crypto.mlkem_public_of(account.keyset)
+    there = str(me.get("mlkem_public") or "")
+    if there:
+        # Set before (by this or another device of the account).
+        account.set_pq_published(there == account_crypto._b64(ours))
+        return account.pq_published
+    if not account.pq_enabled:
+        account.set_pq_published(False)
+        return False
+    try:
+        server.put_pq_keys(account_crypto.sign_pq_keys(account.keyset,
+                                                       account.username))
+    except Conflict409:
+        # Another device of the account was first: they are the same keys.
+        there = str(server.me().get("mlkem_public") or "")
+        account.set_pq_published(there == account_crypto._b64(ours))
+        return account.pq_published
+    account.set_pq_published(True)
+    return True
+
+
+def set_pq_protection(account: accounts.Account, on: bool) -> str:
+    """
+    Settings -> "Post-quantum protection". Off: only remembered (keys on a
+    server stay there; they cannot be withdrawn). On: an account on a server
+    publishes its PQ keys now -- a server without pq1 raises SyncError and
+    the switch stays off. Returns "off", "stored" (no server) or "published".
+    """
+    if not on:
+        account.set_pq_enabled(False)
+        return "off"
+    if not account_crypto.pq_available():
+        raise SyncError("This SecretSpace has no post-quantum cryptography "
+                        "(it needs cryptography 49 or newer).")
+    if not account.server:
+        account.set_pq_enabled(True)
+        return "stored"
+    server = logged_in(account)
+    try:
+        if not server.has_pq():
+            raise SyncError(PQ_TOO_OLD)
+        account.set_pq_enabled(True)
+        try:
+            publish_pq_keys(account, server)
+        except SyncError:
+            account.set_pq_enabled(False)
+            raise
+    finally:
+        server.logout()
+    return "published"
+
+
+def _pq_for(account: accounts.Account, server: AccountServer, fmt, name: str,
+            keys: dict = None) -> bool:
+    """Is a hybrid wrap written for ``name`` (DESIGN-PQC.md §6)? The server
+    has pq1, the vault is in the current format, and the member's PQ keys
+    are published and checked -- for this account, its switch is on and its
+    keys are on the server."""
+    if fmt is not account_crypto.NOW or not server.has_pq() \
+            or not account_crypto.pq_available():
+        return False
+    if name == account.username:
+        return account.pq_ready
+    return bool(keys and keys.get("mlkem_public") and keys.get("mldsa_public"))
+
+
+def _wrap(account: accounts.Account, server: AccountServer, key: bytes,
+          vault_id: bytes, fmt, name: str, keys: dict = None) -> str:
+    if name == account.username:
+        return account.wrap_for_self(key, vault_id,
+                                     _pq_for(account, server, fmt, name), fmt)
+    if _pq_for(account, server, fmt, name, keys):
+        return account_crypto.wrap_key_pq(keys["public_key"], keys["mlkem_public"],
+                                          key, vault_id, name)
+    return account_crypto.wrap_key(keys["public_key"], key, vault_id, name, fmt)
+
+
+def _own_wrap_for_server(account: accounts.Account, server: AccountServer,
+                         vault_id: str, record: dict) -> dict:
+    """A vault made here, about to go onto the server for the first time:
+    its key wrapped as this server can take it (hybrid only with pq1). The
+    key has never left this device, so wrapping it again is safe."""
+    file = account.vault_file(vault_id)
+    wanted = _pq_for(account, server, file.fmt, account.username)
+    if (account_crypto.wrap_kind(record["wrapped_key"]) == "pq") == wanted:
+        return record
+    account.mark_vault(vault_id, wrapped_key=account.wrap_for_self(
+        file._key, file.id, wanted, file.fmt))
+    return account.vault_record(vault_id)
+
+
+def _note_wrap_kinds(account: accounts.Account, vault_id: str, kinds: dict,
+                     replace: bool = False) -> None:
+    known = {} if replace else dict(account.vault_record(vault_id)
+                                    .get("wrap_kinds") or {})
+    known.update(kinds)
+    account.mark_vault(vault_id, wrap_kinds=known)
+
+
+def wrap_kind_of(account: accounts.Account, vault_id: str, member: str) -> str:
+    """"pq", "classic", or "" when this device does not know: the server
+    does not list members' wrapped keys, so only what this account holds
+    itself and what this device wrapped are known."""
+    record = account.vault_record(vault_id)
+    if member == account.username and record.get("wrapped_key"):
+        return account_crypto.wrap_kind(record["wrapped_key"])
+    return str((record.get("wrap_kinds") or {}).get(member) or "")
+
+
+def pq_upgrade_offered(account: accounts.Account, server: AccountServer,
+                       vault_id: str, members: list = None) -> bool:
+    """
+    Decision D2: show "Upgrade to post-quantum" for a vault this account
+    owns when everyone in it (this account included) has checked PQ keys
+    but not every copy of its key is known to be a hybrid wrap. Pressing it
+    is Change key (:func:`change_key`), which then writes hybrid wraps.
+    Never done on its own.
+    """
+    if vault_id == account.personal_id \
+            or account.vault_role(vault_id) != accounts.ROLE_OWNER \
+            or not account.pq_ready or not server.has_pq() \
+            or not account_crypto.pq_available():
+        return False
+    listing = server.members(vault_id)
+    if not members_converted(listing):
+        return False
+    names = [m.get("username", "") for m in listing.get("members") or []]
+    if all(wrap_kind_of(account, vault_id, n) == "pq" for n in names):
+        return False
+    for name in names:
+        if name == account.username:
+            continue
+        try:
+            keys = lookup_contact(account, server, name)
+        except SyncError:
+            return False
+        if keys["status"] == "changed" or not keys.get("mlkem_public"):
+            return False
+    return True
 
 
 def share_vault(account: accounts.Account, server: AccountServer, vault_id: str,
@@ -971,12 +1178,14 @@ def share_vault(account: accounts.Account, server: AccountServer, vault_id: str,
     if file.personal:
         raise SyncError("The personal vault cannot be shared; make another "
                         "vault for that.")
-    wrapped = account_crypto.wrap_key(keys["public_key"], file._key, file.id,
-                                      keys["username"], file.fmt)
+    wrapped = _wrap(account, server, file._key, file.id, file.fmt,
+                    keys["username"], keys)
     done = server.put_member(vault_id, keys["username"], role, wrapped,
                              sign_key(account, vault_id, file.generation,
                                       keys["username"], wrapped))
     trust_contact(account, keys, True)
+    _note_wrap_kinds(account, vault_id, {
+        keys["username"]: account_crypto.wrap_kind(wrapped)})
     account.mark_vault(vault_id, members=len(server.members(vault_id)
                                              .get("members") or [1]))
     return done
@@ -994,7 +1203,9 @@ def list_members(account: accounts.Account, server: AccountServer,
                       "added_by": member.get("added_by", ""),
                       "added_at": member.get("added_at", ""),
                       "me": name == account.username,
-                      "verified": bool(seen and seen["verified"])})
+                      "verified": bool(seen and seen["verified"]),
+                      # "pq", "classic" or "" (not known on this device)
+                      "wrap": wrap_kind_of(account, vault_id, name)})
     account.mark_vault(vault_id, members=max(1, len(found)))
     return found
 
@@ -1041,9 +1252,8 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
     generation = file.generation + 1
     wrapped = {}
     for name in staying:
-        if name == account.username:
-            public = account_crypto.public_key_of(account.keyset)
-        else:
+        keys = None
+        if name != account.username:
             keys = lookup_contact(account, server, name)
             if keys["status"] == "changed":
                 raise KeyChanged(
@@ -1052,9 +1262,10 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
                     f"with {name} (Members → Check), or remove them too.")
             if keys["status"] == "new":
                 trust_contact(account, keys, False)
-            public = keys["public_key"]
-        wrapped[name] = account_crypto.wrap_key(public, new_key, file.id, name,
-                                                fmt)
+            else:
+                note_pq_keys(account, keys)
+        # Hybrid where every rule of DESIGN-PQC.md §6 holds, else classic.
+        wrapped[name] = _wrap(account, server, new_key, file.id, fmt, name, keys)
     view = server.rotate(vault_id, {
         "generation": generation, "remove": list(remove),
         "wrapped_keys": wrapped,
@@ -1070,6 +1281,8 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
     # sync finds the new generation and takes the key from the server.)
     account.rekey_vault(vault_id, wrapped[account.username], generation)
     account.mark_vault(vault_id, key_signer=account.username)
+    _note_wrap_kinds(account, vault_id, {
+        n: account_crypto.wrap_kind(w) for n, w in wrapped.items()}, replace=True)
     account.vault_file(vault_id).save_base(merged, sync_client.base_origin_for(
         server.url, int(view.get("revision", sync.revision + 1))))
     account.mark_vault(vault_id, members=len(staying))

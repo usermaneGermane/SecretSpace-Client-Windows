@@ -65,6 +65,27 @@ def can_share(app, vault_id) -> str:
     return ""
 
 
+WRAP_LABELS = {"pq": "post-quantum", "classic": "classic"}
+
+
+def member_detail(member: dict) -> str:
+    """The line under a member's name: role, how their copy of the key is
+    wrapped (when this PC knows), and whether the fingerprint was checked."""
+    parts = [role_label(member["role"])]
+    if member.get("wrap") in WRAP_LABELS:
+        parts.append(WRAP_LABELS[member["wrap"]])
+    if not member["me"]:
+        parts.append("fingerprint checked on this PC" if member["verified"]
+                     else "fingerprint not checked on this PC")
+    return "  ·  ".join(parts)
+
+
+def _listing(account, server, vault_id):
+    """The members and whether to offer "Upgrade to post-quantum" (D2)."""
+    members = account_sync.list_members(account, server, vault_id)
+    return members, account_sync.pq_upgrade_offered(account, server, vault_id)
+
+
 def _with_server(app, work, done, failed):
     """Run ``work(server)`` logged in, off the main thread."""
     account = app.account
@@ -104,7 +125,7 @@ def members_dialog(app, vault_id, changed=None):
         tile=(name[:1].upper() or "?", tile_bg, tile_ink), band=band)
     listing = shell.body
     listing.grid_columnconfigure(0, weight=1)
-    state = {"members": [], "busy": False}
+    state = {"members": [], "busy": False, "upgrade": False}
 
     def status(text, colour=MUTED):
         if top.winfo_exists():
@@ -114,8 +135,9 @@ def members_dialog(app, vault_id, changed=None):
         state["busy"] = False
         status(str(error), DANGER)
 
-    def show(members):
-        state["members"], state["busy"] = members, False
+    def show(payload):
+        members, offered = payload
+        state["members"], state["busy"], state["upgrade"] = members, False, offered
         if not top.winfo_exists():
             return
         for child in listing.winfo_children():
@@ -145,6 +167,8 @@ def members_dialog(app, vault_id, changed=None):
                                           sticky="w", padx=SP.l, pady=(SP.hair, SP.m))
         for i, member in enumerate(members, start=1):
             _member_row(listing, i, member)
+        if offered:
+            _upgrade_row(listing, len(members) + 1)
         status(f"{len(members)} member{'s' if len(members) != 1 else ''}")
         if changed:
             changed()
@@ -152,8 +176,8 @@ def members_dialog(app, vault_id, changed=None):
     def reload():
         state["busy"] = True
         status("Asking the server…")
-        _with_server(app, lambda server: account_sync.list_members(
-            account, server, vault_id), show, failed)
+        _with_server(app, lambda server: _listing(account, server, vault_id),
+                     show, failed)
 
     def busy():
         if state["busy"] or getattr(app, "_syncing", False):
@@ -170,7 +194,7 @@ def members_dialog(app, vault_id, changed=None):
 
         def both(server):
             outcome = work(server)
-            return outcome, account_sync.list_members(account, server, vault_id)
+            return outcome, _listing(account, server, vault_id)
 
         def done(payload):
             outcome, members = payload
@@ -193,14 +217,8 @@ def members_dialog(app, vault_id, changed=None):
         who = member["username"] + ("  (you)" if member["me"] else "")
         ctk.CTkLabel(info, text=who, anchor="w", font=F(T.body, "bold"),
                      text_color=TEXT).pack(anchor="w")
-        if member["me"]:
-            detail, colour = role_label(member["role"]), MUTED
-        elif member["verified"]:
-            detail, colour = (role_label(member["role"]) +
-                              "  ·  fingerprint checked on this PC"), MUTED
-        else:
-            detail, colour = (role_label(member["role"]) +
-                              "  ·  fingerprint not checked on this PC"), WARN
+        colour = MUTED if member["me"] or member["verified"] else WARN
+        detail = member_detail(member)
         ctk.CTkLabel(info, text=detail, anchor="w", font=F(T.small),
                      text_color=colour).pack(anchor="w")
         # (An empty frame would take its default 200 x 200: none for a row
@@ -224,6 +242,31 @@ def members_dialog(app, vault_id, changed=None):
         menu.pack(side="left", padx=(0, SP.s))
         small_button(buttons, "Remove", lambda: remove(who), danger=True,
                      width=80).pack(side="left")
+
+    def _upgrade_row(parent, index):
+        row = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=R.row)
+        row.grid(row=index, column=0, sticky="ew", padx=SP.hair, pady=(SP.m, SP.xs))
+        row.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(row, text="Everyone here has post-quantum keys. Give the "
+                     "vault a new key that is protected against quantum "
+                     "computers too.", font=F(T.small), text_color=TEXT,
+                     wraplength=shell.text_width - 230, justify="left",
+                     anchor="w").grid(row=0, column=0, sticky="w",
+                                      padx=(SP.l, SP.s), pady=SP.m)
+        small_button(row, "Upgrade to post-quantum", upgrade, width=190).grid(
+            row=0, column=1, padx=(0, SP.l), pady=SP.m)
+
+    def upgrade():
+        if not app._confirm(
+                "Upgrade to post-quantum",
+                f"Give “{name}” a new, post-quantum protected key?\n\n"
+                "This is Change key: every member gets the new key with their "
+                "next sync. The vault is synced first." + unchecked(),
+                danger=False):
+            return
+        run(lambda server: account_sync.change_key(
+            account, server, vault_id, app.vaults[vault_id]),
+            "Upgrading the key…")
 
     def set_role(who, role):
         run(lambda server: server.put_member(vault_id, who, role),
@@ -400,6 +443,11 @@ def _fingerprint_dialog(app, keys, sharing) -> bool:
              "deleted and made again — or when someone is pretending to be "
              f"{who}. Go on only if {who} confirms the fingerprint below.",
              shell.text_width, color=DANGER, pady=(SP.m, 0))
+    if keys.get("pq_warning"):
+        # Never trusted: the share (if any) is classic, as for an account
+        # without post-quantum keys.
+        note(shell.body, keys["pq_warning"] + " The vault key goes to them "
+             "the classic way.", shell.text_width, color=WARN, pady=(SP.m, 0))
     ctk.CTkLabel(shell.body, text=f"{who}'s fingerprint must be",
                  font=F(T.small, "bold"), text_color=MUTED).pack(anchor="w",
                                                             pady=(SP.l, SP.xs))

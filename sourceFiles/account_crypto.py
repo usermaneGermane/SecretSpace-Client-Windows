@@ -425,17 +425,31 @@ def wrap_key(recipient_public: bytes, vault_key: bytes, vault_id: bytes,
 
 
 def wrap_format(wrapped: str) -> Format:
-    """Which format a wrapped key is in (by its first byte)."""
+    """Which format a wrapped key is in (by its first byte). A hybrid wrap
+    (version 3) is only ever written in the current format."""
     raw = _unb64(wrapped, "shared vault key")
+    if raw[:1] == bytes([WRAP_VERSION_PQ]):
+        return NOW
     return next((f for f in (NOW, OLD) if raw[:1] == bytes([f.wrap_version])),
                 OLD)
 
 
+def wrap_kind(wrapped: str) -> str:
+    """"pq" for a hybrid (X25519 + ML-KEM-768) wrap, else "classic"."""
+    try:
+        raw = _unb64(wrapped, "shared vault key")
+    except CryptoError:
+        return "classic"
+    return "pq" if raw[:1] == bytes([WRAP_VERSION_PQ]) else "classic"
+
+
 def unwrap_key(keyset: dict, wrapped: str, vault_id: bytes, member: str) -> bytes:
     raw = _unb64(wrapped, "shared vault key")
+    if raw[:1] == bytes([WRAP_VERSION_PQ]):
+        return _unwrap_key_pq(keyset, raw, vault_id, member)
     fmt = next((f for f in (NOW, OLD) if raw[:1] == bytes([f.wrap_version])),
                None)
-    if len(raw) != 1 + 32 + NONCE_LEN + KEY_LEN + 16 or fmt is None:
+    if len(raw) != WRAPPED_CLASSIC_LEN or fmt is None:
         raise CryptoError("A shared vault key is damaged or from a newer SecretSpace.")
     eph_pub, nonce, ct = raw[1:33], raw[33:33 + NONCE_LEN], raw[33 + NONCE_LEN:]
     private = X25519PrivateKey.from_private_bytes(
@@ -445,6 +459,179 @@ def unwrap_key(keyset: dict, wrapped: str, vault_id: bytes, member: str) -> byte
     try:
         return AESGCM(key).decrypt(nonce, ct,
                                    _wrap_context(vault_id, member, fmt))
+    except Exception:
+        raise CryptoError("This shared vault key was not made for this account "
+                          "and vault.") from None
+
+
+# ===========================================================================
+# Post-quantum (DESIGN-PQC.md): the account's ML-KEM-768 / ML-DSA-65 keys
+# and the hybrid wrap (version 3)
+# ===========================================================================
+#: Wrap version of a hybrid X25519 + ML-KEM-768 wrap (current format only).
+WRAP_VERSION_PQ = 3
+WRAPPED_CLASSIC_LEN = 1 + 32 + NONCE_LEN + KEY_LEN + 16          # 93
+MLKEM_PUBLIC_LEN = 1184
+MLKEM_CT_LEN = 1088
+MLDSA_PUBLIC_LEN = 1952
+MLDSA_SIG_LEN = 3309
+ED25519_SIG_LEN = 64
+WRAPPED_PQ_LEN = 1 + 32 + MLKEM_CT_LEN + NONCE_LEN + KEY_LEN + 16  # 1181
+
+
+def pq_available() -> bool:
+    """Does this ``cryptography`` have ML-KEM and ML-DSA (49 or newer)?"""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _pq():
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem
+    except ImportError:
+        raise CryptoError("Post-quantum protection needs cryptography 49 or "
+                          "newer.") from None
+    return mlkem, mldsa
+
+
+def pq_seeds(keyset: dict):
+    """
+    (ML-KEM-768 seed, 64 bytes; ML-DSA-65 seed, 32 bytes), derived from the
+    keyset's personal vault key -- so every device of the account has the
+    same post-quantum keys without the keyset changing (DESIGN-PQC.md §3).
+    """
+    pvk = _unb64(keyset["personal_vault_key"], "vault key")
+    salt = NOW.label("pq seed")
+    return (_hkdf(pvk, salt, NOW.label("ml-kem-768"), 64),
+            _hkdf(pvk, salt, NOW.label("ml-dsa-65"), 32))
+
+
+def _mlkem_private(keyset: dict):
+    mlkem, _ = _pq()
+    return mlkem.MLKEM768PrivateKey.from_seed_bytes(pq_seeds(keyset)[0])
+
+
+def _mldsa_private(keyset: dict):
+    _, mldsa = _pq()
+    return mldsa.MLDSA65PrivateKey.from_seed_bytes(pq_seeds(keyset)[1])
+
+
+def mlkem_public_of(keyset: dict) -> bytes:
+    """The account's ML-KEM-768 public key (1184 bytes)."""
+    return _mlkem_private(keyset).public_key().public_bytes_raw()
+
+
+def mldsa_public_of(keyset: dict) -> bytes:
+    """The account's ML-DSA-65 public key (1952 bytes)."""
+    return _mldsa_private(keyset).public_key().public_bytes_raw()
+
+
+def pq_keys_message(username: str, mlkem_public: bytes, mldsa_public: bytes) -> bytes:
+    """What both signatures on an account's PQ keys cover."""
+    return (NOW.label("pq keys|") +
+            unicodedata.normalize("NFKC", username).encode("utf-8") +
+            mlkem_public + mldsa_public)
+
+
+def sign_pq_keys(keyset: dict, username: str) -> dict:
+    """The body of PUT /v2/me/pq-keys: both public keys, vouched for by the
+    account's Ed25519 signing key (``pq_sig``) and by the new ML-DSA key
+    itself (``pq_sig_mldsa``, proof of possession)."""
+    mlkem_pub, mldsa_pub = mlkem_public_of(keyset), mldsa_public_of(keyset)
+    message = pq_keys_message(username, mlkem_pub, mldsa_pub)
+    return {"mlkem_public": _b64(mlkem_pub), "mldsa_public": _b64(mldsa_pub),
+            "pq_sig": sign(keyset, message),
+            "pq_sig_mldsa": _b64(_mldsa_private(keyset).sign(message))}
+
+
+def verify_pq_keys(signing_key: bytes, username: str, fields: dict):
+    """
+    (ML-KEM public, ML-DSA public) from another account's published fields,
+    or CryptoError. Both signatures must hold: Ed25519 by ``signing_key``
+    (the account's key this device already has) and ML-DSA-65 by the
+    published ML-DSA key.
+    """
+    _, mldsa = _pq()
+    try:
+        mlkem_pub = base64.b64decode(fields.get("mlkem_public") or "", validate=True)
+        mldsa_pub = base64.b64decode(fields.get("mldsa_public") or "", validate=True)
+        sig = base64.b64decode(fields.get("pq_sig") or "", validate=True)
+        sig_mldsa = base64.b64decode(fields.get("pq_sig_mldsa") or "", validate=True)
+    except Exception:
+        raise CryptoError("The post-quantum keys are damaged.") from None
+    if (len(mlkem_pub), len(mldsa_pub), len(sig), len(sig_mldsa)) != \
+            (MLKEM_PUBLIC_LEN, MLDSA_PUBLIC_LEN, ED25519_SIG_LEN, MLDSA_SIG_LEN):
+        raise CryptoError("The post-quantum keys have the wrong length.")
+    message = pq_keys_message(username, mlkem_pub, mldsa_pub)
+    if not verify(signing_key, message, _b64(sig)):
+        raise CryptoError("The post-quantum keys are not signed by the "
+                          "account's signing key.")
+    try:
+        mldsa.MLDSA65PublicKey.from_public_bytes(mldsa_pub).verify(sig_mldsa, message)
+    except Exception:
+        raise CryptoError("The post-quantum keys' ML-DSA signature does not "
+                          "hold.") from None
+    return mlkem_pub, mldsa_pub
+
+
+def _pq_wrap_key(ss_k: bytes, ss_x: bytes, eph_pub: bytes, ct: bytes,
+                 x_pub: bytes, mlkem_pub: bytes) -> bytes:
+    return _hkdf(ss_k + ss_x,
+                 eph_pub + ct + x_pub + hashlib.sha256(mlkem_pub).digest(),
+                 NOW.label("wrap key pq"))
+
+
+def wrap_key_pq(recipient_x_pub: bytes, recipient_mlkem_pub: bytes,
+                vault_key: bytes, vault_id: bytes, member: str,
+                fmt: Format = NOW) -> str:
+    """
+    ``vault_key`` sealed with a hybrid X25519 + ML-KEM-768 wrap (version 3,
+    1181 bytes): it stays secret while either algorithm stands. Only in the
+    current format; the wrap context (vault id + member) is the classic one.
+    """
+    if fmt is not NOW:
+        raise ValueError("A post-quantum wrap is only written in the current "
+                         "format.")
+    if len(recipient_mlkem_pub) != MLKEM_PUBLIC_LEN or len(recipient_x_pub) != 32:
+        raise CryptoError("The member's keys have the wrong length.")
+    mlkem, _ = _pq()
+    ephemeral = X25519PrivateKey.generate()
+    eph_pub = ephemeral.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ss_x = ephemeral.exchange(X25519PublicKey.from_public_bytes(recipient_x_pub))
+    ss_k, ct = mlkem.MLKEM768PublicKey.from_public_bytes(
+        recipient_mlkem_pub).encapsulate()
+    key = _pq_wrap_key(ss_k, ss_x, eph_pub, ct, recipient_x_pub,
+                       recipient_mlkem_pub)
+    nonce = os.urandom(NONCE_LEN)
+    sealed = AESGCM(key).encrypt(nonce, vault_key,
+                                 _wrap_context(vault_id, member, NOW))
+    return _b64(bytes([WRAP_VERSION_PQ]) + eph_pub + ct + nonce + sealed)
+
+
+def _unwrap_key_pq(keyset: dict, raw: bytes, vault_id: bytes, member: str) -> bytes:
+    if len(raw) != WRAPPED_PQ_LEN:
+        raise CryptoError("A shared vault key is damaged or from a newer SecretSpace.")
+    eph_pub = raw[1:33]
+    ct = raw[33:33 + MLKEM_CT_LEN]
+    nonce = raw[33 + MLKEM_CT_LEN:33 + MLKEM_CT_LEN + NONCE_LEN]
+    sealed = raw[33 + MLKEM_CT_LEN + NONCE_LEN:]
+    private = X25519PrivateKey.from_private_bytes(
+        _unb64(keyset["x25519_private"], "account key"))
+    ss_x = private.exchange(X25519PublicKey.from_public_bytes(eph_pub))
+    kem = _mlkem_private(keyset)
+    try:
+        ss_k = kem.decapsulate(ct)
+    except Exception:
+        raise CryptoError("A shared vault key is damaged.") from None
+    key = _pq_wrap_key(ss_k, ss_x, eph_pub, ct, public_key_of(keyset),
+                       kem.public_key().public_bytes_raw())
+    try:
+        return AESGCM(key).decrypt(nonce, sealed,
+                                   _wrap_context(vault_id, member, NOW))
     except Exception:
         raise CryptoError("This shared vault key was not made for this account "
                           "and vault.") from None

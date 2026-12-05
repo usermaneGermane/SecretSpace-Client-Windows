@@ -358,18 +358,30 @@ class Account:
         try:
             return {"public_key": account_crypto._unb64(found["public_key"], "key"),
                     "signing_key": account_crypto._unb64(found["signing_key"], "key"),
-                    "verified": bool(found.get("verified"))}
+                    "verified": bool(found.get("verified")),
+                    # Post-quantum keys, kept only once their signatures
+                    # checked out (account_sync.lookup_contact); None if none.
+                    "mlkem_public": account_crypto._unb64(found["mlkem_public"], "key")
+                    if found.get("mlkem_public") else None,
+                    "mldsa_public": account_crypto._unb64(found["mldsa_public"], "key")
+                    if found.get("mldsa_public") else None}
         except (KeyError, CryptoError):
             return None
 
     def remember_contact(self, username: str, public_key: bytes,
-                         signing_key: bytes, verified: bool) -> None:
-        """Keep an account's keys, so a later change of them is noticed."""
+                         signing_key: bytes, verified: bool,
+                         mlkem_public: bytes = None,
+                         mldsa_public: bytes = None) -> None:
+        """Keep an account's keys, so a later change of them is noticed.
+        The post-quantum keys only when they were checked (both or none)."""
         info = dict(self.info)
         seen = dict(info.get("fingerprints_seen") or {})
         seen[username] = {"public_key": account_crypto._b64(public_key),
                           "signing_key": account_crypto._b64(signing_key),
                           "verified": bool(verified), "seen_at": vault.utc_now()}
+        if mlkem_public and mldsa_public:
+            seen[username]["mlkem_public"] = account_crypto._b64(mlkem_public)
+            seen[username]["mldsa_public"] = account_crypto._b64(mldsa_public)
         info["fingerprints_seen"] = seen
         _write_info(self.username, info)
         self.info = info
@@ -380,6 +392,49 @@ class Account:
             return account_crypto.signing_key_of(self.keyset)
         found = self.contact(username)
         return found["signing_key"] if found else None
+
+    # -- post-quantum protection (DESIGN-PQC.md, owner decision D1) -----------
+    @property
+    def pq_enabled(self) -> bool:
+        """Settings -> "Post-quantum protection": off unless the user turns
+        it on (step 1: when every device of the account is updated)."""
+        return self.info.get("pq_on") is True
+
+    def set_pq_enabled(self, on: bool) -> None:
+        info = dict(self.info, pq_on=bool(on))
+        _write_info(self.username, info)
+        self.info = info
+
+    @property
+    def pq_published(self) -> bool:
+        """Has the account's server got its post-quantum keys (seen in /v2/me)?"""
+        return self.info.get("pq_published") is True
+
+    def set_pq_published(self, published: bool) -> None:
+        if self.pq_published != bool(published):
+            info = dict(self.info, pq_published=bool(published))
+            _write_info(self.username, info)
+            self.info = info
+
+    @property
+    def pq_ready(self) -> bool:
+        """May a vault key be wrapped to this account post-quantum? Its
+        switch is on and its keys are on its server."""
+        return self.pq_enabled and self.pq_published \
+            and account_crypto.pq_available()
+
+    def wrap_for_self(self, key: bytes, vault_id: bytes, pq: bool = None,
+                      fmt: account_crypto.Format = account_crypto.NOW) -> str:
+        """A vault key wrapped to this account's own keys: hybrid when
+        ``pq`` (default: :attr:`pq_ready`, and only in the current format),
+        else classic in ``fmt``."""
+        if (self.pq_ready if pq is None else pq) and fmt is account_crypto.NOW:
+            return account_crypto.wrap_key_pq(
+                account_crypto.public_key_of(self.keyset),
+                account_crypto.mlkem_public_of(self.keyset), key, vault_id,
+                self.username)
+        return account_crypto.wrap_key(account_crypto.public_key_of(self.keyset),
+                                       key, vault_id, self.username, fmt)
 
     @property
     def secret_key_text(self) -> str:
@@ -537,9 +592,7 @@ class Account:
             raise ValueError(f"There is already a vault called “{name}”.")
         vault_id = account_crypto.new_vault_id()
         key = account_crypto.new_vault_key()
-        wrapped = account_crypto.wrap_key(
-            account_crypto.public_key_of(self.keyset), key, vault_id,
-            self.username)
+        wrapped = self.wrap_for_self(key, vault_id)
         made = VaultFile(self.username, vault_id, key, name, False)
         made.save({"accounts": []})
         extra = dict(self._extra())
@@ -602,6 +655,8 @@ class Account:
         record = dict(extra[vault_id])
         record["wrapped_key"] = wrapped_key
         record["key_generation"] = int(generation)
+        # What each member's copy of the old key was is no longer known.
+        record.pop("wrap_kinds", None)
         extra[vault_id] = record
         self._write_vaults(extra)
         self._vault_keys[vault_id] = new_key
@@ -709,8 +764,9 @@ class Account:
                 v: {k: x for k, x in r.items()
                     if k not in ("on_server", "gone_from_server",
                                  "rename_pending", "role", "key_generation",
-                                 "members")}
+                                 "members", "wrap_kinds")}
                 for v, r in self._extra().items()}
+            info.pop("pq_published", None)       # that server had the PQ keys
         _write_info(self.username, info)
         self.info = info
 
