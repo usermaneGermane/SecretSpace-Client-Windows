@@ -515,30 +515,63 @@ def check_key(account: accounts.Account, server: "AccountServer", there: dict,
 def backfill_key_sig_pq(account: accounts.Account, server: "AccountServer",
                         vault_id: str, there: dict) -> bool:
     """
-    Step 2a back-fill: this account's own copy of a vault key (``there``,
-    from /v2/me) that this account signed with Ed25519 before its PQ
-    protection was ready gets its ``key_sig_pq`` now, so existing vaults gain
-    it without a new key. Only what was just recomputed is signed: the key
-    must be the one this device holds, at the generation it holds, and the
-    Ed25519 signature on the server must be this account's over exactly that
-    message. Returns whether a signature was sent.
+    Step 2a back-fill: the copies of a vault key that this account signed
+    with Ed25519 before its PQ protection was ready get their ``key_sig_pq``
+    now, so existing vaults gain it without a new key.
+
+    - Its own copy (``there``, from /v2/me).
+    - Other members' copies it signed (an owner who shared or changed the
+      key): a server with pq2 hands each such copy back to its signer in
+      /members (``signed``), and to nobody else.
+
+    Only what was just recomputed is signed: the key generation must be the
+    one this device holds, its own copy must be the key it holds, and the
+    Ed25519 signature on the server must be this account's over exactly the
+    recomputed key_message -- a copy the server changed is never signed.
+    Returns whether any signature was sent.
     """
-    if there.get("key_signer") != account.username or not there.get("key_sig") \
-            or there.get("key_sig_pq") or not signs_pq(account, server):
+    if not signs_pq(account, server):
         return False
     record = account.vault_record(vault_id)
-    wrapped = str(there.get("wrapped_key") or "")
-    generation = int(there.get("key_generation", 0) or 0)
-    if not wrapped or wrapped != record.get("wrapped_key") \
-            or generation != int(record.get("key_generation", 0) or 0):
+    held = int(record.get("key_generation", 0) or 0)
+    sent = _backfill_one(account, server, vault_id, held, account.username, {
+        "wrapped_key": there.get("wrapped_key"), "key_sig": there.get("key_sig"),
+        "key_sig_pq": there.get("key_sig_pq")},
+        there.get("key_signer") == account.username
+        and str(there.get("wrapped_key") or "") == record.get("wrapped_key")
+        and int(there.get("key_generation", 0) or 0) == held)
+    if int(there.get("members", 1) or 1) < 2:
+        return sent                         # nobody else holds a copy
+    listing = server.members(vault_id)
+    if int(listing.get("key_generation", 0) or 0) != held:
+        return sent                         # changed meantime: next sync
+    for member in listing.get("members") or []:
+        name = str(member.get("username") or "")
+        signed = member.get("signed")
+        if not name or name == account.username or not isinstance(signed, dict):
+            continue
+        sent = _backfill_one(account, server, vault_id, held, name,
+                             signed, True) or sent
+    return sent
+
+
+def _backfill_one(account: accounts.Account, server: "AccountServer",
+                  vault_id: str, generation: int, member: str, copy: dict,
+                  ours: bool) -> bool:
+    """Sign ``member``'s copy (wrapped_key, key_sig, key_sig_pq) when it
+    has no PQ signature yet and its Ed25519 one is this account's over the
+    key_message recomputed here."""
+    wrapped = str(copy.get("wrapped_key") or "")
+    key_sig = str(copy.get("key_sig") or "")
+    if not ours or not wrapped or not key_sig or copy.get("key_sig_pq"):
         return False
-    message = key_message(vault_id, generation, account.username, wrapped,
+    message = key_message(vault_id, generation, member, wrapped,
                           account.username)
     if not account_crypto.verify(account_crypto.signing_key_of(account.keyset),
-                                 message, str(there["key_sig"])):
+                                 message, key_sig):
         return False
     try:
-        server.put_key_sig_pq(vault_id, account.username,
+        server.put_key_sig_pq(vault_id, member,
                               account_crypto.sign_pq(account.keyset, message))
     except SyncError:
         return False                # another device was first: it is there

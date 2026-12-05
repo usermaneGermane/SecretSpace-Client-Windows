@@ -433,6 +433,165 @@ def test_back_fill_signs_only_the_key_this_device_holds(server, alice):
     assert pq_signed_by(server, mine, "alice", alice.keyset)
 
 
+def person(server, device, name, where):              # noqa: F811
+    """An account on device ``where`` that keeps its Secret Key (``kit``)
+    for a second device; device a is current afterwards."""
+    device(where)
+    new = new_account(name)
+    account = new.save()
+    assert account_sync.connect(account, server.url, "", TOKEN) == "created"
+    account.kit = new.secret_key_text
+    sync_all(account)
+    device("a")
+    return account
+
+
+def posted_for(sent):
+    return sorted(b["member"] for m, p, b in sent if p.endswith("/key-sig-pq"))
+
+
+@pytest.fixture
+def shared_before_pq(server, device, alice):
+    """alice's vault Team shared with dave and erin while her PQ was off;
+    dave has fetched it, erin has not. Returns (alice, dave, erin, id)."""
+    dave = person(server, device, "dave", "d")
+    erin = person(server, device, "erin", "e")
+    vault_id = alice.create_vault("Team").hex
+    add_entry(alice, vault_id, "Router")
+    sync_all(alice)
+    share(alice, vault_id, "dave")
+    share(alice, vault_id, "erin")
+    device("d")
+    sync_all(dave)
+    device("a")
+    for member in ("alice", "dave", "erin"):
+        assert entry_of(server, vault_id, member)["key_sig_pq"] == ""
+    return alice, dave, erin, vault_id
+
+
+def test_back_fill_also_signs_the_copies_this_account_signed_for_others(
+        server, device, shared_before_pq, monkeypatch):
+    alice, dave, erin, vault_id = shared_before_pq
+    account_sync.set_pq_protection(alice, True)
+    sent = spy_requests(monkeypatch)
+    sync_all(alice)
+    assert posted_for(sent) == ["alice", "dave", "erin"]
+    for member in ("alice", "dave", "erin"):
+        assert pq_signed_by(server, vault_id, member, alice.keyset)
+    del sent[:]
+    sync_all(alice)                                     # once
+    assert mentions_pq_sig(sent) == []
+    # erin's first fetch and a new device of dave take their dual-signed key
+    device("e")
+    assert sync_all(erin).added == ["Team"]
+    assert sites(erin, vault_id) == ["Router"]
+    device("f")
+    again, _ = account_sync.sign_in(server.url, "", "dave", PW, dave.kit)
+    assert sites(again, vault_id) == ["Router"]
+    assert again.contact("alice")["mldsa_public"] == ac.mldsa_public_of(alice.keyset)
+
+
+def test_back_fill_never_touches_a_copy_someone_else_signed(
+        server, device, alice, monkeypatch):
+    dave = person(server, device, "dave", "d")
+    erin = person(server, device, "erin", "e")
+    device("d")
+    vault_id = dave.create_vault("Daves").hex
+    sync_all(dave)
+    share(dave, vault_id, "alice", role="owner")
+    device("a")
+    sync_all(alice)
+    share(alice, vault_id, "erin")                      # alice signs erin's
+    account_sync.set_pq_protection(alice, True)
+    sent = spy_requests(monkeypatch)
+    sync_all(alice)
+    assert posted_for(sent) == ["erin"]
+    assert pq_signed_by(server, vault_id, "erin", alice.keyset)
+    for member in ("dave", "alice"):                    # dave signed these
+        assert entry_of(server, vault_id, member)["key_signer"] == "dave"
+        assert entry_of(server, vault_id, member)["key_sig_pq"] == ""
+
+
+def tampered_members(monkeypatch, change):
+    real = account_sync.AccountServer.members
+
+    def members(self, vault_id):
+        listing = json.loads(json.dumps(real(self, vault_id)))
+        change(listing)
+        return listing
+    monkeypatch.setattr(account_sync.AccountServer, "members", members)
+
+
+def test_back_fill_signs_no_copy_the_server_changed(server, device,
+                                                   shared_before_pq, monkeypatch):
+    alice, dave, erin, vault_id = shared_before_pq
+    other_wrap = ac.wrap_key(ac.public_key_of(dave.keyset), ac.new_vault_key(),
+                             bytes.fromhex(vault_id), "dave")
+
+    def change(listing):
+        for m in listing["members"]:
+            if m["username"] == "dave":
+                m["signed"]["wrapped_key"] = other_wrap
+    tampered_members(monkeypatch, change)
+    account_sync.set_pq_protection(alice, True)
+    sent = spy_requests(monkeypatch)
+    sync_all(alice)
+    assert posted_for(sent) == ["alice", "erin"]
+    assert entry_of(server, vault_id, "dave")["key_sig_pq"] == ""
+
+
+def test_the_own_copy_is_signed_only_from_what_this_device_holds(
+        server, device, shared_before_pq, monkeypatch):
+    alice, dave, erin, vault_id = shared_before_pq
+    # The listing offers alice "her" copy: a wrap she did sign once, but not
+    # the key this PC holds. Her own copy goes by /v2/me and the held key.
+    generation = alice.vault_record(vault_id)["key_generation"]
+    stray = alice.wrap_for_self(ac.new_vault_key(), bytes.fromhex(vault_id))
+    stray_sig = account_sync.sign_key(alice, vault_id, generation, "alice", stray)
+
+    def change(listing):
+        for m in listing["members"]:
+            if m["username"] == "alice":
+                m["signed"] = {"wrapped_key": stray, "key_sig": stray_sig,
+                               "key_sig_pq": ""}
+    tampered_members(monkeypatch, change)
+    account_sync.set_pq_protection(alice, True)
+    sent = spy_requests(monkeypatch)
+    sync_all(alice)
+    assert posted_for(sent) == ["alice", "dave", "erin"]
+    assert pq_signed_by(server, vault_id, "alice", alice.keyset)
+
+
+def test_back_fill_waits_when_the_listing_is_of_another_generation(
+        server, device, shared_before_pq, monkeypatch):
+    alice, dave, erin, vault_id = shared_before_pq
+
+    def change(listing):
+        listing["key_generation"] += 1
+    tampered_members(monkeypatch, change)
+    account_sync.set_pq_protection(alice, True)
+    sent = spy_requests(monkeypatch)
+    sync_all(alice)
+    assert posted_for(sent) == ["alice"]
+
+
+def test_a_server_without_signed_copies_back_fills_the_own_copy_only(
+        server, device, shared_before_pq, monkeypatch):
+    alice, dave, erin, vault_id = shared_before_pq
+
+    def change(listing):
+        for m in listing["members"]:
+            m.pop("signed", None)
+    tampered_members(monkeypatch, change)
+    account_sync.set_pq_protection(alice, True)
+    sent = spy_requests(monkeypatch)
+    sync_all(alice)
+    assert posted_for(sent) == ["alice"]
+    assert pq_signed_by(server, vault_id, "alice", alice.keyset)
+    for member in ("dave", "erin"):
+        assert entry_of(server, vault_id, member)["key_sig_pq"] == ""
+
+
 def test_the_back_fill_endpoint_rules(server, device, alice, bob):
     account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Team").hex
