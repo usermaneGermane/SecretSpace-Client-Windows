@@ -545,7 +545,7 @@ def test_the_own_copy_is_signed_only_from_what_this_device_holds(
     alice, dave, erin, vault_id = shared_before_pq
     # The listing offers alice "her" copy: a wrap she did sign once, but not
     # the key this PC holds. Her own copy goes by /v2/me and the held key.
-    generation = alice.vault_record(vault_id)["key_generation"]
+    generation = int(alice.vault_record(vault_id).get("key_generation", 0) or 0)
     stray = alice.wrap_for_self(ac.new_vault_key(), bytes.fromhex(vault_id))
     stray_sig = account_sync.sign_key(alice, vault_id, generation, "alice", stray)
 
