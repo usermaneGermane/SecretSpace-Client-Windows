@@ -27,6 +27,7 @@ a member with an older app still opens gets its new lines the old way too.
 Pure: dicts in, dicts out. Nothing here touches a file, a server or a widget.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -257,6 +258,221 @@ def record(data: dict, before: dict, username: str, keyset: dict,
                 entry["updated_by"] = username
     data[CHANGES_KEY] = merge(lines_of(data), lines)
     return len(lines)
+
+
+# ---------------------------------------------------------------------------
+# Post-quantum seals (DESIGN-PQC.md §13, step 2b)
+# ---------------------------------------------------------------------------
+# One ML-DSA-65 signature per line would add up to 4.4 MB to a vault of
+# 1000 lines. Instead an author SEALS a batch of their own lines: a seal
+# lists each line's id with the hash of what its Ed25519 signature covers,
+# and carries one ML-DSA-65 signature over that list. Per-line Ed25519
+# stays exactly as it is, and still alone decides OK / BAD in step 2b.
+
+#: The vault's top-level key holding the seals. An app from before 4.17
+#: keeps it as a key it does not know (sync.merge_extra).
+SEALS_KEY = "change_seals"
+
+#: Seals kept per vault, oldest dropped first.
+SEALS_LIMIT = 200
+
+_SEAL_ID = re.compile(r"[0-9a-f]{16}")
+_HASH = re.compile(r"[0-9a-f]{64}")
+#: base64 of a 3309-byte ML-DSA-65 signature is 4412 characters.
+_SIG_PQ_CHARS = 4500
+
+#: Results of ML-DSA checks already made, by what was checked. A check
+#: always gives the same answer, and there may be 200 seals to look at
+#: every time the Activity window or a sync looks.
+_CHECKED = {}
+_CHECKED_LIMIT = 4096
+
+
+def _clean_seal(seal):
+    """A stored seal in its one form, or None for junk. A seal is signed as
+    a whole, so one bad part makes all of it junk."""
+    if not isinstance(seal, dict):
+        return None
+    seal_id, by, at = seal.get("id"), seal.get("by"), seal.get("at")
+    covers, sig = seal.get("covers"), seal.get("sig_pq")
+    if not (isinstance(seal_id, str) and _SEAL_ID.fullmatch(seal_id)
+            and isinstance(by, str) and 0 < len(by) <= 64
+            and isinstance(at, str) and 0 < len(at) <= 40
+            and isinstance(sig, str) and 0 < len(sig) <= _SIG_PQ_CHARS
+            and isinstance(covers, list) and 0 < len(covers) <= CHANGES_LIMIT):
+        return None
+    clean = []
+    for pair in covers:
+        if not (isinstance(pair, list) and len(pair) == 2
+                and isinstance(pair[0], str) and 0 < len(pair[0]) <= 32
+                and isinstance(pair[1], str) and _HASH.fullmatch(pair[1])):
+            return None
+        clean.append([pair[0], pair[1]])
+    return {"id": seal_id, "by": by, "at": at, "covers": clean, "sig_pq": sig}
+
+
+def seals_of(data) -> list:
+    """A vault's seals as stored, cleaned (junk dropped), oldest first.
+    Not trimmed against the log: :func:`merge_seals` does that."""
+    raw = data.get(SEALS_KEY) if isinstance(data, dict) else None
+    found = (_clean_seal(s) for s in (raw if isinstance(raw, list) else []))
+    return sorted((s for s in found if s is not None),
+                  key=lambda s: (s["at"], s["id"]))
+
+
+def line_hash(vault_hex: str, line: dict) -> str:
+    """What a seal lists for a line: SHA-256 of the line's signed message."""
+    return hashlib.sha256(message(vault_hex, line)).hexdigest()
+
+
+def seal_message(vault_hex: str, seal: dict) -> bytes:
+    """What a seal's ML-DSA-65 signature covers: the vault, the seal's id,
+    author and time, and every (line id, line hash) it lists."""
+    label = account_crypto.NOW.label("change seal")
+    return json.dumps([label.decode("ascii"), vault_hex, seal["id"], seal["by"],
+                       seal["at"], [list(p) for p in seal["covers"]]],
+                      separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def seal_valid(seal: dict, vault_hex: str, mldsa_key) -> bool:
+    """Does ``seal`` carry a good ML-DSA-65 signature by ``mldsa_key`` (the
+    author's checked public key) for this vault? Never raises."""
+    seal = _clean_seal(seal)
+    if seal is None or not mldsa_key:
+        return False
+    text = seal_message(vault_hex, seal)
+    what = hashlib.sha256(bytes(mldsa_key) + b"|" + text + b"|"
+                          + seal["sig_pq"].encode("ascii", "replace")).digest()
+    found = _CHECKED.get(what)
+    if found is None:
+        found = account_crypto.verify_pq(bytes(mldsa_key), text, seal["sig_pq"])
+        if len(_CHECKED) >= _CHECKED_LIMIT:
+            _CHECKED.clear()
+        _CHECKED[what] = found
+    return found
+
+
+def merge_seals(*lists, log) -> list:
+    """
+    The seals of several copies of a vault, each once (by id), oldest
+    first. A seal is kept while it lists at least one line still in ``log``
+    (the merged log); of those the newest SEALS_LIMIT stay. Deterministic,
+    like :func:`merge`: two devices with the same seals and log agree.
+    """
+    live = {l["id"] for l in (_clean(l) for l in log or []) if l is not None}
+    found = {}
+    for seals in lists:
+        for raw in seals or []:
+            seal = _clean_seal(raw)
+            if seal is None:
+                continue
+            was = found.get(seal["id"])
+            # Two different seals under one id cannot both be genuine: the
+            # same one is chosen on every device.
+            if was is None or _plain(seal) < _plain(was):
+                found[seal["id"]] = seal
+    kept = [s for s in found.values()
+            if any(pair[0] in live for pair in s["covers"])]
+    kept.sort(key=lambda s: (s["at"], s["id"]))
+    return kept[-SEALS_LIMIT:]
+
+
+def _plain(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def unsealed(keyset: dict, vault_hex: str, username: str, lines,
+             seals=()) -> list:
+    """
+    ``username``'s lines (cleaned) that no seal of theirs covers yet: what
+    their next seal lists. Only lines whose Ed25519 signature is this
+    keyset's own count -- a line someone else wrote under this name is
+    never vouched for -- and only seals whose ML-DSA signature is this
+    keyset's own count as covering (one forged under this name would
+    otherwise keep lines from ever being sealed).
+    """
+    signing = account_crypto.signing_key_of(keyset)
+    mldsa = account_crypto.mldsa_public_of(keyset)
+    covered = set()
+    for seal in seals or []:
+        seal = _clean_seal(seal)
+        if seal is not None and seal["by"] == username \
+                and seal_valid(seal, vault_hex, mldsa):
+            covered.update(pair[0] for pair in seal["covers"])
+    pending = []
+    for raw in lines or []:
+        line = _clean(raw)
+        if line is None or line["by"] != username or line["id"] in covered:
+            continue
+        if check(line, vault_hex, signing) == OK:
+            pending.append(line)
+    return pending[-CHANGES_LIMIT:]
+
+
+def make_seal(keyset: dict, vault_hex: str, username: str, lines,
+              seals=()):
+    """
+    One new seal by ``username`` over their lines in ``lines`` that none of
+    their ``seals`` covers yet (:func:`unsealed`), or None when there are
+    none. The caller decides whether the account seals at all (its
+    post-quantum protection is ready).
+    """
+    pending = unsealed(keyset, vault_hex, username, lines, seals)
+    if not pending:
+        return None
+    seal = {"id": os.urandom(8).hex(), "by": username, "at": vault.history_now(),
+            "covers": [[l["id"], line_hash(vault_hex, l)] for l in pending]}
+    seal["sig_pq"] = account_crypto.sign_pq(keyset, seal_message(vault_hex, seal))
+    return seal
+
+
+def pq_checked(line: dict, seals, vault_hex: str, mldsa_key) -> bool:
+    """
+    Is ``line`` post-quantum checked: does a seal by the SAME author list
+    its id with the hash of its current message, and does that seal's
+    signature verify with ``mldsa_key`` (the author's checked ML-DSA-65
+    key)? A seal that does not verify, or lists another hash, is simply
+    not counted (see :func:`seal_problems`); it never makes a line bad.
+    """
+    if not mldsa_key:
+        return False
+    line = _clean(line)
+    if line is None:
+        return False
+    want = [line["id"], line_hash(vault_hex, line)]
+    for seal in seals or []:
+        seal = _clean_seal(seal)
+        if seal is not None and seal["by"] == line["by"] \
+                and want in seal["covers"] \
+                and seal_valid(seal, vault_hex, mldsa_key):
+            return True
+    return False
+
+
+def seal_problems(lines, seals, vault_hex: str, key_for) -> list:
+    """
+    The seals that were ignored, for a note on the screen: (seal id, author,
+    why) for each seal whose author's ML-DSA key is known here (``key_for``
+    gives it, or None) but whose signature does not verify, or which lists
+    a line of this log with a hash that is not the line's.
+    """
+    by_id = {l["id"]: l for l in (_clean(l) for l in lines or []) if l}
+    problems = []
+    for seal in seals or []:
+        seal = _clean_seal(seal)
+        key = key_for(seal["by"]) if seal is not None else None
+        if not key:
+            continue
+        if not seal_valid(seal, vault_hex, key):
+            problems.append((seal["id"], seal["by"], "signature"))
+            continue
+        for line_id, digest in seal["covers"]:
+            line = by_id.get(line_id)
+            if line is not None and (line["by"] != seal["by"]
+                                     or line_hash(vault_hex, line) != digest):
+                problems.append((seal["id"], seal["by"], "line changed"))
+                break
+    return problems
 
 
 # ---------------------------------------------------------------------------

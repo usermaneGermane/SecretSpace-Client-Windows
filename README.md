@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 4** (4.16.0). It has everything
+**This README describes SecretSpace 4** (4.17.0). It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
 [Upgrading from 3.x](#upgrading-from-3x) first: your account is converted
@@ -130,6 +130,25 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 4.17: post-quantum seals on the change log
+
+Every line of a vault's **Activity** is signed by the account that made it
+(Ed25519), so nobody can write a line under someone else's name. With
+**Post-quantum protection** on, your lines now also get a **seal**: at each
+sync, one **ML-DSA-65** signature over all of your lines that are not
+sealed yet (their ids and a hash of exactly what each line says).
+
+- In *Vaults → Activity*, a line checked by its author's seal shows
+  **· post-quantum** next to it. For another member's lines that needs their
+  checked post-quantum keys on this PC: **Check signatures** fetches them.
+- A seal that does not check out is ignored, and Activity says so under the
+  list; it never makes a line look forged. Whether a line is genuine is
+  still decided by its own signature.
+- One seal per sync, not one signature per line: about 4.4 KB per seal, at
+  most 200 seals per vault, and a seal goes once none of its lines is left
+  in the log. An older SecretSpace keeps the seals as they are.
+- Nothing changes on the server: the seals travel inside the encrypted vault.
 
 ## New in 4.16: post-quantum signatures on vault keys
 

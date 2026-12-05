@@ -50,9 +50,12 @@ CONTENT_FIELDS = ("site", "username", "password", "notes", "totp", "url",
                   "archived_at")
 
 #: The top-level keys of a vault this version knows and looks after itself.
-#: Any other was written by a newer SecretSpace; see merge_extra.
-KNOWN_VAULT_KEYS = frozenset(("accounts", "sync", "changes", "base_origin",
-                              "archive_purge_days", NEEDS_KEY))
+#: Any other was written by a newer SecretSpace; see merge_extra. The
+#: change log ("changes") and its post-quantum seals ("change_seals", 4.17)
+#: are merged by account_sync.AccountSync on their own rules; an app from
+#: before 4.17 keeps "change_seals" as a key it does not know.
+KNOWN_VAULT_KEYS = frozenset(("accounts", "sync", "changes", "change_seals",
+                              "base_origin", "archive_purge_days", NEEDS_KEY))
 
 #: Conflict resolutions.
 KEEP_LOCAL = "local"
