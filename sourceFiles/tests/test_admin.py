@@ -185,7 +185,7 @@ def test_status(server, admin):
     assert facts["HTTPS"][1] == "warn" and "http://" in facts["HTTPS"][0]
     assert facts["Sign-up"][0].startswith("Open")
     assert " free of " in facts["Disk"][0]
-    assert facts["Oldest app it takes"][0] == "Linux 2.0.0  ·  Windows 4.0.0"
+    assert facts["Oldest app it takes"][0] == "Android 5.0.0  ·  Ios 5.0.0  ·  Linux 5.0.0  ·  Windows 5.0.0"
 
 
 def test_status_with_https_shows_the_certificate(server, admin, tmp_path):

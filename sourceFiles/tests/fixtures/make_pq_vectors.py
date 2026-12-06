@@ -34,6 +34,10 @@ What is in it:
   (with what key_message is made of, and the Ed25519 ``key_sig`` beside it)
   must verify; the bad ones (tampered, another message, another key, wrong
   length, empty, junk) must NOT -- and must not crash the verifier.
+- ``fingerprint_v2`` (5.0, DESIGN-PQC.md §14 item 6): fixed keysets -> the
+  fingerprint v2 over X25519 + Ed25519 + ML-KEM-768 + ML-DSA-65 public keys
+  (and ``fingerprint_v1``, the 4.x one), with the exact bytes hashed.
+  Deterministic.
 - ``pq_change_seals`` (step 2b, DESIGN-PQC.md §13): fixed change-log lines
   (Ed25519-signed, deterministic) with each line's ``hash`` (SHA-256 of
   changelog.message), the authors' keys, and seals made here. Verify only
@@ -241,6 +245,27 @@ def groups() -> dict:
                                  "key_sig_pq": sig})
 
     v["pq_change_seals"] = change_seals(people)
+
+    # SecretSpace 5.0 (DESIGN-PQC.md §14 item 6): fingerprint v2 =
+    # SHA-256(label("fingerprint v2") + x25519 + ed25519 + mlkem + mldsa),
+    # shown as 6 x 4 digits (the first 12 bytes of the digest as a big-endian
+    # number mod 10^24, zero-padded). Deterministic. ``fingerprint_v1`` is
+    # the 4.x one over x25519 + ed25519, still shown for an account without
+    # PQ keys; ``hashed`` is everything the v2 digest covers, in order.
+    v["fingerprint_v2"] = []
+    for user, ks in people:
+        x, ed = ac.public_key_of(ks), ac.signing_key_of(ks)
+        kem, dsa = ac.mlkem_public_of(ks), ac.mldsa_public_of(ks)
+        hashed = ac.NOW.label("fingerprint v2") + x + ed + kem + dsa
+        v["fingerprint_v2"].append({
+            "username": user, "keyset": ks,
+            "public_key": b64(x), "signing_key": b64(ed),
+            "mlkem_public": b64(kem), "mldsa_public": b64(dsa),
+            "label": ac.NOW.label("fingerprint v2").decode("ascii"),
+            "hashed": b64(hashed),
+            "sha256": hashlib.sha256(hashed).hexdigest(),
+            "fingerprint_v2": ac.fingerprint_v2(x, ed, kem, dsa),
+            "fingerprint_v1": ac.fingerprint(x + ed)})
     return v
 
 

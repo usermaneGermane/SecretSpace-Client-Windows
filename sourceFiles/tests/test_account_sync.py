@@ -141,7 +141,7 @@ def test_a_server_without_accounts_says_so(server, device, monkeypatch):
     monkeypatch.setattr(account_sync.AccountServer, "health",
                         lambda self: {"ok": True, "service": "secretspace-sync"})
     account = new_account().save()
-    with pytest.raises(SyncError, match="2.1.0 or newer"):
+    with pytest.raises(SyncError, match="5.0.0 or newer"):
         account_sync.connect(account, server.url, "", TOKEN)
 
 
