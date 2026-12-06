@@ -393,6 +393,15 @@ class Account:
         found = self.contact(username)
         return found["signing_key"] if found else None
 
+    def mldsa_key_for(self, username: str):
+        """The ML-DSA-65 key to check ``username``'s post-quantum seals
+        with (changelog.pq_checked), or None: this account's own, or a
+        contact's that was stored once its signatures checked out."""
+        if username == self.username:
+            return account_crypto.mldsa_public_of(self.keyset)                 if account_crypto.pq_available() else None
+        found = self.contact(username)
+        return found.get("mldsa_public") if found else None
+
     # -- post-quantum protection (DESIGN-PQC.md, owner decision D1) -----------
     @property
     def pq_enabled(self) -> bool:

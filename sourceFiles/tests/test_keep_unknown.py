@@ -197,7 +197,7 @@ def test_the_known_keys_are_the_ones_the_code_uses():
     import sync_client
     assert sync.KNOWN_VAULT_KEYS == {
         "accounts", sync_client.SETTINGS_KEY, changelog.CHANGES_KEY,
-        vault.BASE_ORIGIN_KEY, vault.ARCHIVE_PURGE_KEY, vault.NEEDS_KEY}
+        changelog.SEALS_KEY, vault.BASE_ORIGIN_KEY, vault.ARCHIVE_PURGE_KEY, vault.NEEDS_KEY}
 
 
 # --- the signed change log ---------------------------------------------------

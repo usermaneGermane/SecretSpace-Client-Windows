@@ -565,8 +565,13 @@ def _backfill_one(account: accounts.Account, server: "AccountServer",
     key_sig = str(copy.get("key_sig") or "")
     if not ours or not wrapped or not key_sig or copy.get("key_sig_pq"):
         return False
-    message = key_message(vault_id, generation, member, wrapped,
-                          account.username)
+    try:
+        message = key_message(vault_id, generation, member, wrapped,
+                              account.username)
+    except (CryptoError, ValueError, TypeError):
+        # A copy the server lists with a wrapped key that is not one (junk):
+        # nothing to sign, and no reason to stop the sync -- skip it.
+        return False
     if not account_crypto.verify(account_crypto.signing_key_of(account.keyset),
                                  message, key_sig):
         return False
@@ -729,6 +734,9 @@ class AccountSync:
         self._fingerprint = None
         self._remote_log = []
         self._log_in = self._log_out = False
+        # Post-quantum seals on the log (DESIGN-PQC.md §13, step 2b).
+        self._remote_seals = []
+        self._seals_in = self._seals_out = self._seal_due = False
         # The server still holds this vault as SecretSpace 3 wrote it, and
         # the vault itself is in the current format (the personal vault of
         # a converted account): it is uploaded again as it is here.
@@ -768,10 +776,13 @@ class AccountSync:
             changelog.lines_of(local_vault), self._remote_log)}
         self._log_in = merged != here            # lines to take from the server
         self._log_out = merged != there and blob is not None   # ... to give it
+        self._prepare_seals(local_vault, remote, blob is not None)
         if vault.too_new(remote) or vault.too_new(local_vault):
             # Only taken, as it is. With changes of this device's own it is
             # left alone: they stay here until SecretSpace is updated.
-            if self.result.needs_push or self.first_push or self._log_out:
+            self._seal_due = False
+            if self.result.needs_push or self.first_push or self._log_out \
+                    or self._seals_out:
                 raise NeedsNewerApp(
                     f"“{self.file.name}” was changed by a newer SecretSpace, "
                     "and this PC has changes of its own in it. They stay on "
@@ -779,11 +790,57 @@ class AccountSync:
             self._reformat = False
         return self.result
 
+    def _prepare_seals(self, local_vault: dict, remote: dict, on_server: bool):
+        """
+        The log's post-quantum seals (DESIGN-PQC.md §13): which side lacks
+        some, and whether this account owes one. Seals are made HERE, at
+        sync, not at each save (changelog.record): one sync is one batch, so
+        an author adds at most one seal (about 4.4 KB) per sync however many
+        saves came before it -- and every way lines are written (the app,
+        the command line, a move) is covered by this one place.
+        """
+        log = changelog.merge(changelog.lines_of(local_vault), self._remote_log)
+        self._remote_seals = changelog.seals_of(remote)
+        local_seals = changelog.seals_of(local_vault)
+        seals = changelog.merge_seals(local_seals, self._remote_seals, log=log)
+        found = {changelog.seal_key(s) for s in seals}
+        self._seals_in = bool(found - {changelog.seal_key(s)
+                                       for s in local_seals})
+        self._seals_out = on_server and bool(
+            found - {changelog.seal_key(s) for s in self._remote_seals})
+        self._seal_due = False
+        if self.file.can_write and self.account.pq_ready:
+            try:
+                self._seal_due = bool(changelog.unsealed(
+                    self.account.keyset, self.file.hex, self.account.username,
+                    log, seals))
+            except Exception:
+                pass            # a seal is worth less than the sync
+
+    def _seal(self, local_vault: dict, merged: dict, log: list) -> bool:
+        """Put the merged seals into ``merged``, with this account's new
+        one when it owes one. Returns whether a seal was made."""
+        seals = changelog.merge_seals(changelog.seals_of(local_vault),
+                                      self._remote_seals, log=log)
+        made = None
+        if self._seal_due and self.account.pq_ready:
+            try:
+                made = changelog.make_seal(self.account.keyset, self.file.hex,
+                                           self.account.username, log, seals)
+            except Exception:
+                made = None     # never stops a sync; the next one tries again
+            if made is not None:
+                seals = changelog.merge_seals(seals, [made], log=log)
+        if seals or changelog.SEALS_KEY in merged:
+            merged[changelog.SEALS_KEY] = seals
+        return made is not None
+
     def has_work(self) -> bool:
         return (self.result is not None and self.result.changed) \
             or self.base_ignored or self.first_push \
-            or self._log_in \
-            or ((self._log_out or self._reformat) and self.file.can_write)
+            or self._log_in or self._seals_in \
+            or ((self._log_out or self._reformat or self._seals_out
+                 or self._seal_due) and self.file.can_write)
 
     def commit(self, local_vault: dict, choices=None) -> dict:
         if self.result is None:
@@ -797,13 +854,15 @@ class AccountSync:
         log = changelog.merge(changelog.lines_of(local_vault), self._remote_log)
         if log or changelog.CHANGES_KEY in merged:
             merged[changelog.CHANGES_KEY] = log
+        sealed = self._seal(local_vault, merged, log)
         # Saved here first, then pushed: if the network fails in between,
         # this device holds the merge and the next sync pushes it.
         self.file.save(merged)
         # A reader only ever takes: the server would refuse its upload, and
         # it has nothing of its own to give.
         if (self.result.needs_push or self.first_push or self._log_out
-                or self._reformat) and self.file.can_write:
+                or self._reformat or self._seals_out or sealed) \
+                and self.file.can_write:
             self.revision = self.server.put_vault(
                 self.file.hex, self.file.encrypt_for_server(merged),
                 self.revision)

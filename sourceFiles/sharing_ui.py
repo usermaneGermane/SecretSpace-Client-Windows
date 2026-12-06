@@ -481,15 +481,41 @@ def _fingerprint_dialog(app, keys, sharing) -> bool:
 # ==========================================================================
 def activity_rows(account, vault_id, data) -> list:
     """
-    The vault's log for the screen, newest first: (when, who, what, state)
-    with state one of changelog.OK / BAD / UNKNOWN.
+    The vault's log for the screen, newest first: (when, who, what, state,
+    pq) with state one of changelog.OK / BAD / UNKNOWN (Ed25519, which alone
+    decides), and pq True when a post-quantum seal by the line's author
+    checks it (changelog.pq_checked; DESIGN-PQC.md §13).
     """
+    seals = changelog.seals_of(data)
+    keys = {}
     rows = []
     for line in reversed(changelog.lines_of(data)[-ACTIVITY_SHOWN:]):
         state = changelog.check(line, vault_id,
                                 account.signing_key_for(line["by"]))
-        rows.append((line["at"], line["by"], changelog.describe(line), state))
+        if line["by"] not in keys:
+            keys[line["by"]] = account.mldsa_key_for(line["by"])
+        pq = bool(seals) and changelog.pq_checked(line, seals, vault_id,
+                                                  keys[line["by"]])
+        rows.append((line["at"], line["by"], changelog.describe(line), state,
+                     pq))
     return rows
+
+
+def ignored_seals(account, vault_id, data) -> list:
+    """The post-quantum seals that did not check out, for a note: (seal
+    id, author, why). They are ignored; a line is never bad for it."""
+    return changelog.seal_problems(changelog.lines_of(data),
+                                   changelog.seals_of(data), vault_id,
+                                   account.mldsa_key_for)
+
+
+def _sealed_without_keys(account, data) -> set:
+    """Authors with seals in this vault whose post-quantum keys this PC
+    does not hold yet: Check signatures fetches them."""
+    return {s["by"] for s in changelog.seals_of(data)
+            if s["by"] != account.username
+            and account.contact(s["by"]) is not None
+            and not account.mldsa_key_for(s["by"])}
 
 
 def activity_dialog(app, vault_id):
@@ -507,18 +533,22 @@ def activity_dialog(app, vault_id):
     def rebuild():
         for child in listing.winfo_children():
             child.destroy()
-        rows = activity_rows(account, vault_id, app.vaults.get(vault_id, {}))
+        data = app.vaults.get(vault_id, {})
+        rows = activity_rows(account, vault_id, data)
         if not rows:
             ctk.CTkLabel(listing, text="Nothing yet. Changes made from this "
                          "version on are listed here.", font=F(T.label),
                          text_color=MUTED).grid(row=0, column=0, columnspan=2,
                                                 pady=SP.empty)
-        unknown = set()
-        for i, (when, who, what, state) in enumerate(rows):
+        unknown = set(_sealed_without_keys(account, data))
+        for i, (when, who, what, state, pq) in enumerate(rows):
             ctk.CTkLabel(listing, text=local_time(when), width=140, anchor="w",
                          font=F(T.small), text_color=MUTED).grid(
                 row=i, column=0, sticky="nw", padx=(SP.s, SP.s), pady=SP.xs)
             text, colour = f"{who} {what}", TEXT
+            if pq and state == changelog.OK:
+                # Also checked by the author's ML-DSA-65 seal (step 2b).
+                text += "  · post-quantum"
             if state == changelog.BAD:
                 text += "\n⚠ The signature does not match " \
                         f"{who}'s key: this line may not be theirs."
@@ -530,6 +560,16 @@ def activity_dialog(app, vault_id):
             ctk.CTkLabel(listing, text=text, anchor="w", justify="left",
                          wraplength=440, font=F(T.label), text_color=colour).grid(
                 row=i, column=1, sticky="w", pady=SP.xs)
+        ignored = ignored_seals(account, vault_id, data) if rows else []
+        if ignored:
+            who = ", ".join(sorted({by for _, by, _ in ignored}))
+            ctk.CTkLabel(listing, text=f"{len(ignored)} post-quantum seal(s) "
+                         f"by {who} did not check out and were ignored. The "
+                         "lines above are judged by their own signatures.",
+                         anchor="w", justify="left", wraplength=580,
+                         font=F(T.small), text_color=MUTED).grid(
+                row=len(rows), column=0, columnspan=2, sticky="w",
+                padx=(SP.s, 0), pady=(SP.m, SP.xs))
         check.configure(state="normal" if unknown and account.server
                         else "disabled")
         return unknown
@@ -547,6 +587,9 @@ def activity_dialog(app, vault_id):
                     continue            # no such account any more
                 if keys["status"] == "new":
                     account_sync.trust_contact(account, keys, False)
+                else:
+                    # A known contact's post-quantum keys, for their seals.
+                    account_sync.note_pq_keys(account, keys)
 
         _with_server(app, work, lambda _: top.winfo_exists() and rebuild(),
                      lambda e: app.toast(str(e), "error"))

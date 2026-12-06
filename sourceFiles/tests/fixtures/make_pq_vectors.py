@@ -34,6 +34,21 @@ What is in it:
   (with what key_message is made of, and the Ed25519 ``key_sig`` beside it)
   must verify; the bad ones (tampered, another message, another key, wrong
   length, empty, junk) must NOT -- and must not crash the verifier.
+- ``pq_change_seals`` (step 2b, DESIGN-PQC.md §13): fixed change-log lines
+  (Ed25519-signed, deterministic) with each line's ``hash`` (SHA-256 of
+  changelog.message), the authors' keys, and seals made here. Verify only
+  (ML-DSA signing is randomised). A seal's ``id`` is content-addressed:
+  the first 16 hex of SHA-256 over the raw ``sig_pq`` bytes; the signature
+  does not cover the id. Each seal case gives the seal, ``id_valid`` (is
+  the id that hash; a seal whose id is not is junk and dropped), its
+  ``message`` (changelog.seal_message, deterministic from the seal),
+  ``sig_valid`` (the id is valid AND ``sig_pq`` verifies with the ML-DSA
+  key of the seal's ``by``) and ``checks``: the ids of the lines that seal
+  alone makes post-quantum checked (changelog.pq_checked with each line
+  author's key). Bad cases: a seal by another author than the lines, a
+  name changed after signing, a line hash changed (re-signed and not), a
+  signature byte changed (id left, and id made anew), an id that is not
+  its signature's hash, a seal signed with another account's key.
 
 Running this script keeps the groups already in ``pq-vectors.json`` as they
 are (their random parts would otherwise change on every run) and adds the
@@ -224,7 +239,88 @@ def groups() -> dict:
         v["pq_key_sigs"].append({"why": why, "valid": False,
                                  "mldsa_public": public, "message": message,
                                  "key_sig_pq": sig})
+
+    v["pq_change_seals"] = change_seals(people)
     return v
+
+
+def change_seals(people) -> dict:
+    import changelog
+    (alex, alex_ks), (maria, maria_ks) = people[0], people[1]
+    vault_hex = seeded(400)[:16].hex()
+    lines = []
+    for n, (who, ks, action, title, fields) in enumerate((
+            (alex, alex_ks, "added", "Router", []),
+            (alex, alex_ks, "edited", "Router", ["password"]),
+            (maria, maria_ks, "edited", "Mail", ["username", "notes"]),
+            (alex, alex_ks, "archived", "Old VPN", []))):
+        line = {"id": seeded(410 + n)[:8].hex(),
+                "at": f"2026-12-05T10:0{n}:00+00:00", "by": who,
+                "action": action, "entry": seeded(420 + n)[:8].hex(),
+                "title": title, "fields": fields, "count": 0, "sig": "",
+                "v": ac.NOW.number}
+        line["sig"] = ac.sign(ks, changelog.message(vault_hex, line))
+        lines.append(line)
+    keys = {alex: ac.mldsa_public_of(alex_ks), maria: ac.mldsa_public_of(maria_ks)}
+
+    def seal(n, by, covered, signer, hashes=None):
+        found = {"by": by, "at": f"2026-12-05T11:0{n}:00+00:00",
+                 "covers": [[l["id"], (hashes or {}).get(
+                     l["id"], changelog.line_hash(vault_hex, l))]
+                     for l in covered]}
+        sig = ac.sign_pq(signer, changelog.seal_message(vault_hex, found))
+        return {"id": changelog.seal_id_of(sig), **found, "sig_pq": sig}
+
+    def resigned(found):
+        return dict(found, id=changelog.seal_id_of(found["sig_pq"]))
+
+    alex_lines = [l for l in lines if l["by"] == alex]
+    good = seal(0, alex, alex_lines, alex_ks)
+    cases = [("good: alex seals his three lines", good),
+             ("good: Mária seals her line", seal(1, maria, [lines[2]], maria_ks)),
+             ("seal by another author than the line (alex lists Mária's line)",
+              seal(2, alex, [lines[2]], alex_ks)),
+             ("name changed after signing", dict(good, by=maria)),
+             ("line hash changed after signing",
+              dict(good, covers=[[good["covers"][0][0], "0" * 64]]
+                   + good["covers"][1:])),
+             ("line hash changed and re-signed (the line itself is not that)",
+              seal(3, alex, alex_lines, alex_ks,
+                   {alex_lines[0]["id"]: "0" * 64})),
+             ("signature byte changed (the id left as it was)",
+              dict(good, sig_pq=_flip(good["sig_pq"], 100))),
+             ("signature byte changed (the id made anew from it)",
+              resigned(dict(good, sig_pq=_flip(good["sig_pq"], 100)))),
+             ("id not the hash of its signature", dict(good, id="0" * 16)),
+             ("signed with another account's key (Mária's, by says alex)",
+              seal(4, alex, alex_lines, maria_ks))]
+    out = []
+    for why, found in cases:
+        valid = changelog.seal_valid(found, vault_hex, keys[found["by"]])
+        checks = [l["id"] for l in lines
+                  if changelog.pq_checked(l, [found], vault_hex, keys[l["by"]])]
+        out.append({"why": why, "seal": found,
+                    "id_valid": found["id"] == changelog.seal_id_of(
+                        found["sig_pq"]),
+                    "sig_valid": valid,
+                    "message": b64(changelog.seal_message(vault_hex, found)),
+                    "checks": checks})
+    expect = [(True, True, 3), (True, True, 1), (True, True, 0),
+              (True, False, 0), (True, False, 0), (True, True, 2),
+              (False, False, 0), (True, False, 0), (False, False, 0),
+              (True, False, 0)]
+    if [(c["id_valid"], c["sig_valid"], len(c["checks"])) for c in out] \
+            != expect:
+        raise SystemExit("unexpected seal results: "
+                         + repr([(c["why"], c["sig_valid"], c["checks"])
+                                 for c in out]))
+    return {"vault_hex": vault_hex,
+            "authors": {who: {"signing_key": b64(ac.signing_key_of(ks)),
+                              "mldsa_public": b64(keys[who])}
+                        for who, ks in ((alex, alex_ks), (maria, maria_ks))},
+            "lines": [dict(l, hash=changelog.line_hash(vault_hex, l))
+                      for l in lines],
+            "seals": out}
 
 
 if __name__ == "__main__":
