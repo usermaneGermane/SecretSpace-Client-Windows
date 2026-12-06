@@ -64,7 +64,7 @@ FEATURE_SIGNED_KEYS = "signed-keys"
 #: This version syncs with nothing older than MIN_SERVER, the first release
 #: that has it (the README's Compatibility table says the same; a test checks).
 FEATURE_FORMAT_2 = "format-2"
-MIN_SERVER = "2.1.0"
+MIN_SERVER = "5.0.0"
 
 #: ... and of one with the server admin API (SecretSpace Server 2.5.0 on
 #: Linux, 2.4.0 on Windows): Settings -> Sync -> Server admin (admin_ui.py).
@@ -75,14 +75,21 @@ ADMIN_TOO_OLD = ("This server is too old for the admin window: it needs "
 #: ... and of one that keeps accounts' post-quantum keys and hybrid wrapped
 #: keys (DESIGN-PQC.md step 1: SecretSpace Server 2.6.0 Linux / 2.5.0 Windows).
 FEATURE_PQ = "pq1"
-PQ_TOO_OLD = ("This server cannot keep post-quantum keys yet: it needs "
-              "SecretSpace Server 2.6.0 (Linux) / 2.5.0 (Windows) or newer. "
-              "Post-quantum protection stays off.")
 
 #: ... and of one that keeps an ML-DSA-65 signature (``key_sig_pq``) next to
 #: each wrapped key's Ed25519 one, and takes a missing one afterwards
 #: (POST /v2/vaults/{id}/key-sig-pq): DESIGN-PQC.md step 2a.
 FEATURE_PQ2 = "pq2"
+
+#: ... and of SecretSpace Server 5.0, which takes only post-quantum wrapped
+#: keys, each with its ML-DSA signature (DESIGN-PQC.md §14). This version
+#: writes nothing else, so it needs that server (MIN_SERVER).
+FEATURE_PQ_ONLY = "pq-only"
+
+#: What sharing with an account that has no post-quantum keys says.
+NO_PQ_KEYS = ("“{name}” has no post-quantum keys yet, and SecretSpace 5.0 "
+              "shares vaults only post-quantum. Ask {name} to update "
+              "SecretSpace to 5.0 and sync once, then try again.")
 
 
 class NeedsNewerApp(SyncError):
@@ -143,7 +150,8 @@ class AccountServer(SyncClient):
                             "on this device. Update SecretSpace, then sync "
                             "again. Nothing was changed.")
         if API_VERSION not in (health.get("api") or [1]) or \
-                FEATURE_FORMAT_2 not in self._features:
+                FEATURE_FORMAT_2 not in self._features or \
+                FEATURE_PQ_ONLY not in self._features:
             raise SyncError("This server is too old for this SecretSpace: it "
                             f"needs SecretSpace Server {MIN_SERVER} or newer. Update "
                             "the server, then sync again. Nothing was "
@@ -391,10 +399,10 @@ def sign_key(account: accounts.Account, vault_hex: str, generation: int,
 
 
 def signs_pq(account: accounts.Account, server: "AccountServer") -> bool:
-    """Does this device add ``key_sig_pq`` to the keys it signs (step 2a)?
-    Its own PQ protection is ready (switch on, keys on the server) and the
-    server keeps the field (pq2)."""
-    return account.pq_ready and server.has_pq2()
+    """Does this device add ``key_sig_pq`` to the keys it signs? Always from
+    5.0 (DESIGN-PQC.md §14 item 2): the server (pq-only) refuses a wrapped
+    key without one. False only where this Python has no ML-DSA."""
+    return account.pq_ready
 
 
 def sign_key_pq(account: accounts.Account, server: "AccountServer",
@@ -429,7 +437,7 @@ def _signer_mldsa(account: accounts.Account, server: "AccountServer",
 
 
 def check_key(account: accounts.Account, server: "AccountServer", there: dict,
-              name: str, held_from: str = None) -> str:
+              name: str, held_from: str = None, own_pq_known: bool = None) -> str:
     """
     Decide whether to take the vault key the server lists (``there``, one
     vault of /v2/me) or raise :class:`KeyNotTrusted`. Returns who signed it.
@@ -445,10 +453,22 @@ def check_key(account: accounts.Account, server: "AccountServer", there: dict,
       someone whose fingerprint the user has compared. A name the server
       could have introduced on its own is not enough to replace a key.
 
-    Post-quantum (DESIGN-PQC.md step 2a): when the key also carries
-    ``key_sig_pq``, it must verify with the signer's checked ML-DSA key too,
-    or the key is refused. Without one, Ed25519 alone is taken (keys signed
-    before the signer turned post-quantum on).
+    Post-quantum (DESIGN-PQC.md §14 item 3, 5.0): when the signer's PQ keys
+    are known here, ``key_sig_pq`` is REQUIRED and must verify with the
+    signer's checked ML-DSA key, or the key is refused. Known means:
+
+    - this account's own, once this device has seen them on the server
+      (``own_pq_known``; default ``account.pq_keys_seen``, as it was before
+      this sync published anything; it never goes back, so a server that
+      hides the keys later cannot reopen the window): the device that published them
+      back-filled every copy this account signed in that same sync;
+    - a contact's stored (pinned) PQ keys, or the checked ones just looked
+      up for a signer seen for the first time.
+
+    A key without ``key_sig_pq`` from a signer whose PQ keys are not known
+    here is taken on Ed25519 alone: the back-fill window, closed by the
+    signer's next sync (back-fill runs at every sync). A ``key_sig_pq`` that
+    is there is always checked, as in step 2a.
     """
     signer = str(there.get("key_signer") or "")
     sig = str(there.get("key_sig") or "")
@@ -490,7 +510,20 @@ def check_key(account: accounts.Account, server: "AccountServer", there: dict,
             "of this vault was sent. If this keeps happening, do not trust "
             "this server with that vault.")
     noted = None
-    if pq_sig:
+    if not pq_sig:
+        if signer == account.username:
+            known = account.pq_keys_seen if own_pq_known is None \
+                else own_pq_known
+        else:
+            known = bool((looked or seen or {}).get("mldsa_public"))
+        if known:
+            raise KeyNotTrusted(
+                f"The key the server offers for the vault “{name}” has no "
+                f"post-quantum signature, though “{signer}” has post-quantum "
+                "keys and SecretSpace 5.0 requires it. Nothing was changed, "
+                f"and nothing of this vault was sent. {signer} adds it with "
+                "their next sync; sync again after that.")
+    else:
         mldsa, noted = _signer_mldsa(account, server, signer, seen, looked)
         if not mldsa:
             raise KeyNotTrusted(
@@ -515,9 +548,10 @@ def check_key(account: accounts.Account, server: "AccountServer", there: dict,
 def backfill_key_sig_pq(account: accounts.Account, server: "AccountServer",
                         vault_id: str, there: dict) -> bool:
     """
-    Step 2a back-fill: the copies of a vault key that this account signed
-    with Ed25519 before its PQ protection was ready get their ``key_sig_pq``
-    now, so existing vaults gain it without a new key.
+    Back-fill (step 2a; every sync from 5.0): the copies of a vault key
+    that this account signed with Ed25519 before it had post-quantum keys
+    get their ``key_sig_pq`` now, so existing vaults gain it without a new
+    key.
 
     - Its own copy (``there``, from /v2/me).
     - Other members' copies it signed (an owner who shared or changed the
@@ -692,7 +726,10 @@ def connect(account: accounts.Account, url: str, ca_file: str,
                 "signing_key": account.signing_key,
                 "recovery_proof": base64.b64encode(account_crypto.recovery_proof(
                     account.keyset)).decode("ascii"),
-                "personal_vault": account.vault_id.hex()})
+                "personal_vault": account.vault_id.hex(),
+                # The four post-quantum fields: a 5.0 server requires them.
+                **account_crypto.sign_pq_keys(account.keyset,
+                                              account.username)})
         except Conflict409:
             raise SyncError(
                 f"The server already has an account called “{account.username}” "
@@ -706,8 +743,12 @@ def connect(account: accounts.Account, url: str, ca_file: str,
         raise SyncError(f"The server's account “{account.username}” has a "
                         "different personal vault: it is another account with "
                         "the same name. Nothing was changed.")
+    # Created with its PQ keys; joined: an older account's first 5.0 server
+    # gets them now if it has none.
+    published = outcome == "created" or publish_pq_keys(account, server)
     server.logout()
     account.set_server(url, ca_file)
+    account.set_pq_published(published)     # (after: a new server forgets it)
     return outcome
 
 
@@ -931,6 +972,11 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
         # An account made before changes were signed: the server learns its
         # signing key now, once, so other members can check its lines.
         server.put_signing_key(account.signing_key)
+    # Whether this device knew its own PQ keys to be on the server BEFORE
+    # this sync (check_key): an account whose keys are published only now
+    # (the first 5.0 sync of an older account, a direct jump) has own keys
+    # without key_sig_pq until the back-fill below signs them.
+    own_pq_known = account.pq_keys_seen
     publish_pq_keys(account, server, me)
     if server.has_recovery() and not me.get("can_recover"):
         # Likewise what lets the server recover the account with its phrase.
@@ -1001,7 +1047,8 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
             # else: is it a key an owner made? Then the name and the entries
             # are under it now.
             signer = check_key(account, server, there, file.name,
-                               held_from=record.get("key_signer") or "")
+                               held_from=record.get("key_signer") or "",
+                               own_pq_known=own_pq_known)
             try:
                 account.rekey_vault(vault_id, there.get("wrapped_key", ""),
                                     generation)
@@ -1031,8 +1078,8 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
                 pass                    # signed meanwhile: nothing to add
             if not record.get("key_signer"):
                 account.mark_vault(vault_id, key_signer=account.username)
-        # A key this account signed before its PQ protection was ready gets
-        # its ML-DSA signature now (step 2a; one without key_sig gets none).
+        # A key this account signed before it had PQ keys gets its ML-DSA
+        # signature now (every sync; one without key_sig gets none).
         backfill_key_sig_pq(account, server, vault_id, there)
         role = there.get("role") if there.get("role") in accounts.ROLES \
             else accounts.ROLE_OWNER
@@ -1063,7 +1110,8 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
     for vault_id, there in listed.items():
         if vault_id in extra_here:
             continue
-        signer = check_key(account, server, there, "(new on the server)")
+        signer = check_key(account, server, there, "(new on the server)",
+                           own_pq_known=own_pq_known)
         try:
             file = account.adopt_vault(vault_id, there.get("wrapped_key", ""),
                                        there.get("name", ""),
@@ -1209,7 +1257,11 @@ def lookup_contact(account: accounts.Account, server: AccountServer,
         status = "known" if same else "changed"
         verified = same and seen["verified"]
     return {"username": name, "public_key": public, "signing_key": signing,
-            "fingerprint": account_crypto.account_fingerprint(public, signing),
+            # Version 2 (5.0) over the PQ keys too when they checked out;
+            # an account without them still has the first one.
+            "fingerprint": account_crypto.account_fingerprint(public, signing,
+                                                              mlkem, mldsa),
+            "fingerprint_v2": bool(mlkem and mldsa),
             "status": status, "verified": verified,
             "mlkem_public": mlkem, "mldsa_public": mldsa,
             "pq_warning": pq_warning}
@@ -1238,9 +1290,9 @@ def note_pq_keys(account: accounts.Account, keys: dict) -> None:
 def publish_pq_keys(account: accounts.Account, server: AccountServer,
                     me: dict = None) -> bool:
     """
-    The account's PQ keys onto its server, once, when its switch is on and
-    the server has pq1. Notes whether the server holds THIS account's PQ
-    keys (account.pq_published). Returns that.
+    The account's PQ keys onto its server, once: at the first sync of an
+    account that has none there (5.0: always, no switch). Notes whether the
+    server holds THIS account's PQ keys (account.pq_published). Returns that.
     """
     if not server.has_pq() or not account_crypto.pq_available():
         return False
@@ -1251,9 +1303,6 @@ def publish_pq_keys(account: accounts.Account, server: AccountServer,
         # Set before (by this or another device of the account).
         account.set_pq_published(there == account_crypto._b64(ours))
         return account.pq_published
-    if not account.pq_enabled:
-        account.set_pq_published(False)
-        return False
     try:
         server.put_pq_keys(account_crypto.sign_pq_keys(account.keyset,
                                                        account.username))
@@ -1266,69 +1315,36 @@ def publish_pq_keys(account: accounts.Account, server: AccountServer,
     return True
 
 
-def set_pq_protection(account: accounts.Account, on: bool) -> str:
+def _wrap(account: accounts.Account, server: AccountServer, key: bytes,
+          vault_id: bytes, fmt, name: str, keys: dict = None) -> str:
     """
-    Settings -> "Post-quantum protection". Off: only remembered (keys on a
-    server stay there; they cannot be withdrawn). On: an account on a server
-    publishes its PQ keys now -- a server without pq1 raises SyncError and
-    the switch stays off. Returns "off", "stored" (no server) or "published".
+    ``key`` wrapped for ``name``: from 5.0 always the hybrid wrap
+    (DESIGN-PQC.md §14 item 2), which exists only in the current format.
+    A member without checked PQ keys gets nothing (SyncError), never a
+    classic wrap.
     """
-    if not on:
-        account.set_pq_enabled(False)
-        return "off"
+    if fmt is not account_crypto.NOW:
+        raise SyncError("This vault is still in the format of SecretSpace 3. "
+                        "It moves to the current one by itself at a sync once "
+                        "every member has updated; try again after that.")
     if not account_crypto.pq_available():
         raise SyncError("This SecretSpace has no post-quantum cryptography "
                         "(it needs cryptography 49 or newer).")
-    if not account.server:
-        account.set_pq_enabled(True)
-        return "stored"
-    server = logged_in(account)
-    try:
-        if not server.has_pq():
-            raise SyncError(PQ_TOO_OLD)
-        account.set_pq_enabled(True)
-        try:
-            publish_pq_keys(account, server)
-        except SyncError:
-            account.set_pq_enabled(False)
-            raise
-    finally:
-        server.logout()
-    return "published"
-
-
-def _pq_for(account: accounts.Account, server: AccountServer, fmt, name: str,
-            keys: dict = None) -> bool:
-    """Is a hybrid wrap written for ``name`` (DESIGN-PQC.md §6)? The server
-    has pq1, the vault is in the current format, and the member's PQ keys
-    are published and checked -- for this account, its switch is on and its
-    keys are on the server."""
-    if fmt is not account_crypto.NOW or not server.has_pq() \
-            or not account_crypto.pq_available():
-        return False
     if name == account.username:
-        return account.pq_ready
-    return bool(keys and keys.get("mlkem_public") and keys.get("mldsa_public"))
-
-
-def _wrap(account: accounts.Account, server: AccountServer, key: bytes,
-          vault_id: bytes, fmt, name: str, keys: dict = None) -> str:
-    if name == account.username:
-        return account.wrap_for_self(key, vault_id,
-                                     _pq_for(account, server, fmt, name), fmt)
-    if _pq_for(account, server, fmt, name, keys):
-        return account_crypto.wrap_key_pq(keys["public_key"], keys["mlkem_public"],
-                                          key, vault_id, name)
-    return account_crypto.wrap_key(keys["public_key"], key, vault_id, name, fmt)
+        return account.wrap_for_self(key, vault_id, True, fmt)
+    if not (keys and keys.get("mlkem_public") and keys.get("mldsa_public")):
+        raise SyncError(NO_PQ_KEYS.format(name=name))
+    return account_crypto.wrap_key_pq(keys["public_key"], keys["mlkem_public"],
+                                      key, vault_id, name)
 
 
 def _own_wrap_for_server(account: accounts.Account, server: AccountServer,
                          vault_id: str, record: dict) -> dict:
     """A vault made here, about to go onto the server for the first time:
-    its key wrapped as this server can take it (hybrid only with pq1). The
-    key has never left this device, so wrapping it again is safe."""
+    its key wrapped as a 5.0 server takes it (hybrid). The key has never
+    left this device, so wrapping it again is safe."""
     file = account.vault_file(vault_id)
-    wanted = _pq_for(account, server, file.fmt, account.username)
+    wanted = file.fmt is account_crypto.NOW and account.pq_ready
     if (account_crypto.wrap_kind(record["wrapped_key"]) == "pq") == wanted:
         return record
     account.mark_vault(vault_id, wrapped_key=account.wrap_for_self(
@@ -1359,29 +1375,32 @@ def wrap_kind_of(account: accounts.Account, vault_id: str, member: str,
     return str((record.get("wrap_kinds") or {}).get(member) or "")
 
 
-def pq_upgrade_offered(account: accounts.Account, server: AccountServer,
-                       vault_id: str, members: list = None) -> bool:
+def pq_upgrade_due(account: accounts.Account, server: AccountServer,
+                   vault_id: str) -> bool:
     """
-    Decision D2: show "Upgrade to post-quantum" for a vault this account
-    owns when everyone in it (this account included) has checked PQ keys
-    but not every copy of its key is known to be a hybrid wrap. Pressing it
-    is Change key (:func:`change_key`), which then writes hybrid wraps.
-    Never done on its own.
+    Owner decision U (DESIGN-PQC.md §14 item 5): does this vault get a new,
+    post-quantum key at this sync? It is one this account owns (not the
+    personal one, whose key lives in the keyset), on the server, whose
+    copies are not all "pq" as the server lists them ("wrap"), and every
+    member -- this account included -- has checked PQ keys and an account
+    in the current format. A member whose keys changed since this PC last
+    saw them stops it (no new key goes to keys that are not the ones seen).
     """
+    record = account.vault_record(vault_id)
     if vault_id == account.personal_id \
             or account.vault_role(vault_id) != accounts.ROLE_OWNER \
-            or not account.pq_ready or not server.has_pq() \
-            or not account_crypto.pq_available():
+            or not record.get("on_server") or record.get("gone_from_server") \
+            or not account.pq_ready:
         return False
     listing = server.members(vault_id)
-    if not members_converted(listing):
-        return False
     listed = list(listing.get("members") or [])
-    names = [m.get("username", "") for m in listed]
-    if all(wrap_kind_of(account, vault_id, m.get("username", ""), m) == "pq"
-           for m in listed):
+    if not listed or not members_converted(listing):
         return False
-    for name in names:
+    if all(wrap_kind_of(account, vault_id, str(m.get("username") or ""), m)
+           == "pq" for m in listed):
+        return False
+    for member in listed:
+        name = str(member.get("username") or "")
         if name == account.username:
             continue
         try:
@@ -1391,6 +1410,35 @@ def pq_upgrade_offered(account: accounts.Account, server: AccountServer,
         if keys["status"] == "changed" or not keys.get("mlkem_public"):
             return False
     return True
+
+
+def upgrade_vaults(account: accounts.Account, server: AccountServer,
+                   local_vaults: dict) -> dict:
+    """
+    Owner decision U: at sync, every vault this account owns whose key is
+    not yet post-quantum for every member gets a new one by itself, once
+    every member has PQ keys -- the existing rotate (:func:`change_key`,
+    nobody removed), which writes only hybrid wraps. At most once per vault
+    per sync: the caller runs this once, after the vaults are synced.
+
+    ``local_vaults`` maps vault id to its data here. Returns {vault id: its
+    data afterwards} for the vaults upgraded. A vault that cannot be
+    upgraded yet (a member without PQ keys, a sync decision pending, a key
+    changed on another device meanwhile) is left for a later sync; nothing
+    here is an error the user must act on.
+    """
+    done = {}
+    for vault_id in account.vault_ids():
+        if vault_id == account.personal_id or vault_id not in local_vaults:
+            continue
+        try:
+            if not pq_upgrade_due(account, server, vault_id):
+                continue
+            done[vault_id] = change_key(account, server, vault_id,
+                                        local_vaults[vault_id])
+        except (SyncError, CryptoError):
+            continue
+    return done
 
 
 def share_vault(account: accounts.Account, server: AccountServer, vault_id: str,
@@ -1406,6 +1454,9 @@ def share_vault(account: accounts.Account, server: AccountServer, vault_id: str,
     if file.personal:
         raise SyncError("The personal vault cannot be shared; make another "
                         "vault for that.")
+    if not (keys.get("mlkem_public") and keys.get("mldsa_public")):
+        # 5.0 shares only post-quantum (DESIGN-PQC.md §14 item 7).
+        raise SyncError(NO_PQ_KEYS.format(name=keys["username"]))
     wrapped = _wrap(account, server, file._key, file.id, file.fmt,
                     keys["username"], keys)
     done = server.put_member(vault_id, keys["username"], role, wrapped,
@@ -1474,11 +1525,14 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
     if missing:
         raise SyncError("Not a member any more: " + ", ".join(missing) + ".")
     staying = [name for name in names if name not in remove]
-    # The vault moves to the current format with its new key when every
-    # member who stays has converted their account; otherwise it keeps the
-    # old one, which their apps can still read.
-    fmt = account_crypto.NOW if members_converted(listing, staying) \
-        else account_crypto.OLD
+    # From 5.0 a new key is written only post-quantum, which exists only in
+    # the current format: every member who stays must have converted their
+    # account (an app that has not cannot be on a 5.0 server anyway).
+    if not members_converted(listing, staying):
+        raise SyncError("A member of this vault has not updated SecretSpace "
+                        "yet, so it cannot get a new key now. Nothing was "
+                        "changed.")
+    fmt = account_crypto.NOW
     new_key = account_crypto.new_vault_key()
     generation = file.generation + 1
     wrapped = {}
@@ -1495,7 +1549,7 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
                 trust_contact(account, keys, False)
             else:
                 note_pq_keys(account, keys)
-        # Hybrid where every rule of DESIGN-PQC.md §6 holds, else classic.
+        # Only hybrid (5.0); a member without PQ keys stops it here.
         wrapped[name] = _wrap(account, server, new_key, file.id, fmt, name, keys)
     body = {
         "generation": generation, "remove": list(remove),
@@ -1508,10 +1562,10 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
                                              vault.validate_vault(dict(merged)),
                                              fmt),
         "revision": sync.revision}
-    if signs_pq(account, server):
-        body["key_sigs_pq"] = {
-            name: sign_key_pq(account, server, vault_id, generation, name, key)
-            for name, key in wrapped.items()}
+    # Required by a 5.0 server for every member who stays.
+    body["key_sigs_pq"] = {
+        name: sign_key_pq(account, server, vault_id, generation, name, key)
+        for name, key in wrapped.items()}
     view = server.rotate(vault_id, body)
     # The server has it; now this device. (If this is interrupted, the next
     # sync finds the new generation and takes the key from the server.)

@@ -81,9 +81,9 @@ def member_detail(member: dict) -> str:
 
 
 def _listing(account, server, vault_id):
-    """The members and whether to offer "Upgrade to post-quantum" (D2)."""
-    members = account_sync.list_members(account, server, vault_id)
-    return members, account_sync.pq_upgrade_offered(account, server, vault_id)
+    """The members. (5.0: no "Upgrade to post-quantum" card any more; an
+    owner's sync upgrades the vault by itself, owner decision U.)"""
+    return account_sync.list_members(account, server, vault_id)
 
 
 def _with_server(app, work, done, failed):
@@ -125,7 +125,7 @@ def members_dialog(app, vault_id, changed=None):
         tile=(name[:1].upper() or "?", tile_bg, tile_ink), band=band)
     listing = shell.body
     listing.grid_columnconfigure(0, weight=1)
-    state = {"members": [], "busy": False, "upgrade": False}
+    state = {"members": [], "busy": False}
 
     def status(text, colour=MUTED):
         if top.winfo_exists():
@@ -135,9 +135,8 @@ def members_dialog(app, vault_id, changed=None):
         state["busy"] = False
         status(str(error), DANGER)
 
-    def show(payload):
-        members, offered = payload
-        state["members"], state["busy"], state["upgrade"] = members, False, offered
+    def show(members):
+        state["members"], state["busy"] = members, False
         if not top.winfo_exists():
             return
         for child in listing.winfo_children():
@@ -147,7 +146,8 @@ def members_dialog(app, vault_id, changed=None):
         fp.grid_columnconfigure(0, weight=1)
         words = ctk.CTkFrame(fp, fg_color="transparent")
         words.grid(row=0, column=0, sticky="w", padx=(SP.l, SP.s), pady=(SP.m, 0))
-        ctk.CTkLabel(words, text="Your fingerprint", font=F(T.small),
+        ctk.CTkLabel(words, text="Your fingerprint (v2, with your "
+                     "post-quantum keys)", font=F(T.small),
                      text_color=MUTED).pack(anchor="w")
         ctk.CTkLabel(words, text=account.fingerprint,
                      font=ctk.CTkFont(family=MONO, size=T.lead),
@@ -167,8 +167,6 @@ def members_dialog(app, vault_id, changed=None):
                                           sticky="w", padx=SP.l, pady=(SP.hair, SP.m))
         for i, member in enumerate(members, start=1):
             _member_row(listing, i, member)
-        if offered:
-            _upgrade_row(listing, len(members) + 1)
         status(f"{len(members)} member{'s' if len(members) != 1 else ''}")
         if changed:
             changed()
@@ -242,31 +240,6 @@ def members_dialog(app, vault_id, changed=None):
         menu.pack(side="left", padx=(0, SP.s))
         small_button(buttons, "Remove", lambda: remove(who), danger=True,
                      width=80).pack(side="left")
-
-    def _upgrade_row(parent, index):
-        row = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=R.row)
-        row.grid(row=index, column=0, sticky="ew", padx=SP.hair, pady=(SP.m, SP.xs))
-        row.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(row, text="Everyone here has post-quantum keys. Give the "
-                     "vault a new key that is protected against quantum "
-                     "computers too.", font=F(T.small), text_color=TEXT,
-                     wraplength=shell.text_width - 230, justify="left",
-                     anchor="w").grid(row=0, column=0, sticky="w",
-                                      padx=(SP.l, SP.s), pady=SP.m)
-        small_button(row, "Upgrade to post-quantum", upgrade, width=190).grid(
-            row=0, column=1, padx=(0, SP.l), pady=SP.m)
-
-    def upgrade():
-        if not app._confirm(
-                "Upgrade to post-quantum",
-                f"Give “{name}” a new, post-quantum protected key?\n\n"
-                "This is Change key: every member gets the new key with their "
-                "next sync. The vault is synced first." + unchecked(),
-                danger=False):
-            return
-        run(lambda server: account_sync.change_key(
-            account, server, vault_id, app.vaults[vault_id]),
-            "Upgrading the key…")
 
     def set_role(who, role):
         run(lambda server: server.put_member(vault_id, who, role),
@@ -394,6 +367,11 @@ def _add_member_dialog(app, vault_id, vault_name) -> bool:
             if not top.winfo_exists():
                 return
             err.configure(text="")
+            if not (keys.get("mlkem_public") and keys.get("mldsa_public")):
+                # 5.0 shares only post-quantum (DESIGN-PQC.md §14 item 7).
+                return err.configure(
+                    text=account_sync.NO_PQ_KEYS.format(name=keys["username"]),
+                    text_color=DANGER)
             if not _fingerprint_dialog(app, keys, sharing=True):
                 return
             outcome["busy"] = True
@@ -421,6 +399,17 @@ def _add_member_dialog(app, vault_id, vault_name) -> bool:
     return outcome["added"]
 
 
+def fingerprint_note(keys) -> str:
+    """The fingerprint dialog's word on SecretSpace 5.0's fingerprint v2."""
+    who = keys["username"]
+    if keys.get("fingerprint_v2"):
+        return ("The fingerprint changed in SecretSpace 5.0: it now covers "
+                f"{who}'s post-quantum keys too. If you compared an earlier "
+                "one, compare once more.")
+    return (f"{who} has no post-quantum keys yet, so this is the fingerprint "
+            "of SecretSpace 4. It changes once they update to 5.0.")
+
+
 def _fingerprint_dialog(app, keys, sharing) -> bool:
     """
     The one check that keeps a dishonest server out: the person reads their
@@ -444,10 +433,10 @@ def _fingerprint_dialog(app, keys, sharing) -> bool:
              f"{who}. Go on only if {who} confirms the fingerprint below.",
              shell.text_width, color=DANGER, pady=(SP.m, 0))
     if keys.get("pq_warning"):
-        # Never trusted: the share (if any) is classic, as for an account
-        # without post-quantum keys.
-        note(shell.body, keys["pq_warning"] + " The vault key goes to them "
-             "the classic way.", shell.text_width, color=WARN, pady=(SP.m, 0))
+        # Never trusted: as for an account without post-quantum keys, which
+        # SecretSpace 5.0 does not share with.
+        note(shell.body, keys["pq_warning"], shell.text_width, color=WARN,
+             pady=(SP.m, 0))
     ctk.CTkLabel(shell.body, text=f"{who}'s fingerprint must be",
                  font=F(T.small, "bold"), text_color=MUTED).pack(anchor="w",
                                                             pady=(SP.l, SP.xs))
@@ -459,6 +448,8 @@ def _fingerprint_dialog(app, keys, sharing) -> bool:
          "else." if sharing else
          "If it is different, do not trust changes shown under this name.",
          shell.text_width, size=T.caption, pady=(SP.m, 0))
+    note(shell.body, fingerprint_note(keys), shell.text_width, size=T.caption,
+         pady=(SP.s, 0))
     outcome = {"ok": False}
 
     def yes():
@@ -479,12 +470,22 @@ def _fingerprint_dialog(app, keys, sharing) -> bool:
 # ==========================================================================
 # Activity
 # ==========================================================================
+#: The post-quantum state of an Activity line (SecretSpace 5.0, DESIGN-PQC.md
+#: §14 item 4): sealed by a valid seal of its author; its author has known
+#: PQ keys but no valid seal covers it yet (a muted note, never BAD); its
+#: author has no PQ keys known here.
+PQ_SEALED, PQ_NOT_SEALED, PQ_CLASSIC = "sealed", "not sealed yet", "classic"
+
+
 def activity_rows(account, vault_id, data) -> list:
     """
     The vault's log for the screen, newest first: (when, who, what, state,
     pq) with state one of changelog.OK / BAD / UNKNOWN (Ed25519, which alone
-    decides), and pq True when a post-quantum seal by the line's author
-    checks it (changelog.pq_checked; DESIGN-PQC.md §13).
+    decides OK / BAD), and pq one of PQ_SEALED (a post-quantum seal by the
+    line's author checks it, changelog.pq_checked), PQ_NOT_SEALED (the
+    author has known PQ keys, and no valid seal of theirs covers the line
+    yet: their next sync seals it) or PQ_CLASSIC (no PQ keys known for the
+    author).
     """
     seals = changelog.seals_of(data)
     keys = {}
@@ -494,8 +495,13 @@ def activity_rows(account, vault_id, data) -> list:
                                 account.signing_key_for(line["by"]))
         if line["by"] not in keys:
             keys[line["by"]] = account.mldsa_key_for(line["by"])
-        pq = bool(seals) and changelog.pq_checked(line, seals, vault_id,
-                                                  keys[line["by"]])
+        if not keys[line["by"]]:
+            pq = PQ_CLASSIC
+        elif seals and changelog.pq_checked(line, seals, vault_id,
+                                            keys[line["by"]]):
+            pq = PQ_SEALED
+        else:
+            pq = PQ_NOT_SEALED
         rows.append((line["at"], line["by"], changelog.describe(line), state,
                      pq))
     return rows
@@ -546,9 +552,14 @@ def activity_dialog(app, vault_id):
                          font=F(T.small), text_color=MUTED).grid(
                 row=i, column=0, sticky="nw", padx=(SP.s, SP.s), pady=SP.xs)
             text, colour = f"{who} {what}", TEXT
-            if pq and state == changelog.OK:
-                # Also checked by the author's ML-DSA-65 seal (step 2b).
-                text += "  · post-quantum"
+            if state == changelog.OK:
+                # The author's ML-DSA-65 seal (5.0): checked, still to come
+                # with their next sync (muted, never bad), or no PQ keys.
+                text += {PQ_SEALED: "  · post-quantum",
+                         PQ_NOT_SEALED: "  · not sealed yet",
+                         PQ_CLASSIC: "  · classic"}[pq]
+                if pq == PQ_NOT_SEALED:
+                    colour = MUTED
             if state == changelog.BAD:
                 text += "\n⚠ The signature does not match " \
                         f"{who}'s key: this line may not be theirs."
