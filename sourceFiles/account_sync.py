@@ -66,11 +66,11 @@ FEATURE_SIGNED_KEYS = "signed-keys"
 FEATURE_FORMAT_2 = "format-2"
 MIN_SERVER = "5.0.0"
 
-#: ... and of one with the server admin API (SecretSpace Server 2.5.0 on
-#: Linux, 2.4.0 on Windows): Settings -> Sync -> Server admin (admin_ui.py).
-FEATURE_ADMIN = "admin"
-ADMIN_TOO_OLD = ("This server is too old for the admin window: it needs "
-                 "SecretSpace Server 2.5.0 (Linux) / 2.4.0 (Windows) or newer.")
+#: The server's admin page (DESIGN-ADMIN-WEB.md, 5.1): served by the server
+#: itself on its own HTTPS port, 443 unless its admin changed it. The app only
+#: links to it (Settings -> Sync); it never calls the server's admin API.
+ADMIN_PAGE_PORT = 443
+ADMIN_PAGE_PATH = "/admin"
 
 #: ... and of one that keeps accounts' post-quantum keys and hybrid wrapped
 #: keys (DESIGN-PQC.md step 1: SecretSpace Server 2.6.0 Linux / 2.5.0 Windows).
@@ -176,10 +176,6 @@ class AccountServer(SyncClient):
         self.has_vaults()
         return FEATURE_SIGNED_KEYS in self._features
 
-    def has_admin(self) -> bool:
-        self.has_vaults()
-        return FEATURE_ADMIN in self._features
-
     def has_pq(self) -> bool:
         self.has_vaults()
         return FEATURE_PQ in self._features
@@ -195,42 +191,6 @@ class AccountServer(SyncClient):
         self._request("PUT", "/v2/me/pq-keys", body={
             k: fields[k] for k in ("mlkem_public", "mldsa_public", "pq_sig",
                                    "pq_sig_mldsa")})
-
-    # -- the server admin (DESIGN-ADMIN.md) ---------------------------------
-    # Only for an account on the server's admin list (which only root on the
-    # server changes). The server's refusals arrive as its own words: 403
-    # says the setup command to run, 400 that this is the admin's own
-    # account, 409 which vaults keep an account from being deleted.
-    def admin_status(self) -> dict:
-        return self._request("GET", "/v2/admin/status")
-
-    def admin_accounts(self) -> list:
-        return list(self._request("GET", "/v2/admin/accounts")
-                    .get("accounts") or [])
-
-    def admin_set_disabled(self, username: str, disabled: bool) -> None:
-        self._request("POST", "/v2/admin/accounts/" + urllib.parse.quote(
-            username, safe="") + ("/disable" if disabled else "/enable"), body={})
-
-    def admin_delete_account(self, username: str) -> dict:
-        return self._request("DELETE", "/v2/admin/accounts/" + urllib.parse.quote(
-            username, safe=""))
-
-    def admin_signup(self) -> dict:
-        return self._request("GET", "/v2/admin/signup")
-
-    def admin_new_signup_code(self) -> dict:
-        return self._request("POST", "/v2/admin/signup", body={"action": "new"})
-
-    def admin_close_signup(self) -> dict:
-        return self._request("POST", "/v2/admin/signup", body={"action": "off"})
-
-    def admin_log(self, limit: int = 200) -> dict:
-        """``events`` (the log of logins and admin actions) and ``access``
-        (the server's recent access lines), both newest first."""
-        reply = self._request("GET", f"/v2/admin/log?limit={int(limit)}")
-        return {"events": list(reply.get("events") or []),
-                "access": [str(line) for line in reply.get("access") or []]}
 
     def put_key_sig(self, vault_id: str, key_sig: str,
                     key_sig_pq: str = "") -> None:
@@ -664,15 +624,21 @@ def server_features(account: accounts.Account) -> list:
     return features
 
 
-def admin_session(account: accounts.Account) -> AccountServer:
-    """A logged-in session for the admin window, on a server that has the
-    admin API. Whether this account may use it is the server's answer to
-    the first admin call (403 with the setup command if not)."""
-    server = logged_in(account)
-    if not server.has_admin():
-        server.logout()
-        raise SyncError(ADMIN_TOO_OLD)
-    return server
+def admin_page_url(server_url: str, port: int = ADMIN_PAGE_PORT):
+    """The server's admin web page for a sync address: always https, on the
+    same host as ``server_url``, on ``port`` (443, left out of the address
+    as browsers do), at /admin. None when the address names no host."""
+    try:
+        host = urllib.parse.urlsplit((server_url or "").strip()).hostname
+        port = int(port)
+    except (ValueError, TypeError):
+        return None
+    if not host or not 0 < port < 65536:
+        return None
+    if ":" in host:                                 # an IPv6 address
+        host = f"[{host}]"
+    where = host if port == 443 else f"{host}:{port}"
+    return f"https://{where}{ADMIN_PAGE_PATH}"
 
 
 def _login(server: AccountServer, account: accounts.Account) -> None:
