@@ -3,13 +3,15 @@ Post-quantum protection, step 2a (DESIGN-PQC.md §11): an ML-DSA-65
 signature (``key_sig_pq``) next to the Ed25519 ``key_sig`` on every wrapped
 vault key, over the same account_sync.key_message.
 
-- written at create, share, Change key and set_key_sig when this account's
-  PQ is ready (switch on, keys published) AND the server has "pq2";
+- written at create, share, Change key and set_key_sig (5.0: always; the
+  server refuses a wrapped key without it);
 - checked whenever a vault key is taken: present -> it must verify with the
-  signer's checked ML-DSA key, or the key is refused; missing -> Ed25519
-  alone, as before (the transition);
-- back-filled during sync onto this account's own copy that it signed
-  before its PQ was ready.
+  signer's checked ML-DSA key, or the key is refused; missing -> refused
+  when the signer's PQ keys are known here (test_v5), else Ed25519 alone
+  (the back-fill window);
+- back-filled during sync onto the copies this account signed before it
+  had PQ keys. Such copies are made here by taking key_sig_pq off the
+  server's files (strip_pq_sigs), as a server from before 4.16 left them.
 
 As in test_account_key_trust, the server's files are edited directly where a
 dishonest server is played.
@@ -112,7 +114,6 @@ def test_sign_and_verify_round_trip_and_every_tampering_is_no():
 
 
 def test_the_pq_signature_is_over_the_same_key_message_as_ed25519(server, alice):
-    account_sync.set_pq_protection(alice, True)
     session = account_sync.logged_in(alice)
     try:
         sig = account_sync.sign_key_pq(alice, session, "ab" * 16, 2, "bob", "WRAP")
@@ -128,7 +129,6 @@ def test_the_pq_signature_is_over_the_same_key_message_as_ed25519(server, alice)
 # B. What is written
 # ===========================================================================
 def test_create_is_dual_signed_when_pq_is_ready(server, alice):
-    account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Box").hex
     sync_all(alice)
     e = entry_of(server, vault_id, "alice")
@@ -137,20 +137,9 @@ def test_create_is_dual_signed_when_pq_is_ready(server, alice):
     assert pq_signed_by(server, vault_id, "alice", alice.keyset)
 
 
-def test_nothing_post_quantum_is_signed_while_the_switch_is_off(
-        server, alice, monkeypatch):
-    sent = spy_requests(monkeypatch)
-    vault_id = alice.create_vault("Box").hex
-    sync_all(alice)
-    assert entry_of(server, vault_id, "alice")["key_sig_pq"] == ""
-    assert mentions_pq_sig(sent) == []
-
-
 def test_share_and_change_key_are_dual_signed_and_the_member_takes_them(
         server, device, team):
-    alice, bob, vault_id = team               # bob trusted alice before PQ
-    assert bob.contact("alice")["mldsa_public"] is None
-    account_sync.set_pq_protection(alice, True)
+    alice, bob, vault_id = team
     rotate(alice, vault_id)
     for member in ("alice", "bob"):
         assert pq_signed_by(server, vault_id, member, alice.keyset)
@@ -164,7 +153,6 @@ def test_share_and_change_key_are_dual_signed_and_the_member_takes_them(
 
 def test_a_share_is_dual_signed_and_a_new_contact_takes_it(server, device, alice,
                                                            bob):
-    account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Team").hex
     add_entry(alice, vault_id, "Router")
     sync_all(alice)
@@ -178,32 +166,14 @@ def test_a_share_is_dual_signed_and_a_new_contact_takes_it(server, device, alice
 
 def test_a_second_device_of_the_account_takes_its_dual_signed_vault(
         server, device, alice):
-    account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Box").hex
     add_entry(alice, vault_id, "Bank")
     sync_all(alice)
     assert pq_signed_by(server, vault_id, "alice", alice.keyset)
-    device("b")                                     # its switch: off here
+    device("b")
     other, _ = account_sync.sign_in(server.url, "", "alice", PW, alice.kit)
-    assert not other.pq_enabled
+    assert other.pq_enabled
     assert sites(other, vault_id) == ["Bank"]
-
-
-def test_a_server_without_pq2_gets_no_pq_signatures(server, device, alice, bob,
-                                                    monkeypatch):
-    account_sync.set_pq_protection(alice, True)
-    without_pq2(monkeypatch)
-    sent = spy_requests(monkeypatch)
-    vault_id = alice.create_vault("Team").hex
-    add_entry(alice, vault_id, "Router")
-    sync_all(alice)
-    share(alice, vault_id, "bob")
-    rotate(alice, vault_id)
-    assert mentions_pq_sig(sent) == []
-    for member in ("alice", "bob"):
-        assert entry_of(server, vault_id, member)["key_sig_pq"] == ""
-    # The hybrid wraps of step 1 still happen (pq1).
-    assert ac.wrap_kind(entry_of(server, vault_id, "alice")["wrapped_key"]) == "pq"
 
 
 def test_an_old_vault_signed_now_gets_both_signatures(server, alice):
@@ -213,7 +183,6 @@ def test_an_old_vault_signed_now_gets_both_signatures(server, alice):
     for k in ("key_sig", "key_signer", "key_sig_pq"):
         members["members"]["alice"].pop(k)
     write_members(server, vault_id, members)
-    account_sync.set_pq_protection(alice, True)
     sync_all(alice)                             # set_key_sig with key_sig_pq
     assert entry_of(server, vault_id, "alice")["key_signer"] == "alice"
     assert pq_signed_by(server, vault_id, "alice", alice.keyset)
@@ -225,12 +194,20 @@ def test_an_old_vault_signed_now_gets_both_signatures(server, alice):
 @pytest.fixture
 def dual(server, alice):
     """alice's vault Box with a secret, dual-signed on the server."""
-    account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Box").hex
     add_entry(alice, vault_id, "Bank")
     sync_all(alice)
     assert pq_signed_by(server, vault_id, "alice", alice.keyset)
     return alice, vault_id
+
+
+def strip_pq_sigs(server, vault_id, names=None):
+    """The copies as SecretSpace before 4.16 left them: no key_sig_pq."""
+    members = read_members(server, vault_id)
+    for name, e in members["members"].items():
+        if names is None or name in names:
+            e["key_sig_pq"] = ""
+    write_members(server, vault_id, members)
 
 
 def set_pq_sig(server, vault_id, member, value):
@@ -266,7 +243,10 @@ def test_a_forged_pq_signature_is_refused_and_nothing_is_taken(server, device,
     assert sites(other_device, vault_id) == ["Bank"]
 
 
-def test_a_missing_pq_signature_is_taken_on_ed25519_alone(server, device, dual):
+def test_a_missing_pq_signature_is_taken_on_ed25519_alone_in_the_window(
+        server, device, dual):
+    """A new device has not seen its account's PQ keys on the server yet:
+    the back-fill window (test_v5 has the refusal once they are known)."""
     alice, vault_id = dual
     set_pq_sig(server, vault_id, "alice", "")
     device("b")
@@ -276,7 +256,6 @@ def test_a_missing_pq_signature_is_taken_on_ed25519_alone(server, device, dual):
 
 def test_a_forged_pq_signature_on_a_share_is_refused_and_the_contact_not_kept(
         server, device, alice, bob):
-    account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Team").hex
     sync_all(alice)
     share(alice, vault_id, "bob")
@@ -291,7 +270,6 @@ def test_a_forged_pq_signature_on_a_share_is_refused_and_the_contact_not_kept(
 
 def test_a_pq_signature_by_a_signer_whose_pq_keys_do_not_check_is_refused(
         server, device, alice, bob):
-    account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Team").hex
     sync_all(alice)
     share(alice, vault_id, "bob")
@@ -309,7 +287,6 @@ def test_a_pq_signature_by_a_signer_whose_pq_keys_do_not_check_is_refused(
 
 def test_a_known_contacts_pq_keys_that_changed_are_refused(server, device, team):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
     rotate(alice, vault_id)
     # The server swaps in a whole new set of keys under alice's name -- a
     # signing key and PQ keys that check out against EACH OTHER -- and signs
@@ -329,25 +306,20 @@ def test_a_known_contacts_pq_keys_that_changed_are_refused(server, device, team)
     with pytest.raises(KeyNotTrusted):
         sync_all(bob)
     assert bob.vault_record(vault_id)["key_generation"] == held
-    assert bob.contact("alice")["mldsa_public"] is None
+    assert bob.contact("alice")["mldsa_public"] == ac.mldsa_public_of(alice.keyset)
 
 
-def test_an_old_style_rotate_leaves_no_stale_pq_signature(server, device, team,
-                                                          monkeypatch):
+def test_a_rotate_without_pq_signatures_is_refused_and_changes_nothing(
+        server, device, team, monkeypatch):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
     rotate(alice, vault_id)
     assert pq_signed_by(server, vault_id, "bob", alice.keyset)
-    # A rotate from an app without step 2a: no key_sigs_pq.
-    real = account_sync.signs_pq
+    before = read_members(server, vault_id)
+    # A rotate from an app without step 2a: no key_sigs_pq. 5.0 refuses it.
     monkeypatch.setattr(account_sync, "signs_pq", lambda account, server: False)
-    rotate(alice, vault_id)
-    monkeypatch.setattr(account_sync, "signs_pq", real)
-    for member in ("alice", "bob"):
-        assert entry_of(server, vault_id, member)["key_sig_pq"] == ""
-    device("b")
-    assert sync_all(bob).rekeyed == ["Team"]            # Ed25519 alone: taken
-    assert sites(bob, vault_id) == ["Router"]
+    with pytest.raises(SyncError, match="post-quantum signature"):
+        rotate(alice, vault_id)
+    assert read_members(server, vault_id) == before
 
 
 # ===========================================================================
@@ -364,8 +336,8 @@ def test_back_fill_signs_this_accounts_own_signed_copy_once(
     share(bob, theirs, "alice")
     device("a")
     sync_all(alice)
-    assert entry_of(server, mine, "alice")["key_sig_pq"] == ""
-    account_sync.set_pq_protection(alice, True)
+    strip_pq_sigs(server, mine)
+    strip_pq_sigs(server, theirs)
     sent = spy_requests(monkeypatch)
     sync_all(alice)
     posted = [(p, b["member"]) for m, p, b in sent if p.endswith("/key-sig-pq")]
@@ -377,31 +349,30 @@ def test_back_fill_signs_this_accounts_own_signed_copy_once(
     del sent[:]
     sync_all(alice)
     assert mentions_pq_sig(sent) == []
-    # and the account's other devices take the back-filled key
+    # bob back-fills the copy he signed with his own next sync, and the
+    # account's other devices take both (5.0 requires the signature, since
+    # bob's PQ keys are known)
+    device("b")
+    sync_all(bob)
+    assert pq_signed_by(server, theirs, "alice", bob.keyset)
     device("c")
     other, _ = account_sync.sign_in(server.url, "", "alice", PW, alice.kit)
     assert sorted(other.vault_ids()) == sorted(alice.vault_ids())
 
 
-def test_back_fill_waits_for_pq_ready_and_pq2(server, alice, monkeypatch):
+def test_back_fill_runs_at_every_sync(server, alice):
     mine = alice.create_vault("Mine").hex
     sync_all(alice)
-    sync_all(alice)                                     # switch off
-    assert entry_of(server, mine, "alice")["key_sig_pq"] == ""
-    account_sync.set_pq_protection(alice, True)
-    real = account_sync.AccountServer.health
-    without_pq2(monkeypatch)
-    sync_all(alice)
-    assert entry_of(server, mine, "alice")["key_sig_pq"] == ""
-    monkeypatch.setattr(account_sync.AccountServer, "health", real)
-    sync_all(alice)
-    assert pq_signed_by(server, mine, "alice", alice.keyset)
+    for _ in range(2):
+        strip_pq_sigs(server, mine)
+        sync_all(alice)
+        assert pq_signed_by(server, mine, "alice", alice.keyset)
 
 
 def test_back_fill_signs_only_the_key_this_device_holds(server, alice):
     mine = alice.create_vault("Mine").hex
     sync_all(alice)
-    account_sync.set_pq_protection(alice, True)       # publishes, no sync
+    strip_pq_sigs(server, mine)
     session = account_sync.logged_in(alice)
     try:
         there = dict(next(v for v in session.me()["vaults"] if v["id"] == mine))
@@ -452,8 +423,9 @@ def posted_for(sent):
 
 @pytest.fixture
 def shared_before_pq(server, device, alice):
-    """alice's vault Team shared with dave and erin while her PQ was off;
-    dave has fetched it, erin has not. Returns (alice, dave, erin, id)."""
+    """alice's vault Team shared with dave and erin before she had PQ keys
+    (the server's copies without key_sig_pq); dave has fetched it, erin has
+    not. Returns (alice, dave, erin, id)."""
     dave = person(server, device, "dave", "d")
     erin = person(server, device, "erin", "e")
     vault_id = alice.create_vault("Team").hex
@@ -464,6 +436,7 @@ def shared_before_pq(server, device, alice):
     device("d")
     sync_all(dave)
     device("a")
+    strip_pq_sigs(server, vault_id)
     for member in ("alice", "dave", "erin"):
         assert entry_of(server, vault_id, member)["key_sig_pq"] == ""
     return alice, dave, erin, vault_id
@@ -472,7 +445,6 @@ def shared_before_pq(server, device, alice):
 def test_back_fill_also_signs_the_copies_this_account_signed_for_others(
         server, device, shared_before_pq, monkeypatch):
     alice, dave, erin, vault_id = shared_before_pq
-    account_sync.set_pq_protection(alice, True)
     sent = spy_requests(monkeypatch)
     sync_all(alice)
     assert posted_for(sent) == ["alice", "dave", "erin"]
@@ -502,7 +474,7 @@ def test_back_fill_never_touches_a_copy_someone_else_signed(
     device("a")
     sync_all(alice)
     share(alice, vault_id, "erin")                      # alice signs erin's
-    account_sync.set_pq_protection(alice, True)
+    strip_pq_sigs(server, vault_id)
     sent = spy_requests(monkeypatch)
     sync_all(alice)
     assert posted_for(sent) == ["erin"]
@@ -533,7 +505,6 @@ def test_back_fill_signs_no_copy_the_server_changed(server, device,
             if m["username"] == "dave":
                 m["signed"]["wrapped_key"] = other_wrap
     tampered_members(monkeypatch, change)
-    account_sync.set_pq_protection(alice, True)
     sent = spy_requests(monkeypatch)
     sync_all(alice)
     assert posted_for(sent) == ["alice", "erin"]
@@ -555,7 +526,6 @@ def test_the_own_copy_is_signed_only_from_what_this_device_holds(
                 m["signed"] = {"wrapped_key": stray, "key_sig": stray_sig,
                                "key_sig_pq": ""}
     tampered_members(monkeypatch, change)
-    account_sync.set_pq_protection(alice, True)
     sent = spy_requests(monkeypatch)
     sync_all(alice)
     assert posted_for(sent) == ["alice", "dave", "erin"]
@@ -569,7 +539,6 @@ def test_back_fill_waits_when_the_listing_is_of_another_generation(
     def change(listing):
         listing["key_generation"] += 1
     tampered_members(monkeypatch, change)
-    account_sync.set_pq_protection(alice, True)
     sent = spy_requests(monkeypatch)
     sync_all(alice)
     assert posted_for(sent) == ["alice"]
@@ -583,7 +552,6 @@ def test_a_server_without_signed_copies_back_fills_the_own_copy_only(
         for m in listing["members"]:
             m.pop("signed", None)
     tampered_members(monkeypatch, change)
-    account_sync.set_pq_protection(alice, True)
     sent = spy_requests(monkeypatch)
     sync_all(alice)
     assert posted_for(sent) == ["alice"]
@@ -593,7 +561,6 @@ def test_a_server_without_signed_copies_back_fills_the_own_copy_only(
 
 
 def test_the_back_fill_endpoint_rules(server, device, alice, bob):
-    account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Team").hex
     sync_all(alice)
     share(alice, vault_id, "bob")

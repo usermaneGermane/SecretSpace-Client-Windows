@@ -741,7 +741,7 @@ def test_a_server_older_than_this_version_needs_is_refused_before_login(
     monkeypatch.setattr(account_sync.AccountServer, "health",
                         _health_without_features)
     work = alice.create_vault("Work")
-    with pytest.raises(SyncError, match="2.1.0 or newer"):
+    with pytest.raises(SyncError, match="5.0.0 or newer"):
         reconcile(alice)
     assert not alice.vault_record(work.hex).get("on_server")
     assert not os.path.exists(os.path.join(server.accounts.vaults.root, work.hex))

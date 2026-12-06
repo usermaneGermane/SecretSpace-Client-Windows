@@ -1024,7 +1024,7 @@ def test_a_server_too_old_for_this_version_is_named_and_nothing_is_sent(
         "ok": True, "service": "passman-sync", "api": [1, 2],
         "features": ["vaults", "sharing", "recovery", "signed-keys"]})
     before = tree(os.path.join(online.root, "store"))
-    with pytest.raises(SyncError, match="2.1.0 or newer"):
+    with pytest.raises(SyncError, match="5.0.0 or newer"):
         sync_all(account)
     assert tree(os.path.join(online.root, "store")) == before
     assert account.server_conversion_pending     # still to be told
@@ -1042,25 +1042,25 @@ def test_a_new_vault_made_after_the_conversion_is_in_the_current_format(online):
     assert online.stored_json("vaults", made.hex, "members.json")["format"] == 2
 
 
-def test_a_member_added_to_an_unconverted_vault_gets_a_key_their_app_can_open(online):
-    """alice (converted) shares Solo-like vault while it is still old: the
-    key is wrapped the old way, as the vault is."""
+def test_sharing_with_someone_who_has_not_updated_is_refused_in_5_0(online):
+    """alice (converted) shares the still-old Solo with bob, who is on
+    SecretSpace 3. 5.0 writes only post-quantum wraps (which exist only in
+    the current format), and bob has no post-quantum keys: refused, and
+    nothing is written."""
     online.device("a")
     alice = accounts.convert("alice", pw("alice"))
     sync_all(alice, convert=False)               # Solo not converted yet
     assert alice.vault_format(SOLO) is OLD
+    before = online.stored_json("vaults", SOLO, "members.json")
     server = account_sync.logged_in(alice)
     try:
         keys = account_sync.lookup_contact(alice, server, "bob")
-        account_sync.share_vault(alice, server, SOLO, keys, accounts.ROLE_READER)
+        with pytest.raises(SyncError, match="has no post-quantum keys yet"):
+            account_sync.share_vault(alice, server, SOLO, keys,
+                                     accounts.ROLE_READER)
     finally:
         server.logout()
-    members = online.stored_json("vaults", SOLO, "members.json")
-    assert account_crypto.wrap_format(
-        members["members"]["bob"]["wrapped_key"]) is OLD
-    # ... and now Solo has a member who has not updated: it waits.
-    _, converted = sync_all(alice)
-    assert SOLO not in converted
+    assert online.stored_json("vaults", SOLO, "members.json") == before
 
 
 def test_the_sync_base_is_converted_with_its_vault(online):
@@ -1077,44 +1077,23 @@ def test_the_sync_base_is_converted_with_its_vault(online):
         v + ".ssv.base" for v in (account.personal_id, TEAM, SOLO))
 
 
-def test_changing_a_key_while_a_member_has_not_updated_keeps_the_old_format(online):
+def test_changing_a_key_while_a_member_has_not_updated_is_refused_in_5_0(online):
     """alice (converted) changes Team's key by hand -- Members -> Change key.
-    bob is still on SecretSpace 3, so the new key, its signature, the name
-    and the vault are all made the way his app reads them."""
+    bob is still on SecretSpace 3: 5.0 writes no key his app can read (only
+    post-quantum, current format), so nothing is changed and Team stays as
+    it is until bob updates."""
     online.device("a")
     alice = accounts.convert("alice", pw("alice"))
     sync_all(alice)
+    before = online.stored_json("vaults", TEAM, "members.json")
     server = account_sync.logged_in(alice)
     try:
-        account_sync.change_key(alice, server, TEAM,
-                                alice.vault_file(TEAM).load())
+        with pytest.raises(SyncError, match="has not updated SecretSpace"):
+            account_sync.change_key(alice, server, TEAM,
+                                    alice.vault_file(TEAM).load())
     finally:
         server.logout()
     assert alice.vault_format(TEAM) is OLD
     members = online.stored_json("vaults", TEAM, "members.json")
-    assert members["key_generation"] == 1 and members.get("format", 1) == 1
+    assert members == before and members.get("format", 1) == 1
     assert marker(online.stored("vaults", TEAM, "vault.enc")) == b"PMV3"
-    wrapped = members["members"]["bob"]["wrapped_key"]
-    assert account_crypto.wrap_format(wrapped) is OLD
-    # bob's old app: the key opens with the old labels, and the signature on
-    # it checks out as that app builds the message.
-    with open(os.path.join(FIXTURE, "b", "accounts", "bob", "keyset.pmk"),
-              encoding="utf-8") as f:
-        bob_keyset, _ = account_crypto.unlock_account(
-            "bob", pw("bob"),
-            account_crypto.parse_secret_key(FACTS["accounts"]["bob"]["secret_key"]),
-            f.read().strip())
-    key = account_crypto.unwrap_key(bob_keyset, wrapped, bytes.fromhex(TEAM), "bob")
-    blob = online.stored("vaults", TEAM, "vault.enc").decode("ascii")
-    assert sorted(e["site"] for e in account_crypto.decrypt_vault(
-        key, blob, bytes.fromhex(TEAM))["accounts"]) == ["Printer", "Router"]
-    import hashlib
-    old_message = json.dumps(
-        ["PassMan3 vault key", TEAM, 1, "bob",
-         hashlib.sha256(wrapped.encode("ascii")).hexdigest(), "alice"],
-        separators=(",", ":"), ensure_ascii=True).encode("ascii")
-    assert account_crypto.verify(
-        base64.b64decode(FACTS["accounts"]["alice"]["signing_key"]),
-        old_message, members["members"]["bob"]["key_sig"])
-    assert account_crypto.open_vault_name(key, bytes.fromhex(TEAM),
-                                          members["name"]) == "Team"

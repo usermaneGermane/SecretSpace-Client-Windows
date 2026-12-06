@@ -764,64 +764,30 @@ def generator_dialog(app):
 
 
 def pq_hint(account) -> str:
-    """The line under Settings -> Post-quantum protection."""
-    if not account.pq_enabled:
-        return ("Off. Turn it on once every device of this account is "
-                "updated: an older SecretSpace cannot open vault keys "
-                "protected this way.")
+    """The status line under Settings -> Post-quantum protection. Always on
+    from SecretSpace 5.0 (DESIGN-PQC.md §14 item 1): no switch any more."""
+    if not account_crypto.pq_available():
+        return ("This SecretSpace has no post-quantum cryptography (it needs "
+                "cryptography 49 or newer).")
     if not account.server:
-        return "On. Your keys are published when this account goes on a server."
+        return ("Always on. Your post-quantum keys are published when this "
+                "account goes on a server.")
     if account.pq_published:
-        return "On. New vault keys are protected against quantum computers."
-    return "On. Your keys are published at the next sync."
+        return ("Always on. Your post-quantum keys are on the server; vault "
+                "keys are wrapped with X25519 + ML-KEM-768 and signed with "
+                "Ed25519 + ML-DSA-65.")
+    return "Always on. Your post-quantum keys are published at the next sync."
 
 
 def pq_setting(app, top, card, hint_width):
-    """Decision D1: off by default; turning it on publishes the account's
-    post-quantum keys (needs a server with pq1)."""
+    """Settings -> Post-quantum: a status line (5.0; the 4.15 - 4.17 switch
+    is gone)."""
     account = app.account
     holder = setting_row(card, "Post-quantum protection", pq_hint(account),
                          hint_width, first=True)
-    hint_label = holder.master.grid_slaves(row=0, column=0)[0] \
-        .winfo_children()[-1]
-    busy = {"on": False}
-
-    def refresh():
-        if hint_label.winfo_exists():
-            hint_label.configure(text=pq_hint(account))
-
-    def toggled():
-        wanted = bool(switch.get())
-        if busy["on"]:
-            return
-        if not wanted:
-            account_sync.set_pq_protection(account, False)
-            return refresh()
-        busy["on"] = True
-        hint_label.configure(text="Publishing your post-quantum keys…")
-
-        def done(outcome):
-            busy["on"] = False
-            refresh()
-            if outcome == "published":
-                app.toast("Post-quantum protection is on")
-
-        def failed(error):
-            busy["on"] = False
-            if switch.winfo_exists():
-                switch.deselect()
-            if hint_label.winfo_exists():   # the reason stays in view
-                hint_label.configure(text=str(error))
-
-        _in_background(app, lambda: account_sync.set_pq_protection(account, True),
-                       done, failed)
-
-    switch = ctk.CTkSwitch(holder, text="", width=46, progress_color=GREEN,
-                           command=toggled)
-    switch.pack()
-    if account.pq_enabled:
-        switch.select()
-    Tooltip(switch, "Hybrid X25519 + ML-KEM-768 vault keys; ML-DSA-65 signed")
+    ok = account_crypto.pq_available()
+    ctk.CTkLabel(holder, text="On" if ok else "Unavailable", font=F(T.small, "bold"),
+                 text_color=GREEN if ok else DANGER).pack()
 
 
 def settings_dialog(app):

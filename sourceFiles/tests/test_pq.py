@@ -242,7 +242,7 @@ def test_every_vector_wrap_opens_and_every_bad_one_is_refused(vectors):
 
 
 # ===========================================================================
-# D. Sync: the switch, publishing, contacts
+# D. Sync: publishing, contacts (5.0: always on, no switch)
 # ===========================================================================
 def server_record(server, name):
     path = server.accounts._account_path(name)
@@ -257,42 +257,36 @@ def wraps_on_server(server, vault_id):
     return {name: unb64(m["wrapped_key"]) for name, m in members.items()}
 
 
-def without_pq1(monkeypatch):
-    real = account_sync.AccountServer.health
-
-    def health(self):
-        found = dict(real(self))
-        found["features"] = [f for f in found.get("features", []) if f != "pq1"]
-        return found
-    monkeypatch.setattr(account_sync.AccountServer, "health", health)
-
-
 def pq_on(device, account, where):
-    device(where)
-    assert account_sync.set_pq_protection(account, True) == "published"
-    device("a")
+    """SecretSpace 5.0 has no switch: the keys went up with the sign-up."""
+    assert account.pq_published and account.pq_ready
+
+
+def drop_pq_keys(server, name):
+    """The server holds no PQ keys for ``name``: an account no SecretSpace
+    4.15+ ever published them for (on 4.14, say)."""
+    record, path = server_record(server, name)
+    for k in ("mlkem_public", "mldsa_public", "pq_sig", "pq_sig_mldsa"):
+        record.pop(k, None)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(record, f)
 
 
 @pytest.fixture
 def carol(server, device, alice):                       # noqa: F811
-    """Device c: carol, an account that stays classic."""
+    """Device c: carol, an account with no PQ keys on the server (it has not
+    synced with 5.0 yet)."""
     device("c")
     account = new_account("carol").save()
     assert account_sync.connect(account, server.url, "", TOKEN) == "created"
     sync_all(account)
+    drop_pq_keys(server, "carol")
     device("a")
     return account
 
 
-def test_the_switch_is_off_by_default_and_nothing_is_published(server, alice):
-    assert not alice.pq_enabled and not alice.pq_ready
-    sync_all(alice)
-    assert server_record(server, "alice")[0].get("mlkem_public", "") == ""
-    assert with_server(alice, lambda s: s.me())["mlkem_public"] == ""
-
-
-def test_turning_it_on_publishes_once(server, alice, monkeypatch):
-    assert account_sync.set_pq_protection(alice, True) == "published"
+def test_the_keys_are_published_with_the_sign_up_and_never_again(
+        server, alice, monkeypatch):
     assert alice.pq_enabled and alice.pq_published and alice.pq_ready
     record = server_record(server, "alice")[0]
     assert record["mlkem_public"] == base64.b64encode(
@@ -308,32 +302,6 @@ def test_turning_it_on_publishes_once(server, alice, monkeypatch):
     with pytest.raises(SyncError):
         with_server(alice, lambda s: s.put_pq_keys(
             ac.sign_pq_keys(ac.new_keyset(), "alice")))
-    # Turning it off only stops new hybrid wraps to oneself; the keys stay.
-    assert account_sync.set_pq_protection(alice, False) == "off"
-    assert not alice.pq_ready and alice.pq_published
-
-
-def test_a_server_without_pq1_keeps_the_switch_off(server, alice, monkeypatch):
-    without_pq1(monkeypatch)
-    with pytest.raises(SyncError, match="post-quantum"):
-        account_sync.set_pq_protection(alice, True)
-    assert not alice.pq_enabled
-    assert server_record(server, "alice")[0].get("mlkem_public", "") == ""
-
-
-def test_an_account_on_no_server_just_stores_the_choice(device):
-    account = new_account("solo").save()
-    assert account_sync.set_pq_protection(account, True) == "stored"
-    assert accounts.unlock("solo", PW).pq_enabled
-    assert not account.pq_published
-
-
-def test_the_switch_on_publishes_at_the_next_sync_when_set_offline(server, alice):
-    alice.set_pq_enabled(True)               # e.g. turned on, then a sync
-    assert not alice.pq_published
-    sync_all(alice)
-    assert alice.pq_published
-    assert server_record(server, "alice")[0]["mlkem_public"]
 
 
 def test_a_contacts_pq_keys_are_checked_and_remembered(server, device, alice,
@@ -364,6 +332,12 @@ def test_a_forged_pq_signature_means_no_pq_keys(server, device, alice, bob):
     assert keys["mlkem_public"] is None and keys["pq_warning"]
     account_sync.trust_contact(alice, keys, True)
     assert alice.contact("bob")["mlkem_public"] is None
+    # ... and 5.0 does not share with keys like that.
+    vault_id = alice.create_vault("Team").hex
+    sync_all(alice)
+    with pytest.raises(SyncError, match="no post-quantum keys"):
+        with_server(alice, lambda s: account_sync.share_vault(
+            alice, s, vault_id, keys, accounts.ROLE_EDITOR))
 
 
 def test_changed_pq_keys_of_a_known_contact_are_a_change(server, device, alice, bob):
@@ -380,98 +354,60 @@ def test_changed_pq_keys_of_a_known_contact_are_a_change(server, device, alice, 
 
 
 # ===========================================================================
-# E. Sync: which wraps are written
+# E. Sync: only hybrid wraps are written (5.0)
 # ===========================================================================
-def test_own_vaults_are_hybrid_only_when_the_switch_is_on(server, alice):
-    classic = alice.create_vault("Before").hex
-    sync_all(alice)
-    assert wraps_on_server(server, classic)["alice"][0] == 2
-    account_sync.set_pq_protection(alice, True)
-    made = alice.create_vault("After").hex
+def test_own_vaults_are_hybrid(server, alice):
+    made = alice.create_vault("Box").hex
     assert ac.wrap_kind(alice.vault_record(made)["wrapped_key"]) == "pq"
     sync_all(alice)
     raw = wraps_on_server(server, made)["alice"]
     assert raw[0] == 3 and len(raw) == 1181
-    assert ac.wrap_kind(alice.vault_record(classic)["wrapped_key"]) == "classic"
-    # both still open and sync
-    for vault_id in (classic, made):
-        add_entry(alice, vault_id, "Site " + vault_id[:4])
-        sync_vault(alice, vault_id)
+    add_entry(alice, made, "Site")
+    sync_vault(alice, made)
 
 
-def test_a_vault_made_here_goes_classic_to_a_server_without_pq1(
-        server, alice, monkeypatch):
-    account_sync.set_pq_protection(alice, True)
-    made = alice.create_vault("Box").hex
-    assert ac.wrap_kind(alice.vault_record(made)["wrapped_key"]) == "pq"
-    without_pq1(monkeypatch)
+def test_a_vault_made_here_with_a_classic_key_goes_up_hybrid(server, alice):
+    """A vault made by an older SecretSpace on this PC and never synced: its
+    key never left the PC, so it is wrapped anew, post-quantum."""
+    made = alice.create_vault("Box")
+    alice.mark_vault(made.hex, wrapped_key=alice.wrap_for_self(
+        made._key, made.id, False))
+    assert ac.wrap_kind(alice.vault_record(made.hex)["wrapped_key"]) == "classic"
     sync_all(alice)
-    assert wraps_on_server(server, made)["alice"][0] == 2
-    assert alice.vault_file(made).load() == {"accounts": []}
+    assert wraps_on_server(server, made.hex)["alice"][0] == 3
+    assert ac.wrap_kind(alice.vault_record(made.hex)["wrapped_key"]) == "pq"
+    assert alice.vault_file(made.hex).load() == {"accounts": []}
 
 
-def test_share_writes_hybrid_to_a_pq_contact_and_classic_to_others(
+def test_share_writes_hybrid_and_refuses_an_account_without_pq_keys(
         server, device, alice, bob, carol):
-    pq_on(device, bob, "b")
     vault_id = alice.create_vault("Team").hex
     add_entry(alice, vault_id, "Router")
     sync_all(alice)
     share(alice, vault_id, "bob")
-    share(alice, vault_id, "carol")
+    with pytest.raises(SyncError, match="has no post-quantum keys yet"):
+        share(alice, vault_id, "carol")
     wraps = wraps_on_server(server, vault_id)
+    assert set(wraps) == {"alice", "bob"}
     assert wraps["bob"][0] == 3 and len(wraps["bob"]) == 1181
-    assert wraps["carol"][0] == 2 and len(wraps["carol"]) == 93
-    for who, account in (("b", bob), ("c", carol)):
-        device(who)
-        sync_all(account)
-        assert [e["site"] for e in account.vault_file(vault_id).load()["accounts"]] \
-            == ["Router"]
+    device("b")
+    sync_all(bob)
+    assert [e["site"] for e in bob.vault_file(vault_id).load()["accounts"]] \
+        == ["Router"]
     device("a")
     shown = {m["username"]: m["wrap"] for m in with_server(
         alice, lambda s: account_sync.list_members(alice, s, vault_id))}
-    assert shown == {"alice": "classic", "bob": "pq", "carol": "classic"}
+    assert shown == {"alice": "pq", "bob": "pq"}
 
 
-def test_a_server_without_pq1_gets_classic_wraps(server, device, alice, bob,
-                                                monkeypatch):
-    pq_on(device, bob, "b")
-    vault_id = alice.create_vault("Team").hex
-    sync_all(alice)
-    alice_seen = with_server(alice, lambda s: account_sync.lookup_contact(alice, s, "bob"))
-    assert alice_seen["mlkem_public"]
-    without_pq1(monkeypatch)
-    share(alice, vault_id, "bob")
-    assert wraps_on_server(server, vault_id)["bob"][0] == 2
-
-
-def test_upgrade_is_offered_only_when_everyone_is_ready_and_rotates_hybrid(
-        server, device, team):
+def test_change_key_writes_hybrid_for_everyone(server, device, team):
     alice, bob, vault_id = team
-    offered = lambda: with_server(alice, lambda s: account_sync.pq_upgrade_offered(  # noqa: E731
-        alice, s, vault_id))
-    assert not offered()                    # nobody has PQ keys
-    account_sync.set_pq_protection(alice, True)
-    assert not offered()                    # bob has none
-    pq_on(device, bob, "b")
-    assert offered()
-    # Not for bob (an editor), and not once alice's switch is off.
-    device("b")
-    assert not with_server(bob, lambda s: account_sync.pq_upgrade_offered(
-        bob, s, vault_id))
-    device("a")
-    alice.set_pq_enabled(False)
-    assert not offered()
-    alice.set_pq_enabled(True)
-    # Old classic wraps still open meanwhile.
-    assert ac.wrap_kind(alice.vault_record(vault_id)["wrapped_key"]) == "classic"
     add_entry(alice, vault_id, "Printer")
     sync_vault(alice, vault_id)
-    # Pressing it is Change key, which now writes hybrid wraps for everyone.
     rotate(alice, vault_id)
     wraps = wraps_on_server(server, vault_id)
     assert {n: (w[0], len(w)) for n, w in wraps.items()} == \
         {"alice": (3, 1181), "bob": (3, 1181)}
-    assert not offered()
     device("b")
     sync_all(bob)
     assert sorted(e["site"] for e in bob.vault_file(vault_id).load()["accounts"]) \
@@ -479,21 +415,24 @@ def test_upgrade_is_offered_only_when_everyone_is_ready_and_rotates_hybrid(
     assert ac.wrap_kind(bob.vault_record(vault_id)["wrapped_key"]) == "pq"
 
 
-def test_rotate_stays_classic_for_a_member_without_pq_keys(server, device, team,
-                                                          carol):
+def test_change_key_stops_for_a_member_without_pq_keys(server, device, team):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
-    share(alice, vault_id, "carol")
-    pq_on(device, bob, "b")
-    assert not with_server(alice, lambda s: account_sync.pq_upgrade_offered(
-        alice, s, vault_id))
-    rotate(alice, vault_id)
-    wraps = wraps_on_server(server, vault_id)
-    assert (wraps["alice"][0], wraps["bob"][0], wraps["carol"][0]) == (3, 3, 2)
-    device("c")
-    sync_all(carol)
-    assert [e["site"] for e in carol.vault_file(vault_id).load()["accounts"]] \
-        == ["Router"]
+    drop_pq_keys(server, "bob")
+    info = accounts._read_info("alice")
+    info["fingerprints_seen"]["bob"].pop("mlkem_public")
+    info["fingerprints_seen"]["bob"].pop("mldsa_public")
+    accounts._write_info("alice", info)
+    fresh = accounts.unlock("alice", PW)
+    before = read_generation(server, vault_id)
+    with pytest.raises(SyncError, match="has no post-quantum keys yet"):
+        rotate(fresh, vault_id)
+    assert read_generation(server, vault_id) == before
+
+
+def read_generation(server, vault_id):
+    path = os.path.join(server.accounts.vaults.root, vault_id, "members.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f).get("key_generation", 0)
 
 
 def test_the_members_window_marks(server, device, team):
@@ -504,32 +443,24 @@ def test_the_members_window_marks(server, device, team):
     assert sharing_ui.member_detail({"role": "editor", "me": False, "verified": True,
                                      "wrap": ""}) == \
         "Editor  ·  fingerprint checked on this PC"
-    members, offered = with_server(alice, lambda s: sharing_ui._listing(
-        alice, s, vault_id))
+    members = with_server(alice, lambda s: sharing_ui._listing(alice, s, vault_id))
     assert {m["username"]: m["wrap"] for m in members} == \
-        {"alice": "classic", "bob": "classic"}
-    assert offered is False
-
-
-def test_the_settings_line_says_what_the_switch_does(server, alice):
-    import dialogs
-    assert dialogs.pq_hint(alice).startswith("Off.")
-    account_sync.set_pq_protection(alice, True)
-    assert "protected against quantum" in dialogs.pq_hint(alice)
+        {"alice": "pq", "bob": "pq"}
 
 
 def test_an_old_format_vault_never_gets_a_hybrid_wrap(device):
     """A vault still in the SecretSpace 3 format keeps classic wraps in that
-    format, even with the switch on (a member may still run SecretSpace 3)."""
+    format (a member may still run SecretSpace 3); 5.0 gives it no new
+    wraps at all until it moves to the current format."""
     account = new_account("olda").save()
-    account.set_pq_enabled(True)
-    account.set_pq_published(True)
     assert account.pq_ready
     key, vault_id = ac.new_vault_key(), ac.new_vault_id()
     wrapped = account.wrap_for_self(key, vault_id, fmt=ac.OLD)
     assert unb64(wrapped)[0] == 1 and ac.wrap_format(wrapped) is ac.OLD
     assert unb64(account.wrap_for_self(key, vault_id))[0] == 3
     assert ac.unwrap_key(account.keyset, wrapped, vault_id, "olda") == key
+    with pytest.raises(SyncError, match="format of SecretSpace 3"):
+        account_sync._wrap(account, None, key, vault_id, ac.OLD, "olda")
 
 
 # ===========================================================================
@@ -552,75 +483,45 @@ def marks(account, vault_id):
         account, lambda s: account_sync.list_members(account, s, vault_id))}
 
 
-def offered_to(account, vault_id):
-    return with_server(account, lambda s: account_sync.pq_upgrade_offered(
+def due(account, vault_id):
+    return with_server(account, lambda s: account_sync.pq_upgrade_due(
         account, s, vault_id))
 
 
-def test_the_servers_wrap_field_marks_every_member(server, device, team, carol):
+def test_the_servers_wrap_field_marks_every_member(server, device, team):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
-    pq_on(device, bob, "b")
-    share(alice, vault_id, "carol")
-    rotate(alice, vault_id)                 # alice + bob hybrid, carol classic
     alice.mark_vault(vault_id, wrap_kinds={})       # forget what this PC wrote
-    assert marks(alice, vault_id) == {"alice": "pq", "bob": "pq",
-                                      "carol": "classic"}
+    assert marks(alice, vault_id) == {"alice": "pq", "bob": "pq"}
+    assert not due(alice, vault_id)
     # bob's device wrapped nothing, and still sees everyone's
     device("b")
-    sync_all(bob)
-    assert marks(bob, vault_id) == {"alice": "pq", "bob": "pq",
-                                    "carol": "classic"}
-
-
-def test_after_the_upgrade_every_member_shows_pq(server, device, team):
-    alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
-    pq_on(device, bob, "b")
-    assert marks(alice, vault_id) == {"alice": "classic", "bob": "classic"}
-    assert offered_to(alice, vault_id)
-    rotate(alice, vault_id)
-    alice.mark_vault(vault_id, wrap_kinds={})       # the server's word only
-    assert marks(alice, vault_id) == {"alice": "pq", "bob": "pq"}
-    assert not offered_to(alice, vault_id)
-    device("b")
-    sync_all(bob)
     assert marks(bob, vault_id) == {"alice": "pq", "bob": "pq"}
 
 
 def test_the_server_field_wins_over_what_this_pc_remembers(server, device, team):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
-    pq_on(device, bob, "b")
-    # A stale local note says bob is pq; the server says classic.
-    alice.mark_vault(vault_id, wrap_kinds={"bob": "pq"})
-    assert marks(alice, vault_id)["bob"] == "classic"
-    assert offered_to(alice, vault_id)
+    # A stale local note says bob is classic; the server says pq.
+    alice.mark_vault(vault_id, wrap_kinds={"bob": "classic"})
+    assert marks(alice, vault_id)["bob"] == "pq"
+    assert not due(alice, vault_id)
 
 
 def test_without_the_field_only_this_pcs_knowledge_counts(server, device, team,
                                                            monkeypatch):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
-    pq_on(device, bob, "b")
-    rotate(alice, vault_id)
     without_wrap_field(monkeypatch)
     assert marks(alice, vault_id) == {"alice": "pq", "bob": "pq"}   # wrote them
-    assert not offered_to(alice, vault_id)
+    assert not due(alice, vault_id)
     alice.mark_vault(vault_id, wrap_kinds={})
     assert marks(alice, vault_id) == {"alice": "pq", "bob": ""}     # unknown
-    assert offered_to(alice, vault_id)          # unknown counts as not pq
+    assert due(alice, vault_id)                 # unknown counts as not pq
     device("b")
-    sync_all(bob)
     assert marks(bob, vault_id) == {"alice": "", "bob": "pq"}
 
 
 def test_an_empty_server_wrap_is_unknown_not_this_pcs_guess(server, device, team,
                                                              monkeypatch):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
-    pq_on(device, bob, "b")
-    rotate(alice, vault_id)
     real = account_sync.AccountServer.members
 
     def members(self, vid):
@@ -631,4 +532,4 @@ def test_an_empty_server_wrap_is_unknown_not_this_pcs_guess(server, device, team
     monkeypatch.setattr(account_sync.AccountServer, "members", members)
     assert alice.vault_record(vault_id)["wrap_kinds"]["bob"] == "pq"
     assert marks(alice, vault_id)["bob"] == ""
-    assert offered_to(alice, vault_id)
+    assert due(alice, vault_id)

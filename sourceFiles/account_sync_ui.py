@@ -137,7 +137,7 @@ def _convert_step(app, run, attempt):
                and account.vault_format(v) is not account_crypto.NOW
                and account.vault_role(v) == accounts.ROLE_OWNER]
     if not waiting:
-        return _all_done(app, run)
+        return _upgrade_step(app, run, attempt)
     local = {v: app.vaults[v] for v in waiting}
 
     def done(converted):
@@ -146,9 +146,41 @@ def _convert_step(app, run, attempt):
         for vault_id, data in converted.items():
             app.set_vault_data(vault_id, data, saved=True)
         run["converted"] = [app.vault_name(v) for v in converted]
-        _all_done(app, run)
+        _upgrade_step(app, run, attempt)
 
     _in_background(app, lambda: account_sync.convert_vaults(
+        account, run["server"], local), done,
+        on_error=lambda e: _upgrade_step(app, run, attempt)
+        if _still_open(app, attempt) else _logout_in_background(run["server"]))
+
+
+def _upgrade_step(app, run, attempt):
+    """
+    Owner decision U (SecretSpace 5.0): the vaults this account owns whose
+    key is not post-quantum for every member yet get a new one by
+    themselves, once every member has post-quantum keys
+    (account_sync.upgrade_vaults). Once per sync, after everything else;
+    the sync summary says which.
+    """
+    account = run["account"]
+    waiting = [v for v in account.vault_ids()
+               if v != account.personal_id and v in app.vaults
+               and account.vault_role(v) == accounts.ROLE_OWNER
+               and account.vault_record(v).get("on_server")
+               and not account.vault_record(v).get("gone_from_server")]
+    if not waiting:
+        return _all_done(app, run)
+    local = {v: app.vaults[v] for v in waiting}
+
+    def done(upgraded):
+        if not _still_open(app, attempt):
+            return _logout_in_background(run["server"])
+        for vault_id, data in upgraded.items():
+            app.set_vault_data(vault_id, data, saved=True)
+        run["upgraded"] = [app.vault_name(v) for v in upgraded]
+        _all_done(app, run)
+
+    _in_background(app, lambda: account_sync.upgrade_vaults(
         account, run["server"], local), done,
         on_error=lambda e: _all_done(app, run)
         if _still_open(app, attempt) else _logout_in_background(run["server"]))
@@ -223,7 +255,8 @@ def _all_done(app, run):
     app.refresh_account_list()
     changes, updated = run["changes"], run["updated"]
     converted = run.get("converted") or []
-    if not run["many"] and not changes and not converted \
+    upgraded = run.get("upgraded") or []
+    if not run["many"] and not changes and not converted and not upgraded \
             and not run["too_new"]:
         # An account with only its personal vault: what phase 2 said.
         return _finish(app, run["summary"] or "Already up to date")
@@ -241,6 +274,8 @@ def _all_done(app, run):
         parts.append("new key for: " + ", ".join(changes.rekeyed))
     if converted:
         parts.append("moved to the new format: " + ", ".join(converted))
+    if upgraded:
+        parts.append("new post-quantum key for: " + ", ".join(upgraded))
     for name, role in changes.roles:
         parts.append(f"you are now {role} of “{name}”")
     kind = "info"

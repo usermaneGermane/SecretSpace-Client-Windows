@@ -658,21 +658,54 @@ def _unwrap_key_pq(keyset: dict, raw: bytes, vault_id: bytes, member: str) -> by
                           "and vault.") from None
 
 
-def fingerprint(public_key: bytes) -> str:
-    """Six groups of four digits, read aloud before the first share."""
-    digest = hashlib.sha256(NOW.label("fingerprint") + public_key).digest()
+def _digits(digest: bytes) -> str:
     digits = str(int.from_bytes(digest[:12], "big") % 10 ** 24).zfill(24)
     return " ".join(digits[i:i + 4] for i in range(0, 24, 4))
 
 
-def account_fingerprint(public_key: bytes, signing_key: bytes) -> str:
+def fingerprint(public_key: bytes) -> str:
+    """Six groups of four digits, read aloud before the first share."""
+    return _digits(hashlib.sha256(NOW.label("fingerprint") + public_key).digest())
+
+
+def fingerprint_v2(public_key: bytes, signing_key: bytes, mlkem_public: bytes,
+                   mldsa_public: bytes) -> str:
+    """
+    SecretSpace 5.0 (DESIGN-PQC.md §14 item 6): SHA-256 over
+    label("fingerprint v2") + X25519 + Ed25519 + ML-KEM-768 + ML-DSA-65
+    public keys, in the same 6 x 4 digits.
+    """
+    return _digits(hashlib.sha256(
+        NOW.label("fingerprint v2") + bytes(public_key) + bytes(signing_key)
+        + bytes(mlkem_public) + bytes(mldsa_public)).digest())
+
+
+def account_fingerprint(public_key: bytes, signing_key: bytes,
+                        mlkem_public: bytes = None,
+                        mldsa_public: bytes = None) -> str:
     """
     The fingerprint two people compare before the first share: it covers
-    both of an account's public keys, so one check vouches for the key a
-    vault key is wrapped to *and* the key the account's changes are signed
-    with.
+    all of an account's public keys, so one check vouches for the keys a
+    vault key is wrapped to *and* the keys the account signs with.
+
+    From 5.0 on it is :func:`fingerprint_v2`, over the post-quantum keys
+    too. An account without post-quantum keys (an app older than 4.15 that
+    never published them) still has the first one, over X25519 + Ed25519,
+    which is also what that older app shows.
     """
+    if mlkem_public and mldsa_public:
+        return fingerprint_v2(public_key, signing_key, mlkem_public,
+                              mldsa_public)
     return fingerprint(public_key + signing_key)
+
+
+def own_fingerprint(keyset: dict) -> str:
+    """This account's fingerprint as its owner reads it out: version 2 (with
+    the post-quantum keys, which are derived from the keyset)."""
+    if not pq_available():
+        return account_fingerprint(public_key_of(keyset), signing_key_of(keyset))
+    return account_fingerprint(public_key_of(keyset), signing_key_of(keyset),
+                               mlkem_public_of(keyset), mldsa_public_of(keyset))
 
 
 # ===========================================================================

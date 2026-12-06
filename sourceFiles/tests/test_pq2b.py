@@ -23,6 +23,7 @@ import pytest
 
 import account_crypto as ac
 import account_sync
+import accounts
 import changelog
 import sync
 import vault
@@ -320,7 +321,6 @@ def pq_marks(account, vault_id):
 
 
 def test_one_seal_per_sync_however_many_saves(server, alice):
-    account_sync.set_pq_protection(alice, True)
     vault_id = alice.create_vault("Team").hex
     for site in ("Router", "Mail", "Bank"):
         add_entry(alice, vault_id, site)
@@ -328,7 +328,7 @@ def test_one_seal_per_sync_however_many_saves(server, alice):
     [seal] = seals_in(alice, vault_id)
     assert seal["by"] == "alice" and len(seal["covers"]) == 3
     assert server_seals(alice, vault_id) == [seal]
-    assert all(pq for _, _, _, pq in pq_marks(alice, vault_id))
+    assert all(pq == "sealed" for _, _, _, pq in pq_marks(alice, vault_id))
     sync_all(alice)                                     # nothing new: none
     assert seals_in(alice, vault_id) == [seal]
     add_entry(alice, vault_id, "VPN")
@@ -338,33 +338,37 @@ def test_one_seal_per_sync_however_many_saves(server, alice):
     assert server_seals(alice, vault_id) == [first, second]
 
 
-def test_no_seals_while_pq_is_not_ready(server, alice):
+def test_lines_from_before_5_0_are_sealed_at_the_next_sync(server, alice,
+                                                          monkeypatch):
     vault_id = alice.create_vault("Team").hex
     add_entry(alice, vault_id, "Router")
-    sync_all(alice)
+    with monkeypatch.context() as m:            # as an app before 4.17 left it
+        m.setattr(changelog, "make_seal", lambda *a, **k: None)
+        sync_all(alice)
     data = alice.vault_file(vault_id).load()
     assert changelog.SEALS_KEY not in data
-    assert not any(pq for _, _, _, pq in pq_marks(alice, vault_id))
-    # turned on later: the lines written before get their seal at the next
-    # sync, even with nothing else to sync
-    account_sync.set_pq_protection(alice, True)
+    assert [pq for _, _, _, pq in pq_marks(alice, vault_id)] == ["not sealed yet"]
+    # the lines written before get their seal at the next sync, even with
+    # nothing else to sync
     sync_all(alice)
     [seal] = seals_in(alice, vault_id)
     assert len(seal["covers"]) == 1
     assert server_seals(alice, vault_id) == [seal]
+    assert [pq for _, _, _, pq in pq_marks(alice, vault_id)] == ["sealed"]
 
 
 def test_a_reader_never_seals(server, device, alice, monkeypatch):
     vault_id = alice.create_vault("Team").hex
     add_entry(alice, vault_id, "Router")
-    sync_all(alice)
-    # something to take from the server, so the reader's sync does commit
-    device("c")
-    other, _ = account_sync.sign_in(server.url, "", "alice", PW, alice.kit)
-    add_entry(other, vault_id, "Mail")
-    sync_all(other)
-    device("a")
-    account_sync.set_pq_protection(alice, True)
+    with monkeypatch.context() as m:            # lines from before the seals
+        m.setattr(changelog, "make_seal", lambda *a, **k: None)
+        sync_all(alice)
+        # something to take from the server, so the reader's sync does commit
+        device("c")
+        other, _ = account_sync.sign_in(server.url, "", "alice", PW, alice.kit)
+        add_entry(other, vault_id, "Mail")
+        sync_all(other)
+        device("a")
     cls = type(alice.vault_file(vault_id))
     real = cls.can_write
     monkeypatch.setattr(cls, "can_write", property(lambda self: False))
@@ -378,22 +382,29 @@ def test_a_reader_never_seals(server, device, alice, monkeypatch):
 
 def test_two_devices_and_a_member_all_see_the_marks(server, device, team):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
     add_entry(alice, vault_id, "Mail")
     sync_all(alice)
-    assert len(seals_in(alice, vault_id)) == 1
-    assert [pq for _, _, _, pq in pq_marks(alice, vault_id)] == [True, True]
+    assert len(seals_in(alice, vault_id)) == 2      # one per sync
+    assert [pq for _, _, _, pq in pq_marks(alice, vault_id)] == ["sealed"] * 2
     # alice's second device: her own key, nothing to look up
     device("c")
     again, _ = account_sync.sign_in(server.url, "", "alice", PW, alice.kit)
     sync_all(again)
-    assert [pq for _, _, _, pq in pq_marks(again, vault_id)] == [True, True]
-    # bob met alice before she turned post-quantum on: no mark until his PC
-    # has her checked PQ keys (Activity -> Check signatures fetches them)
+    assert [pq for _, _, _, pq in pq_marks(again, vault_id)] == ["sealed"] * 2
+    # bob holds alice's checked PQ keys (taken with the vault): marked
     device("b")
     sync_all(bob)
     assert [(s, pq) for _, _, s, pq in pq_marks(bob, vault_id)] \
-        == [(changelog.OK, False)] * 2
+        == [(changelog.OK, "sealed")] * 2
+    # A PC without her PQ keys shows "classic" until Check signatures
+    # fetches them
+    info = accounts._read_info("bob")
+    info["fingerprints_seen"]["alice"].pop("mlkem_public")
+    info["fingerprints_seen"]["alice"].pop("mldsa_public")
+    accounts._write_info("bob", info)
+    bob = accounts.unlock("bob", PW)
+    assert [(s, pq) for _, _, s, pq in pq_marks(bob, vault_id)] \
+        == [(changelog.OK, "classic")] * 2
     import sharing_ui
     assert sharing_ui._sealed_without_keys(bob, bob.vault_file(vault_id).load()) \
         == {"alice"}
@@ -404,23 +415,22 @@ def test_two_devices_and_a_member_all_see_the_marks(server, device, team):
     finally:
         session.logout()
     assert [(s, pq) for _, _, s, pq in pq_marks(bob, vault_id)] \
-        == [(changelog.OK, True)] * 2
-    # bob (PQ off) writes a line: his has no mark and he makes no seal
+        == [(changelog.OK, "sealed")] * 2
+    # bob writes a line: 5.0 seals his batch too
     add_entry(bob, vault_id, "Bank")
     sync_all(bob)
-    assert [s["by"] for s in seals_in(bob, vault_id)] == ["alice"]
+    assert [s["by"] for s in seals_in(bob, vault_id)] == ["alice", "alice", "bob"]
     assert [(who, pq) for who, _, _, pq in pq_marks(bob, vault_id)] \
-        == [("bob", False), ("alice", True), ("alice", True)]
+        == [("bob", "sealed"), ("alice", "sealed"), ("alice", "sealed")]
     device("a")
     sync_all(alice)
     assert [(who, pq) for who, _, _, pq in pq_marks(alice, vault_id)] \
-        == [("bob", False), ("alice", True), ("alice", True)]
+        == [("bob", "sealed"), ("alice", "sealed"), ("alice", "sealed")]
 
 
 def test_a_tampered_seal_from_the_server_is_ignored_and_noted(server, device,
                                                              team):
     alice, bob, vault_id = team
-    account_sync.set_pq_protection(alice, True)
     sync_all(alice)
     # bob (holding the vault key) changes alice's seal and syncs it
     device("b")
@@ -446,7 +456,7 @@ def test_a_tampered_seal_from_the_server_is_ignored_and_noted(server, device,
     import sharing_ui
     data = alice.vault_file(vault_id).load()
     assert [(s, pq) for _, _, _, s, pq in sharing_ui.activity_rows(
-        alice, vault_id, data)] == [(changelog.OK, True)]   # her own seal too
+        alice, vault_id, data)] == [(changelog.OK, "sealed")]   # her own seal too
     assert [(by, why) for _, by, why in sharing_ui.ignored_seals(
         alice, vault_id, data)] == [("alice", "signature")]
 
@@ -463,7 +473,6 @@ def test_back_fill_skips_a_listed_copy_with_a_junk_wrapped_key(
             if m["username"] == "dave":
                 m["signed"]["wrapped_key"] = "not base64 !"
     tampered_members(monkeypatch, change)
-    account_sync.set_pq_protection(alice, True)
     sent = spy_requests(monkeypatch)
     sync_all(alice)                                     # does not stop
     assert posted_for(sent) == ["alice", "erin"]

@@ -335,9 +335,7 @@ class Account:
     def fingerprint(self) -> str:
         """What this account's owner reads out to someone who is about to
         share a vault with them."""
-        return account_crypto.account_fingerprint(
-            account_crypto.public_key_of(self.keyset),
-            account_crypto.signing_key_of(self.keyset))
+        return account_crypto.own_fingerprint(self.keyset)
 
     @property
     def signing_key(self) -> str:
@@ -402,35 +400,46 @@ class Account:
         found = self.contact(username)
         return found.get("mldsa_public") if found else None
 
-    # -- post-quantum protection (DESIGN-PQC.md, owner decision D1) -----------
+    # -- post-quantum protection (DESIGN-PQC.md §14: always on from 5.0) ------
     @property
     def pq_enabled(self) -> bool:
-        """Settings -> "Post-quantum protection": off unless the user turns
-        it on (step 1: when every device of the account is updated)."""
-        return self.info.get("pq_on") is True
-
-    def set_pq_enabled(self, on: bool) -> None:
-        info = dict(self.info, pq_on=bool(on))
-        _write_info(self.username, info)
-        self.info = info
+        """Always on from SecretSpace 5.0: the 4.15 - 4.17 Settings switch is
+        gone. An account file that still says ``pq_on: false`` reads the
+        same; the field is left as it is and no longer means anything."""
+        return True
 
     @property
     def pq_published(self) -> bool:
-        """Has the account's server got its post-quantum keys (seen in /v2/me)?"""
+        """Has the account's server got its post-quantum keys (seen in /v2/me)?
+        (Whether the own vault keys must carry their post-quantum signature
+        goes by :attr:`pq_keys_seen`, which never goes back.)"""
         return self.info.get("pq_published") is True
 
     def set_pq_published(self, published: bool) -> None:
-        if self.pq_published != bool(published):
+        if self.pq_published != bool(published) \
+                or (published and not self.pq_keys_seen):
             info = dict(self.info, pq_published=bool(published))
+            if published:
+                info["pq_keys_seen"] = True
             _write_info(self.username, info)
             self.info = info
 
     @property
+    def pq_keys_seen(self) -> bool:
+        """Has this device ever seen the account's PQ keys on its server? It
+        stays so (only another server forgets it), so a server that later
+        hides or swaps the keys cannot reopen the back-fill window in which
+        the account's own vault keys are taken on Ed25519 alone
+        (account_sync.check_key)."""
+        return self.info.get("pq_keys_seen") is True
+
+    @property
     def pq_ready(self) -> bool:
-        """May a vault key be wrapped to this account post-quantum? Its
-        switch is on and its keys are on its server."""
-        return self.pq_enabled and self.pq_published \
-            and account_crypto.pq_available()
+        """Does this account wrap, sign and seal post-quantum? Always from
+        5.0, wherever this Python has ML-KEM / ML-DSA (the bundled one
+        does): the keys are derived from the keyset, so they need nothing
+        published to be used (they are published at the next sync)."""
+        return account_crypto.pq_available()
 
     def wrap_for_self(self, key: bytes, vault_id: bytes, pq: bool = None,
                       fmt: account_crypto.Format = account_crypto.NOW) -> str:
@@ -776,6 +785,7 @@ class Account:
                                  "members", "wrap_kinds")}
                 for v, r in self._extra().items()}
             info.pop("pq_published", None)       # that server had the PQ keys
+            info.pop("pq_keys_seen", None)
         _write_info(self.username, info)
         self.info = info
 
@@ -854,8 +864,7 @@ class NewAccount:
         self._made = made
         self.secret_key_text = made["secret_key_text"]
         self.recovery_phrase = made["recovery_phrase"]
-        self.fingerprint = account_crypto.account_fingerprint(
-            made["public_key"], account_crypto.signing_key_of(made["keyset"]))
+        self.fingerprint = account_crypto.own_fingerprint(made["keyset"])
 
     def save(self) -> Account:
         username = self.username

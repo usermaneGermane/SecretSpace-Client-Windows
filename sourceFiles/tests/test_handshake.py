@@ -235,7 +235,7 @@ def test_and_its_refusal_is_shown_even_if_health_was_not_asked(server, alice,
 def test_an_older_or_odd_server_locks_nobody_out(alice, monkeypatch, health):
     s = account_sync.server_for(alice)
     monkeypatch.setattr(s, "health", lambda: dict(
-        health, api=[1, 2], features=["format-2"]))
+        health, api=[1, 2], features=["format-2", "pq-only"]))
     s.check_api()
 
 
@@ -264,7 +264,7 @@ def test_the_servers_minimum_is_read_before_anything_is_sent(alice, monkeypatch)
     s = account_sync.server_for(alice)
     monkeypatch.setattr(s, "health", lambda: {
         "min_client": {version.PLATFORM: "99.0.0"}, "api": [1, 2],
-        "features": ["format-2"]})
+        "features": ["format-2", "pq-only"]})
     with pytest.raises(SyncError, match="99.0.0 or newer"):
         s.check_api()
 
@@ -273,5 +273,5 @@ def test_the_servers_minimum_is_read_before_anything_is_sent(alice, monkeypatch)
 def test_a_minimum_in_another_shape_is_ignored(alice, monkeypatch, odd):
     s = account_sync.server_for(alice)
     monkeypatch.setattr(s, "health", lambda: {
-        "min_client": odd, "api": [1, 2], "features": ["format-2"]})
+        "min_client": odd, "api": [1, 2], "features": ["format-2", "pq-only"]})
     s.check_api()
