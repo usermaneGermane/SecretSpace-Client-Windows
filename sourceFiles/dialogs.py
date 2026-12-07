@@ -20,7 +20,6 @@ from tkinter import filedialog
 import account_crypto
 import account_sync
 import account_sync_ui
-import admin_ui
 import accounts
 import ai_access
 import ai_ui
@@ -790,6 +789,18 @@ def pq_setting(app, top, card, hint_width):
                  text_color=GREEN if ok else DANGER).pack()
 
 
+def open_server_admin_page(app, opener=None) -> bool:
+    """Settings -> Sync -> Server admin: the server's admin web page
+    (https://<server>/admin, DESIGN-ADMIN-WEB.md) in the default browser,
+    through the same http/https check as an entry's web address."""
+    server = app.account.server or {}
+    link = account_sync.admin_page_url(server.get("url", ""))
+    if link and weblink.open_in_browser(link, opener=opener):
+        return True
+    app.toast("Could not open the server's admin page", "warn")
+    return False
+
+
 def settings_dialog(app):
     # The sections scroll and the header and Close row stay put: together
     # they are taller than many screens (display scaling, Linux font
@@ -922,7 +933,13 @@ def settings_dialog(app):
             "Edit…", lambda: (top.destroy(),
                               account_sync_ui.server_dialog(app)),
             width=150).pack()
-        admin_ui.settings_row(app, top, syn, hint)
+        app._ghost_button(
+            setting_row(syn, "Server admin",
+                        "Accounts, vaults, sign-up and the log are managed on "
+                        "the server's own web page, with its admin password.",
+                        hint),
+            "Open server admin page", lambda: open_server_admin_page(app),
+            width=150).pack()
         app._ghost_button(
             setting_row(syn, "Stop syncing on this PC",
                         "The server keeps its copy; connect again any time.",
