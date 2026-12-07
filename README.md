@@ -198,6 +198,15 @@ has to be updated to 5.0 before it can sync with that server.
 Not changed: the Secret Key and recovery phrase stay at 128 bits (about 64
 bits against a quantum search, the class of AES-128).
 
+**The connection to the server** (HTTPS) is post-quantum too where the
+system allows it: the hybrid key exchange X25519MLKEM768 needs OpenSSL 3.5 or
+newer on both ends. SecretSpace Server on Ubuntu 26.04 and the Windows
+server and app (which bundle OpenSSL 3.5) use it, and so do iPhones with
+iOS 26. On Ubuntu 22.04 / 24.04 (OpenSSL 3.0), and on Android depending on
+the phone, the connection uses the classic exchange. Your vault data is
+post-quantum protected either way, because it is encrypted on the device
+before it travels.
+
 ## New in 4.17: post-quantum seals on the change log
 
 Every line of a vault's **Activity** is signed by the account that made it
