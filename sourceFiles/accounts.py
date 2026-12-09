@@ -56,6 +56,17 @@ PERSONAL_NAME = "Personal"
 ROLE_OWNER, ROLE_EDITOR, ROLE_READER = "owner", "editor", "reader"
 ROLES = (ROLE_OWNER, ROLE_EDITOR, ROLE_READER)
 
+#: How much of a vault's id the server's admin web page shows, and so the app
+#: too (5.1.1): a vault's name is sealed, so the server never sees it, and
+#: this short id is how the two tell the same vault apart.
+SHORT_ID_LENGTH = 8
+
+
+def short_vault_id(vault_id) -> str:
+    """The first characters of a vault id, as the server's admin page shows
+    them: ``4c7f7ed9``. "" for no id."""
+    return str(vault_id or "").strip()[:SHORT_ID_LENGTH]
+
 
 class NeedsConversion(Exception):
     """
@@ -521,6 +532,22 @@ class Account:
         one): name, wrapped_key, on_server, gone_from_server, rename_pending,
         and since phase 4 role, key_generation and members (how many)."""
         return dict(self._extra().get(vault_id, {}))
+
+    def server_vault_id(self, vault_id: str) -> str:
+        """
+        The id the account's server keeps this vault under, or "" when the
+        vault is not on a server: an account with no server, a vault the
+        next sync has yet to put there, or one gone from it. The personal
+        vault is on the server as soon as the account is.
+        """
+        if not self.server or not vault_id:
+            return ""
+        if vault_id == self.personal_id:
+            return vault_id
+        record = self._extra().get(vault_id, {})
+        if record.get("on_server") and not record.get("gone_from_server"):
+            return vault_id
+        return ""
 
     def vault_role(self, vault_id: str) -> str:
         if vault_id is None or vault_id == self.personal_id:
