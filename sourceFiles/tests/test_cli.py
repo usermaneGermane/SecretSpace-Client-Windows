@@ -547,3 +547,21 @@ def test_a_server_that_is_down(server, device, alice):       # noqa: F811
     server.server_close()
     assert run("sync", code=1).trouble
     account_lock.take("alice").release()                     # and it let go
+
+
+def test_vaults_show_the_short_id_of_a_vault_on_a_server(server, device, alice):  # noqa: F811
+    from test_account_vaults import sync_all
+    work = alice.create_vault("Work")
+    alice.create_vault("Draft")
+    sync_all(alice)
+    alice.create_vault("Later")                     # not on the server yet
+    text = run("vaults").text
+    assert f"Personal  (0 entries, Vault ID {alice.personal_id[:8]})" in text
+    assert f"Work  (0 entries, Vault ID {work.hex[:8]})" in text
+    assert "Later  (0 entries)" in text
+    assert text.count("Vault ID") == 3
+
+
+def test_vaults_show_no_id_without_a_server(acc):
+    acc.create_vault("Work")
+    assert "Vault ID" not in run("vaults").text

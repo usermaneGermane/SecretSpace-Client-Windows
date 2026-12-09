@@ -9,6 +9,10 @@ other people without touching the rest.
 
 The same rules as the other screens: the network (deleting a vault on the
 server) runs on a worker thread, widgets are touched only on the main one.
+
+A vault on a server shows its short id (5.1.1): the first characters of its
+id, which the server's admin web page lists it by -- the server never sees a
+vault's name.
 """
 
 import customtkinter as ctk
@@ -19,12 +23,31 @@ import sharing_ui
 from sync_ui import _in_background
 from theme import T, SP, R, F, TEXT, MUTED, CARD, WARN, tile_colors
 from widgets import (dialog_shell, ghost_button, accent_button, small_button,
-                     field, error_label)
+                     field, error_label, Tooltip)
 
 
 def _count(data) -> str:
     live = sum(1 for a in data.get("accounts", []) if not a.get("archived"))
     return f"{live} entr{'y' if live == 1 else 'ies'}"
+
+
+def vault_id_line(server_id) -> str:
+    """The quiet line under a vault on a server: "Vault ID  4c7f7ed9", the
+    short id the server's admin page lists it by. "" when there is none."""
+    short = accounts.short_vault_id(server_id)
+    return f"Vault ID  {short}" if short else ""
+
+
+def _vault_id_label(app, parent, server_id):
+    """The vault's short id, muted; the whole id on hover, copied on a
+    click (the app's own copy: the clipboard differs per system)."""
+    label = ctk.CTkLabel(parent, text=vault_id_line(server_id), anchor="w",
+                         font=F(T.caption), text_color=MUTED, cursor="hand2")
+    label.pack(anchor="w")
+    label.bind("<Button-1>",
+               lambda e: app._copy(server_id, "Vault ID copied"), add="+")
+    Tooltip(label, f"{server_id}  ·  click to copy")
+    return label
 
 
 def _status(app, vault_id):
@@ -124,6 +147,9 @@ def _vault_row(app, parent, index, vault_id, changed):
     ctk.CTkLabel(info, text=f"{_count(app.vaults.get(vault_id, {}))}  ·  {text}",
                  anchor="w", justify="left", wraplength=240, font=F(T.small),
                  text_color=colour).pack(anchor="w")
+    server_id = account.server_vault_id(vault_id)
+    if server_id:                        # local-only vaults show no id
+        _vault_id_label(app, info, server_id)
 
     side = ctk.CTkFrame(row, fg_color="transparent")
     side.grid(row=0, column=2, padx=(0, SP.l), pady=SP.s)

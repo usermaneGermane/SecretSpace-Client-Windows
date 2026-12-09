@@ -384,6 +384,11 @@ def cmd_vaults(term, args):
             notes.append("shared")
         if not vaults.account.can_write(vault_id):
             notes.append("read only")
+        # The short id the server's admin page lists the vault by (5.1.1).
+        short = accounts.short_vault_id(
+            vaults.account.server_vault_id(vault_id))
+        if short:
+            notes.append(f"Vault ID {short}")
         term.out(f"{printable(vaults.name(vault_id))}  ({', '.join(notes)})")
 
 

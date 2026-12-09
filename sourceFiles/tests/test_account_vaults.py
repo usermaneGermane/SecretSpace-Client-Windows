@@ -925,3 +925,43 @@ def test_forgetting_the_server_clears_the_flags_too(server, device, alice):
     alice.set_server(None)
     assert "on_server" not in alice.vault_record(work.hex)
     assert alice.vault_file(work.hex).name == "Work"
+
+
+# ---------------------------------------------------------------------------
+# The short id the server's admin page lists a vault by (5.1.1)
+# ---------------------------------------------------------------------------
+def test_short_vault_id_is_the_first_eight_characters():
+    full = "4c7f7ed9" + "0" * 24
+    assert accounts.short_vault_id(full) == "4c7f7ed9"
+    assert accounts.short_vault_id("abc") == "abc"
+    assert accounts.short_vault_id("") == ""
+    assert accounts.short_vault_id(None) == ""
+
+
+def test_a_vault_has_no_server_id_while_it_is_only_on_this_device():
+    account = make()
+    work = account.create_vault("Work")
+    assert account.server_vault_id(account.personal_id) == ""
+    assert account.server_vault_id(work.hex) == ""
+    account.info = dict(account.info, server={"url": "https://sync.example",
+                                              "ca_file": ""})
+    assert account.server_vault_id(account.personal_id) == account.personal_id
+    assert account.server_vault_id(work.hex) == ""      # not synced yet
+    account.mark_vault(work.hex, on_server=True)
+    assert account.server_vault_id(work.hex) == work.hex
+    account.mark_vault(work.hex, gone_from_server=True)
+    assert account.server_vault_id(work.hex) == ""      # gone from it
+    assert account.server_vault_id("not-a-vault-of-ours") == ""
+    assert account.server_vault_id(None) == ""
+
+
+def test_the_short_ids_are_the_ones_the_admin_page_lists(server, device, alice):
+    work = alice.create_vault("Work")
+    alice.create_vault("Home")
+    sync_all(alice)
+    listed = {v["id"][:8] for v in server.accounts.admin_vaults()}
+    shown = {accounts.short_vault_id(alice.server_vault_id(v))
+             for v in alice.vault_ids()}
+    assert "" not in shown and len(shown) == 3
+    assert shown == listed
+    assert alice.server_vault_id(work.hex) == work.hex

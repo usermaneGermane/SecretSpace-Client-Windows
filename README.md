@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.1.0): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.1.1): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
 [server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page).
 It has everything
@@ -150,6 +150,16 @@ no longer calls the server's admin API (`/v2/admin`) at all. A 5.0 app that
 still has the window gets a 410 from a 5.1 server, telling it where the
 page is; syncing is not affected. 5.1 works with server 5.0 and 5.1
 alike: only the page needs 5.1.
+
+**Each vault's short id (5.1.1).** The admin page lists vaults by a short
+id — the first 8 characters of the vault's id, such as `4c7f7ed9` — because
+a vault's name is encrypted and the server never sees it. So the
+**Vaults** window shows that same id, quietly, under every vault that is on
+the account's server: *Vault ID  4c7f7ed9*. Hover over it for the whole
+id; click it to copy the whole id. A vault only on this PC (no server yet,
+or not synced yet, or gone from the server) shows none.
+`secretspace-cli vaults` adds it to each line too:
+`Work  (3 entries, shared, Vault ID 4c7f7ed9)`.
 
 ## SecretSpace 5.0: post-quantum only
 

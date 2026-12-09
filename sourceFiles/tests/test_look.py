@@ -420,3 +420,51 @@ def walk(widget):
     for child in widget.winfo_children():
         yield child
         yield from walk(child)
+
+
+# ---- the Vaults window: a vault's short id (5.1.1) -------------------------
+class _VaultsApp:
+    """Just what a row of the Vaults window asks of the app."""
+
+    def __init__(self, account):
+        self.account, self.copied = account, []
+        self.vaults = {v: {"accounts": []} for v in account.vault_ids()}
+
+    def vault_name(self, vault_id):
+        return self.account.vault_file(vault_id).name
+
+    def _copy(self, text, message, sensitive=False):
+        self.copied.append(text)
+
+
+def _row_labels(window, app, vault_id):
+    import customtkinter as ctk
+    import vaults_ui
+    frame = ctk.CTkFrame(window)
+    vaults_ui._vault_row(app, frame, 0, vault_id, lambda *a, **k: None)
+    return [w for w in walk(frame) if isinstance(w, ctk.CTkLabel)]
+
+
+def test_a_vault_on_a_server_shows_its_short_id_quietly(window, tmp_path,
+                                                        monkeypatch):
+    import account_crypto
+    import accounts
+    monkeypatch.setenv("SECRETSPACE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(account_crypto, "ARGON2_MEMORY_KIB", 64)
+    monkeypatch.setattr(account_crypto, "ARGON2_PASSES", 1)
+    account = accounts.prepare_account("alice", "pw-for-the-look").save()
+    work = account.create_vault("Work")
+    local = account.create_vault("Local")
+    account.info = dict(account.info, server={"url": "https://sync.example",
+                                              "ca_file": ""})
+    account.mark_vault(work.hex, on_server=True)
+    app = _VaultsApp(account)
+    for vault_id in (account.personal_id, work.hex):
+        ids = [w for w in _row_labels(window, app, vault_id)
+               if w.cget("text").startswith("Vault ID")]
+        assert [w.cget("text") for w in ids] == [f"Vault ID  {vault_id[:8]}"]
+        assert ids[0].cget("text_color") == theme.MUTED
+        # Not on screen, so Tk delivers no click: check there is one to get.
+        assert ids[0]._label.bind("<Button-1>")
+    assert not [w for w in _row_labels(window, app, local.hex)
+                if w.cget("text").startswith("Vault ID")]

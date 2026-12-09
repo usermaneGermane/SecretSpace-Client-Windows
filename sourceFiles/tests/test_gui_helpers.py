@@ -89,3 +89,11 @@ def test_the_entry_form_scrolls_so_save_stays_reachable():
     import dialogs
     src = inspect.getsource(dialogs.account_dialog)
     assert "scroll=True" in src.split("wrap = shell.body")[0]
+
+
+def test_vault_id_line_shows_the_short_id_or_nothing():
+    import vaults_ui
+    full = "4c7f7ed9a1b2c3d4e5f60718293a4b5c"
+    assert vaults_ui.vault_id_line(full) == "Vault ID  4c7f7ed9"
+    assert vaults_ui.vault_id_line("") == ""
+    assert vaults_ui.vault_id_line(None) == ""
