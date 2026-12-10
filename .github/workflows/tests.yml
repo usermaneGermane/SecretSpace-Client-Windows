@@ -67,7 +67,7 @@ jobs:
           $err = Get-Content (Join-Path $data "stderr.txt") -Raw
           if ($err -match "Traceback") { $err; throw "gui.py printed a traceback" }
       - name: Run the app (login, unlock, Settings, an entry, copy, close)
-        run: python tools/smoke_gui.py smoke-out
+        run: python tools/smoke_gui.py smoke-out --screenshots
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@v4

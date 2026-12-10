@@ -1387,8 +1387,9 @@ app on the runner's desktop, from source, with a throwaway data folder:
 `tools/smoke_gui.py` unlocks a made-up account, opens Settings and an entry,
 copies a password, closes the app as its window's X does and checks that the
 copy was cleared. Its screenshots are kept as the run's `screenshots-windows`
-artifact. `python tools/smoke_gui.py OUT_DIR --no-clipboard` does the same on
-a PC without touching its clipboard.
+artifact (CI passes `--screenshots`; without it no screen is grabbed).
+`python tools/smoke_gui.py OUT_DIR --no-clipboard` does the same on a PC
+without touching its clipboard or taking screenshots.
 
 ## License
 

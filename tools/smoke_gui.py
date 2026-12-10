@@ -10,7 +10,8 @@ CI runs it on windows-latest:
 It writes login.png, main.png, settings.png and entry.png to OUT_DIR and
 exits non-zero if a step failed or the app did not close by itself. It never
 touches a real vault: the data folder, config.json and %APPDATA% all point
-into a temporary folder. ``--no-clipboard`` skips the copy step (for a run
+into a temporary folder. Screenshots are taken only with ``--screenshots`` (CI): they grab the
+screen area under the window. ``--no-clipboard`` skips the copy step (for a run
 on a PC whose clipboard should stay as it is).
 
 The same check as SecretSpace for Linux's tools/smoke_gui.py, less what only
@@ -30,6 +31,9 @@ _parser = argparse.ArgumentParser()
 _parser.add_argument("out_dir", nargs="?", default="smoke-out")
 _parser.add_argument("--no-clipboard", action="store_true",
                      help="do not copy a password (leaves the clipboard alone)")
+_parser.add_argument("--screenshots", action="store_true",
+                     help="save screenshots (CI only: it grabs the screen "
+                          "area under the window, so never on a used PC)")
 ARGS = _parser.parse_args()
 
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sourceFiles"))
@@ -64,6 +68,8 @@ def check(name, ok):
 
 def screenshot(root, path):
     root.update()
+    if not ARGS.screenshots:        # off unless asked (CI): no screen grab
+        return True
     try:
         from PIL import ImageGrab
         # Only the app's window (its dialogs open on top of it), not the
