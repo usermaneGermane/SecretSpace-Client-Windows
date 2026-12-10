@@ -337,6 +337,8 @@ class Account:
         self.server_version = None
         # ... and its /health "features" (None = not asked since the unlock).
         self.server_features = None
+        # ... and the port of its admin page, 0 = off (None = not asked).
+        self.server_admin_port = None
 
     @property
     def mode(self) -> str:

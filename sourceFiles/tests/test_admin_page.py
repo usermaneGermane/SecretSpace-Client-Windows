@@ -3,8 +3,12 @@ Server admin moved to the server's own web page (DESIGN-ADMIN-WEB.md, 5.1).
 
 The app has no admin window any more and never calls the server's admin API
 (/v2/admin, which a 5.1 server answers with 410). Settings -> Sync only links
-to https://<server>/admin; these tests check that address and that only it
-is handed to the browser (the browser is a stand-in: nothing is opened).
+to https://<server>[:port]/admin; these tests check that address and that only
+it is handed to the browser (the browser is a stand-in: nothing is opened).
+
+5.1.2: the port is the one the server's /health gives ("admin_port", server
+5.1.6; 0 = the page is off; missing = 443), and the button is offered only for
+a server that lists the "admin-web" feature.
 """
 
 import ast
@@ -16,8 +20,10 @@ import pytest
 import account_sync
 import accounts
 import dialogs
+from sync_client import SyncError
 
-from test_account_sync import PW, device, new_account  # noqa: F401
+from test_account_sync import (PW, TOKEN, alice, cheap_argon2,  # noqa: F401
+                               device, new_account, server)
 
 SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -67,9 +73,16 @@ def test_a_bad_port_gives_no_address(port):
 # ---------------------------------------------------------------------------
 # The button
 
+class FakeAccount:
+    def __init__(self, server, features=("admin-web",), port=None):
+        self.server = server
+        self.server_features = None if features is None else list(features)
+        self.server_admin_port = port
+
+
 class FakeApp:
-    def __init__(self, server):
-        self.account = type("A", (), {"server": server})()
+    def __init__(self, server, features=("admin-web",), port=None):
+        self.account = FakeAccount(server, features, port)
         self.toasts = []
 
     def toast(self, message, kind="info"):
@@ -162,3 +175,133 @@ def test_accounts_know_their_server_features_only_once_asked(device):  # noqa: F
     account = new_account().save()
     assert account.server_features is None
     assert accounts.unlock("alice", PW).server_features is None
+
+
+# ---------------------------------------------------------------------------
+# The admin page's port from /health (server 5.1.6), and the "admin-web" gate
+
+@pytest.mark.parametrize("health, port", [
+    ({}, 443),                                  # older than 5.1.6: 443
+    ({"admin_port": 443}, 443),
+    ({"admin_port": 8443}, 8443),
+    ({"admin_port": 0}, 0),                     # the page is off
+    ({"admin_port": None}, 443),
+    ({"admin_port": "8443"}, 443),              # not a port: as if unsaid
+    ({"admin_port": True}, 443),
+    ({"admin_port": -1}, 443),
+    ({"admin_port": 65536}, 443),
+    (None, 443),
+])
+def test_the_admin_port_comes_from_health(health, port):
+    assert account_sync.admin_port_of(health) == port
+
+
+@pytest.mark.parametrize("features, port, state, link", [
+    (None, None, "unknown", None),
+    ([], None, "none", None),
+    (["vaults", "admin"], 8443, "none", None),  # "admin" is the old API
+    (["admin-web"], None, "open", "https://h/admin"),
+    (["admin-web"], 443, "open", "https://h/admin"),
+    (["admin-web"], 8443, "open", "https://h:8443/admin"),
+    (["admin-web"], 0, "off", None),
+])
+def test_what_settings_offers(features, port, state, link):
+    account = FakeAccount({"url": "https://h:59872"}, features, port)
+    assert account_sync.admin_page(account) == (state, link)
+
+
+def test_the_button_opens_the_page_on_the_servers_port():
+    opened = []
+    app = FakeApp({"url": "https://10.0.0.7:59872"}, port=8443)
+    assert dialogs.open_server_admin_page(
+        app, opener=lambda link: opened.append(link) or True)
+    assert opened == ["https://10.0.0.7:8443/admin"]
+
+
+def test_an_admin_page_that_is_off_opens_nothing():
+    opened = []
+    app = FakeApp({"url": "https://h:59872"}, port=0)
+    assert not dialogs.open_server_admin_page(
+        app, opener=lambda link: opened.append(link) or True)
+    assert opened == []
+    assert app.toasts == [(dialogs.ADMIN_PAGE_OFF_TEXT, "warn")]
+
+
+def test_a_server_without_admin_web_opens_nothing():
+    opened = []
+    app = FakeApp({"url": "https://h:59872"}, features=["vaults", "admin"])
+    assert not dialogs.open_server_admin_page(
+        app, opener=lambda link: opened.append(link) or True)
+    assert opened == []
+    assert "no admin page" in app.toasts[0][0]
+
+
+def test_not_asked_since_the_unlock_the_button_asks_first():
+    opened, asked = [], []
+    app = FakeApp({"url": "https://h:59872"}, features=None)
+
+    def ask(account):
+        asked.append(account)
+        account.server_features = ["admin-web"]
+        account.server_admin_port = 9443
+
+    assert dialogs.open_server_admin_page(
+        app, opener=lambda link: opened.append(link) or True, ask=ask)
+    assert asked == [app.account]
+    assert opened == ["https://h:9443/admin"]
+
+
+def test_a_server_that_cannot_be_asked_opens_nothing():
+    opened = []
+    app = FakeApp({"url": "https://h:59872"}, features=None)
+
+    def ask(account):
+        raise SyncError("unreachable")
+
+    assert not dialogs.open_server_admin_page(
+        app, opener=lambda link: opened.append(link) or True, ask=ask)
+    assert opened == []
+    assert app.toasts[0][1] == "warn"
+
+
+def test_settings_offers_the_button_only_for_a_server_with_the_page():
+    source = inspect.getsource(dialogs.settings_dialog)
+    gate = source.index("account_sync.admin_page(app.account)")
+    assert gate < source.index("open_server_admin_page(app)")
+    assert "ADMIN_PAGE_NONE" in source and "ADMIN_PAGE_OFF" in source
+    assert "Admin page is off" in source
+
+
+# ---------------------------------------------------------------------------
+# Against the real server copy: what a sync keeps on the account
+
+def test_a_sync_keeps_the_features_and_the_admin_port(server, alice):  # noqa: F811
+    assert alice.server_features is None
+    account_sync.logged_in(alice).logout()
+    assert account_sync.FEATURE_ADMIN_WEB in alice.server_features
+    # The copy in sync_server/ predates "admin_port": 443, as for any
+    # server that does not say.
+    assert alice.server_admin_port == 443
+    state, link = account_sync.admin_page(alice)
+    assert (state, link) == ("open", "https://127.0.0.1/admin")
+
+
+def test_a_server_that_says_its_admin_port(server, alice, monkeypatch):  # noqa: F811
+    real = account_sync.AccountServer.health
+    for port, expected in ((8443, ("open", "https://127.0.0.1:8443/admin")),
+                           (0, ("off", None))):
+        monkeypatch.setattr(account_sync.AccountServer, "health",
+                            lambda self, p=port: dict(real(self), admin_port=p))
+        account_sync.logged_in(alice).logout()
+        assert alice.server_admin_port == port
+        assert account_sync.admin_page(alice) == expected
+
+
+def test_asking_without_logging_in_keeps_both(server, alice, monkeypatch):  # noqa: F811
+    real = account_sync.AccountServer.health
+    monkeypatch.setattr(account_sync.AccountServer, "health",
+                        lambda self: dict(real(self), admin_port=7443))
+    features = account_sync.server_features(alice)
+    assert account_sync.FEATURE_ADMIN_WEB in features
+    assert alice.server_features == features
+    assert alice.server_admin_port == 7443

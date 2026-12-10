@@ -789,12 +789,34 @@ def pq_setting(app, top, card, hint_width):
                  text_color=GREEN if ok else DANGER).pack()
 
 
-def open_server_admin_page(app, opener=None) -> bool:
+#: What the Server admin row says when the server's admin page is off.
+ADMIN_PAGE_OFF_TEXT = "The server's admin page is off"
+
+
+def open_server_admin_page(app, opener=None, ask=None) -> bool:
     """Settings -> Sync -> Server admin: the server's admin web page
-    (https://<server>/admin, DESIGN-ADMIN-WEB.md) in the default browser,
-    through the same http/https check as an entry's web address."""
-    server = app.account.server or {}
-    link = account_sync.admin_page_url(server.get("url", ""))
+    (https://<server>[:port]/admin, DESIGN-ADMIN-WEB.md) in the default
+    browser, through the same http/https check as an entry's web address.
+    The port is the one the server's /health gave; when it was not asked
+    since the unlock, ``ask`` (account_sync.server_features) asks it now.
+    Nothing is opened when the page is off or the server has none."""
+    account = app.account
+    state, link = account_sync.admin_page(account)
+    if state == account_sync.ADMIN_PAGE_UNKNOWN:
+        try:
+            (ask or account_sync.server_features)(account)
+        except sync_client.SyncError:
+            app.toast("Could not reach the server to find its admin page",
+                      "warn")
+            return False
+        state, link = account_sync.admin_page(account)
+    if state == account_sync.ADMIN_PAGE_OFF:
+        app.toast(ADMIN_PAGE_OFF_TEXT, "warn")
+        return False
+    if state == account_sync.ADMIN_PAGE_NONE:
+        app.toast("This server has no admin page (SecretSpace Server 5.1 or "
+                  "newer has one)", "warn")
+        return False
     if link and weblink.open_in_browser(link, opener=opener):
         return True
     app.toast("Could not open the server's admin page", "warn")
@@ -933,13 +955,24 @@ def settings_dialog(app):
             "Edit…", lambda: (top.destroy(),
                               account_sync_ui.server_dialog(app)),
             width=150).pack()
-        app._ghost_button(
-            setting_row(syn, "Server admin",
-                        "Accounts, vaults, sign-up and the log are managed on "
-                        "the server's own web page, with its admin password.",
-                        hint),
-            "Open server admin page", lambda: open_server_admin_page(app),
-            width=150).pack()
+        # Only for a server with an admin page ("admin-web"); before the
+        # first ask since the unlock the button asks when pressed.
+        admin_state, _ = account_sync.admin_page(app.account)
+        if admin_state == account_sync.ADMIN_PAGE_OFF:
+            app._ghost_button(
+                setting_row(syn, "Server admin",
+                            ADMIN_PAGE_OFF_TEXT + ". Its admin turns it on "
+                            "in the server's setup.", hint),
+                "Admin page is off", lambda: open_server_admin_page(app),
+                width=150).pack()
+        elif admin_state != account_sync.ADMIN_PAGE_NONE:
+            app._ghost_button(
+                setting_row(syn, "Server admin",
+                            "Accounts, vaults, sign-up and the log are managed "
+                            "on the server's own web page, with its admin "
+                            "password.", hint),
+                "Open server admin page", lambda: open_server_admin_page(app),
+                width=150).pack()
         app._ghost_button(
             setting_row(syn, "Stop syncing on this PC",
                         "The server keeps its copy; connect again any time.",
