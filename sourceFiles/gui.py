@@ -89,14 +89,17 @@ SORT_LABELS = {
 def _row_signature(acc, label=""):
     """
     Everything an account row shows or closes over. A cached row is reused
-    only while this is unchanged; ``id(acc)`` covers a sync or a reload that
-    replaces the entry dicts, which the row's buttons hold on to. ``label``
-    is the vault's name, when the row shows it.
+    only while this is unchanged. A row holds on to nothing but the entry's
+    id (a click looks the entry up again), so the signature is made of the
+    entry's own values, never of the dict that holds them: a save or a sync
+    writes every entry into new dicts (vault.validate_vault), and an entry
+    that did not change keeps its row. ``label`` is what the row shows
+    besides the entry (the vault's name where vaults are mixed, and whether
+    the vault is shared).
     """
-    return (label, id(acc), acc.get("site"), acc.get("username"),
-            acc.get("password"), bool(acc.get("notes")), bool(acc.get("totp")),
-            acc.get("updated_at"),
-            tuple(r.get("rid") for r in acc.get("history") or []))
+    return (label, acc.get("id"), acc.get("site"), acc.get("username"),
+            bool(acc.get("notes")), bool(acc.get("totp")),
+            acc.get("updated_at"))
 
 
 def backdrop_picture(w, h):
@@ -281,11 +284,16 @@ class PasswordManagerGUI:
         self.search_query = ""
         self.sort_order = appconfig.sort_order()
         self._search_job = None
-        # Account rows by entry id, as (row_signature, frame). Building a row
-        # is slow -- each CTk button draws itself on a canvas -- so a refresh
-        # reuses every row whose entry has not changed and only re-grids it.
+        # Account rows by (entry id, vault name shown on the row), as
+        # [row_signature, frame, grid position or None, painted selected].
+        # Building a row is slow -- each CTk widget draws itself on a canvas
+        # -- so a refresh reuses every row whose entry has not changed and
+        # only re-grids it; rows of vaults the filter hides are hidden, not
+        # destroyed, so picking the vault again shows them at once.
         self._rows = {}
         self._row_job = None
+        # The entry whose history is unfolded in the details pane.
+        self._history_open = None
         self._empty_box = None
         self._toast_job = None
         self._toast = None
@@ -1456,6 +1464,20 @@ class PasswordManagerGUI:
         """What a row shows besides the entry itself."""
         return self._row_label(acc), self._row_shared(acc)
 
+    def _row_key(self, acc):
+        """The row cache's key: the same entry shows with its vault's name
+        under "All vaults" and without it in its own vault -- two rows."""
+        return acc["id"], self._row_label(acc)
+
+    def _paint_row(self, cached, selected):
+        """Colour a cached row as selected or not -- only if it is not
+        already (a configure redraws the row's canvas: ~4 ms a row). The
+        colours are light/dark pairs, so a change of appearance mode is
+        CustomTkinter's to redraw, not a reason to paint here."""
+        if cached[3] != selected:
+            cached[1].configure(fg_color=SELECTED if selected else CARD)
+            cached[3] = selected
+
     def refresh_account_list(self):
         self._cancel_row_build()
         if self._empty_box is not None:
@@ -1465,14 +1487,23 @@ class PasswordManagerGUI:
 
         accounts, stored = [], 0
         self._entry_vault = {}
-        for vault_id in self.scope_ids():
+        scope = self.scope_ids()
+        for vault_id in scope:
             data = self.vaults[vault_id]
             stored += len(data["accounts"])
             for a in active_accounts(data):
                 accounts.append(a)
                 self._entry_vault[a["id"]] = vault_id
-        active = {a["id"]: a for a in accounts}
         total = len(accounts)
+        # Every vault's entries, also those the filter hides: their rows are
+        # kept (hidden) while the entry is unchanged.
+        everywhere, home = {}, {}
+        for vault_id, data in self.vaults.items():
+            for a in (active_accounts(data) if vault_id not in scope else ()):
+                everywhere[a["id"]], home[a["id"]] = a, vault_id
+        for a in accounts:
+            everywhere[a["id"]] = a
+        home.update(self._entry_vault)
         archived = stored - total
         q = self.search_query.strip().lower()
         if q:
@@ -1492,22 +1523,33 @@ class PasswordManagerGUI:
             self._selected_id = accounts[0]["id"] if accounts else None
 
         # Drop the rows of entries that are gone or have changed. Hide every
-        # row that is filtered out or moving: hiding is cheap, and a moving
-        # row left in place until its turn would overlap its new neighbour.
-        # Rows already where they belong are not touched at all.
-        position = {a["id"]: i for i, a in enumerate(accounts)}
-        for eid, cached in list(self._rows.items()):
-            sig, frame, pos = cached
-            acc = active.get(eid)
-            if acc is None or _row_signature(acc, self._row_mark(acc)) != sig:
+        # row that is filtered out (another vault, a search) or moving:
+        # hiding is cheap, and a moving row left in place until its turn
+        # would overlap its new neighbour. Rows already where they belong
+        # are not touched at all, and only a row whose selection changed is
+        # painted again.
+        position = {self._row_key(a): i for i, a in enumerate(accounts)}
+        mixed = len(self.vaults) > 1
+        for key, cached in list(self._rows.items()):
+            eid, label = key
+            sig, frame, pos = cached[:3]
+            acc = everywhere.get(eid)
+            if acc is not None:
+                # What this row would show now, in the view it belongs to:
+                # a renamed vault, or one that became shared, needs a new row.
+                now = self.vault_name(home[eid]) if label and mixed else ""
+                if now != label or _row_signature(acc, (
+                        now, self.account.is_shared(home[eid]))) != sig:
+                    acc = None
+            if acc is None:
                 frame.destroy()
-                del self._rows[eid]
-            else:
-                frame.configure(fg_color=SELECTED if eid == self._selected_id
-                                else CARD)
-                if pos is not None and position.get(eid) != pos:
-                    frame.grid_remove()
-                    cached[2] = None
+                del self._rows[key]
+                continue
+            if key in position:
+                self._paint_row(cached, eid == self._selected_id)
+            if pos is not None and position.get(key) != pos:
+                frame.grid_remove()
+                cached[2] = None
 
         self._show_detail()
         if not accounts:
@@ -1515,8 +1557,8 @@ class PasswordManagerGUI:
             return
 
         self._place_rows([(i, a) for i, a in enumerate(accounts)
-                          if a["id"] not in self._rows
-                          or self._rows[a["id"]][2] is None])
+                          if self._rows.get(self._row_key(a), (0, 0, None))[2]
+                          is None])
 
     def _place_rows(self, pending):
         """
@@ -1529,14 +1571,17 @@ class PasswordManagerGUI:
         deadline = time.perf_counter() + ROW_SLICE_SECONDS
         while pending and time.perf_counter() < deadline:
             i, acc = pending.pop(0)
-            cached = self._rows.get(acc["id"])
+            key = self._row_key(acc)
+            cached = self._rows.get(key)
             if cached:
+                # A row kept hidden may have missed a change of selection.
+                self._paint_row(cached, acc["id"] == self._selected_id)
                 cached[1].grid(row=i, column=0, sticky="ew", pady=SP.xs, padx=SP.hair)
                 cached[2] = i
             else:
-                self._rows[acc["id"]] = [_row_signature(acc,
-                                                        self._row_mark(acc)),
-                                         self._add_row(i, acc), i]
+                self._rows[key] = [_row_signature(acc, self._row_mark(acc)),
+                                   self._add_row(i, acc), i,
+                                   acc["id"] == self._selected_id]
         if pending:
             self._row_job = self.root.after(1, lambda: self._place_rows(pending))
 
@@ -1583,11 +1628,12 @@ class PasswordManagerGUI:
         return row
 
     def _select(self, eid):
-        previous, self._selected_id = self._selected_id, eid
-        for key in {previous, eid}:
-            cached = self._rows.get(key)
-            if cached:
-                cached[1].configure(fg_color=SELECTED if key == eid else CARD)
+        self._selected_id = eid
+        # Only the rows on show: one that is hidden is painted when it is
+        # shown again (_place_rows).
+        for (key, _), cached in self._rows.items():
+            if cached[2] is not None and (cached[3] or key == eid):
+                self._paint_row(cached, key == eid)
         self._show_detail()
 
     # ------------------------------------------------------------------
@@ -1720,8 +1766,29 @@ class PasswordManagerGUI:
         self._section_title(
             scroll, f"History  ·  {count} earlier version"
                     f"{'s' if count != 1 else ''}")
-        history_ui.panel(self, scroll, acc).pack(fill="x", padx=SP.s,
-                                                 pady=(0, SP.s))
+        self._history_section(scroll, acc, count)
+
+    def _history_section(self, scroll, acc, count):
+        """
+        The earlier versions, folded: each is a row of labels and buttons
+        (~25 widgets), so ten of them made opening an entry slow. They are
+        built when asked for, and stay open for this entry until another is
+        picked (a Revert or a Clear rebuilds the pane with them open).
+        """
+        def show():
+            self._history_open = acc["id"] if count else None
+            if button is not None:
+                button.destroy()
+            history_ui.panel(self, scroll, acc).pack(fill="x", padx=SP.s,
+                                                     pady=(0, SP.s))
+
+        button = None
+        if not count or self._history_open == acc["id"]:
+            return show()               # none yet says how it fills: cheap
+        self._history_open = None
+        button = self._ghost_button(scroll, f"Show history ({count})", show,
+                                    width=170)
+        button.pack(anchor="w", padx=SP.s, pady=(0, SP.s))
 
     def _section_title(self, parent, text):
         ctk.CTkLabel(parent, text=text, font=F(T.small, "bold"), text_color=MUTED,
