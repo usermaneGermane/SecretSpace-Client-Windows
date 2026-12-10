@@ -32,3 +32,45 @@ jobs:
         run: python -c "import sys; sys.path.insert(0, 'sourceFiles'); import gui"
       - name: Run the tests
         run: python -m pytest -q
+
+  smoke:
+    # The real app on the runner's desktop, from source, with a throwaway
+    # data folder (%APPDATA% and SECRETSPACE_DATA_DIR in the runner's temp
+    # folder): it starts, the login window appears, it unlocks, Settings and
+    # an entry open, it closes by itself; screenshots are kept. No secrets.
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Start it as a user does, and it keeps running
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP "secretspace-start"
+          New-Item -ItemType Directory -Force (Join-Path $data "AppData") | Out-Null
+          $env:APPDATA = Join-Path $data "AppData"
+          $env:SECRETSPACE_DATA_DIR = Join-Path $data "vault"
+          $p = Start-Process python -ArgumentList "sourceFiles/gui.py" -PassThru `
+                 -RedirectStandardError (Join-Path $data "stderr.txt")
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) {
+            Get-Content (Join-Path $data "stderr.txt")
+            throw "gui.py exited after less than 15 s (code $($p.ExitCode))"
+          }
+          Stop-Process -Id $p.Id -Force
+          $err = Get-Content (Join-Path $data "stderr.txt") -Raw
+          if ($err -match "Traceback") { $err; throw "gui.py printed a traceback" }
+      - name: Run the app (login, unlock, Settings, an entry, copy, close)
+        run: python tools/smoke_gui.py smoke-out --screenshots
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-windows
+          path: smoke-out/

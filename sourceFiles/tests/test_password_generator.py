@@ -72,9 +72,3 @@ def test_fraction_stays_in_range():
         label, frac = estimate_strength(pw)
         assert 0.0 <= frac <= 1.0
 
-
-def test_generation_does_not_require_a_clipboard(monkeypatch):
-    """password_generator used to import pyperclip at module scope."""
-    import sys
-    monkeypatch.setitem(sys.modules, "pyperclip", None)
-    assert len(generate_password(16)) == 16

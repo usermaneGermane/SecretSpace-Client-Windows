@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.1.1): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.1.2): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
 [server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page).
 It has everything
@@ -144,7 +144,8 @@ server's command-line administration stays as it was.
 
 *Settings → Sync → Server admin → **Open server admin page*** opens
 `https://<your server>/admin` in your default browser: the host of the
-account's sync address, always https, port 443. Like an entry's web
+account's sync address, always https, port 443 (from 5.1.2: the port
+the server gives, see below). Like an entry's web
 address, only an http/https address is ever handed to the browser. The app
 no longer calls the server's admin API (`/v2/admin`) at all. A 5.0 app that
 still has the window gets a 410 from a 5.1 server, telling it where the
@@ -160,6 +161,16 @@ id; click it to copy the whole id. A vault only on this PC (no server yet,
 or not synced yet, or gone from the server) shows none.
 `secretspace-cli vaults` adds it to each line too:
 `Work  (3 entries, shared, Vault ID 4c7f7ed9)`.
+
+**The admin page's port (5.1.2).** The button now opens the page on the
+port the server says it runs on: SecretSpace Server 5.1.6 gives it in its
+`/health` reply, and the address leaves out `:port` when it is 443
+(`https://<your server>:8443/admin` otherwise). When the server says its
+page is off, the row says *The server's admin page is off* and its button
+opens nothing. An older server does not say, and the app assumes 443 as
+before. The row is there only for a server that has an admin page (one that
+lists `admin-web` among its features, 5.1.0 or newer); before a sync since
+the unlock has asked, pressing the button asks the server first.
 
 ## SecretSpace 5.0: post-quantum only
 
@@ -904,6 +915,7 @@ SecretSpace-Client-Windows/
 ├── SecretSpace-Client-Installer.exe  installs the app (built, not committed)
 ├── vault/               vaults when running from source - never committed
 ├── docs/screenshots/    the pictures in this README
+├── tools/smoke_gui.py   CI's run of the real app, with screenshots
 ├── installer/           the Inno Setup script, its pictures and licence page,
 │                        make_icon.py (the .ico) and make_wizard_images.py
 └── sourceFiles/         the program itself
@@ -1317,7 +1329,7 @@ accounts as the Windows and Linux apps, side by side with them:
   with web admins set by `secretspace-setup admin password NAME`. The app
   window (Windows 4.14 - 5.0, Linux 2.12 - 5.0) is gone; on a 5.1 server it
   says where the page is. The 5.1 apps only link to the page. Server 5.1
-  serves every 5.0 app; Android and iPhone stay 5.0.
+  serves every 5.0 app; Android and iPhone are 5.1 from 5.1.1.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
 - **SecretSpace 5.0 is post-quantum only.** Server 5.0.0 refuses apps older
@@ -1369,7 +1381,15 @@ how).
 
 GitHub Actions runs the same tests on Windows with Python 3.12 and 3.13 for
 every pull request and every push to `main`
-(`.github/workflows/tests.yml`).
+(`.github/workflows/tests.yml`). Its `smoke` job (5.1.2) also runs the real
+app on the runner's desktop, from source, with a throwaway data folder:
+`sourceFiles/gui.py` must start and keep running, then
+`tools/smoke_gui.py` unlocks a made-up account, opens Settings and an entry,
+copies a password, closes the app as its window's X does and checks that the
+copy was cleared. Its screenshots are kept as the run's `screenshots-windows`
+artifact (CI passes `--screenshots`; without it no screen is grabbed).
+`python tools/smoke_gui.py OUT_DIR --no-clipboard` does the same on a PC
+without touching its clipboard or taking screenshots.
 
 ## License
 

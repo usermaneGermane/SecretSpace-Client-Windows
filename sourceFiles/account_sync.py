@@ -67,8 +67,12 @@ FEATURE_FORMAT_2 = "format-2"
 MIN_SERVER = "5.0.0"
 
 #: The server's admin page (DESIGN-ADMIN-WEB.md, 5.1): served by the server
-#: itself on its own HTTPS port, 443 unless its admin changed it. The app only
-#: links to it (Settings -> Sync); it never calls the server's admin API.
+#: itself on its own HTTPS port. The app only links to it (Settings -> Sync);
+#: it never calls the server's admin API. A server that has the page lists
+#: FEATURE_ADMIN_WEB in /health "features"; from 5.1.6 /health also says the
+#: page's port in "admin_port" (0 = the page is off). A server that does not
+#: say has it on ADMIN_PAGE_PORT.
+FEATURE_ADMIN_WEB = "admin-web"
 ADMIN_PAGE_PORT = 443
 ADMIN_PAGE_PATH = "/admin"
 
@@ -124,6 +128,8 @@ class AccountServer(SyncClient):
         super().__init__(url, "", ca_file, timeout)
         self._features = None
         self.version = ""               # the server's, once check_api ran
+        # The admin page's port from /health (0 = off), once it was asked.
+        self.admin_port = None
 
     @staticmethod
     def _http_error(e) -> SyncError:
@@ -139,9 +145,14 @@ class AccountServer(SyncClient):
         return SyncError(message or f"Server error {e.code}.")
 
     # -- calls -------------------------------------------------------------
+    def _heard(self, health: dict) -> None:
+        """Keep what /health says the server can do."""
+        self._features = list(health.get("features") or [])
+        self.admin_port = admin_port_of(health)
+
     def check_api(self) -> None:
         health = self.health()
-        self._features = list(health.get("features") or [])
+        self._heard(health)
         self.version = str(health.get("version") or "")[:32]
         needed = health.get("min_client")
         needed = needed.get(version.PLATFORM) if isinstance(needed, dict) else ""
@@ -161,7 +172,7 @@ class AccountServer(SyncClient):
         """Can this server keep more than the personal vault? Asked once
         per connection."""
         if self._features is None:
-            self._features = list(self.health().get("features") or [])
+            self._heard(self.health())
         return FEATURE_VAULTS in self._features
 
     def has_sharing(self) -> bool:
@@ -605,6 +616,7 @@ def logged_in(account: accounts.Account, server: AccountServer = None) -> Accoun
     server.check_api()
     account.server_version = server.version
     account.server_features = list(server._features or [])
+    account.server_admin_port = server.admin_port
     try:
         _login(server, account)
     except LoginFailed:
@@ -617,11 +629,48 @@ def logged_in(account: accounts.Account, server: AccountServer = None) -> Accoun
 
 def server_features(account: accounts.Account) -> list:
     """What the account's server says it can do (/health "features"), asked
-    now, without logging in; also kept on the account for Settings."""
+    now, without logging in; kept on the account for Settings, with the
+    admin page's port."""
     server = server_for(account)
-    features = list(server.health().get("features") or [])
-    account.server_features = features
-    return features
+    server._heard(server.health())
+    account.server_features = list(server._features)
+    account.server_admin_port = server.admin_port
+    return account.server_features
+
+
+def admin_port_of(health: dict) -> int:
+    """The admin page's port from a /health reply: its "admin_port", 0 when
+    the page is off; ADMIN_PAGE_PORT when the server does not say (older than
+    5.1.6) or says something that is not a port."""
+    port = health.get("admin_port") if isinstance(health, dict) else None
+    if isinstance(port, bool) or not isinstance(port, int) or \
+            not 0 <= port < 65536:
+        return ADMIN_PAGE_PORT
+    return port
+
+
+#: What Settings -> Sync can offer for the server's admin page.
+ADMIN_PAGE_OPEN = "open"        # a link to it
+ADMIN_PAGE_OFF = "off"          # the server has it, turned off
+ADMIN_PAGE_NONE = "none"        # the server has none (older than 5.1)
+ADMIN_PAGE_UNKNOWN = "unknown"  # not asked since the unlock
+
+
+def admin_page(account) -> tuple:
+    """(state, link) for the account's server admin page, from what the
+    server said when it was last asked since the unlock. ``link`` is the
+    address for ADMIN_PAGE_OPEN, else None."""
+    features = getattr(account, "server_features", None)
+    if features is None:
+        return ADMIN_PAGE_UNKNOWN, None
+    if FEATURE_ADMIN_WEB not in features:
+        return ADMIN_PAGE_NONE, None
+    port = getattr(account, "server_admin_port", None)
+    port = ADMIN_PAGE_PORT if port is None else port
+    if port == 0:
+        return ADMIN_PAGE_OFF, None
+    server = getattr(account, "server", None) or {}
+    return ADMIN_PAGE_OPEN, admin_page_url(server.get("url", ""), port)
 
 
 def admin_page_url(server_url: str, port: int = ADMIN_PAGE_PORT):

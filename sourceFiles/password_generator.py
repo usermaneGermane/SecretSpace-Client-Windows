@@ -165,8 +165,3 @@ def estimate_strength(password: str):
         return ("Good", fraction)
     return ("Strong", fraction)
 
-
-def copy_to_clipboard(text: str):
-    """Copy the given text to the system clipboard."""
-    import pyperclip          # imported lazily: generation needs no clipboard
-    pyperclip.copy(text)
