@@ -548,42 +548,78 @@ def entry_row(parent, site, subtitle, when, where="", selected=False,
     One entry in the main window's list: its tile, the site in bold, the
     line under it, and on the right when it changed (and, with several
     vaults showing, which vault). The texts come ready to show; the caller
-    grids the row. A click anywhere on it calls on_click().
+    places the row. A click anywhere on it calls on_click().
 
-    ``row.where_label`` is the vault's name (None without ``where``); with
-    ``show_where`` False it is made but not shown, for the caller to show
-    later (pack(anchor="e")) instead of building the row again.
+    ``row.where_label`` is the vault's name, shown only with ``where`` and
+    ``show_where``. The list keeps a few rows and shows other entries in
+    them with :func:`fill_entry_row` instead of building new ones.
     """
     row = ctk.CTkFrame(parent, corner_radius=R.row,
                        fg_color=SELECTED if selected else CARD)
     row.grid_columnconfigure(1, weight=1)
+    # A row given more height than it asks for keeps its parts centred.
+    row.grid_rowconfigure(0, weight=1)
     bg, ink, _ = tile_colors(site)
-    tile = ctk.CTkLabel(row, text=(site[:1].upper() or "?"), width=42,
-                        height=42, corner_radius=R.inner, fg_color=bg,
-                        text_color=ink, font=F(T.glyph_s, "bold"))
-    tile.grid(row=0, column=0, padx=(SP.m, SP.m), pady=SP.m)
+    row.tile = ctk.CTkLabel(row, text=(site[:1].upper() or "?"), width=42,
+                            height=42, corner_radius=R.inner, fg_color=bg,
+                            text_color=ink, font=F(T.glyph_s, "bold"))
+    row.tile.grid(row=0, column=0, padx=(SP.m, SP.m), pady=SP.m)
     info = ctk.CTkFrame(row, fg_color="transparent")
     info.grid(row=0, column=1, sticky="w")
-    name = ctk.CTkLabel(info, text=site, anchor="w", font=F(T.body, "bold"),
-                        text_color=TEXT)
-    name.pack(anchor="w")
-    line = ctk.CTkLabel(info, text=subtitle, anchor="w", font=F(T.small),
-                        text_color=MUTED)
-    line.pack(anchor="w")
+    row.name = ctk.CTkLabel(info, text=site, anchor="w",
+                            font=F(T.body, "bold"), text_color=TEXT)
+    row.name.pack(anchor="w")
+    row.line = ctk.CTkLabel(info, text=subtitle, anchor="w", font=F(T.small),
+                            text_color=MUTED)
+    row.line.pack(anchor="w")
     side = ctk.CTkFrame(row, fg_color="transparent")
     side.grid(row=0, column=2, padx=(SP.s, SP.l))
-    stamp = ctk.CTkLabel(side, text=when, font=F(T.caption), text_color=MUTED)
-    stamp.pack(anchor="e")
-    clickable = [row, tile, info, name, line, side, stamp]
-    row.where_label = None
-    if where:
-        label = row.where_label = ctk.CTkLabel(
-            side, text=where, font=F(T.caption, "bold"), text_color=MUTED,
-            height=16)
-        if show_where:
-            label.pack(anchor="e")
-        clickable.append(label)
+    row.stamp = ctk.CTkLabel(side, text=when, font=F(T.caption),
+                             text_color=MUTED)
+    row.stamp.pack(anchor="e")
+    row.where_label = ctk.CTkLabel(side, text=where, font=F(T.caption, "bold"),
+                                   text_color=MUTED, height=16)
+    show_where = bool(where and show_where)
+    if show_where:
+        row.where_label.pack(anchor="e")
+    row.selected = selected
+    row.shown = (site, subtitle, when, where, show_where)
     if on_click:
-        for w in clickable:
+        for w in (row, row.tile, info, row.name, row.line, side, row.stamp,
+                  row.where_label):
             w.bind("<Button-1>", lambda e=None: on_click())
     return row
+
+
+def fill_entry_row(row, site, subtitle, when, where="", show_where=True,
+                   selected=None):
+    """
+    Show another entry (or a changed one) in a row made by
+    :func:`entry_row`. Only what differs from what the row shows now is
+    changed: each change redraws a part of the row (a few ms), so a row
+    that shows the same thing costs nothing. ``selected`` None leaves the
+    row's colour as it is.
+    """
+    shown = (site, subtitle, when, where, bool(where and show_where))
+    old = row.shown
+    if old[0] != site:
+        tile = (site[:1].upper() or "?", *tile_colors(site)[:2])
+        if tile != (old[0][:1].upper() or "?", *tile_colors(old[0])[:2]):
+            row.tile.configure(text=tile[0], fg_color=tile[1],
+                               text_color=tile[2])
+        row.name.configure(text=site)
+    if old[1] != subtitle:
+        row.line.configure(text=subtitle)
+    if old[2] != when:
+        row.stamp.configure(text=when)
+    if old[3] != where:
+        row.where_label.configure(text=where)
+    if old[4] != shown[4]:
+        if shown[4]:
+            row.where_label.pack(anchor="e")
+        else:
+            row.where_label.pack_forget()
+    row.shown = shown
+    if selected is not None and selected != row.selected:
+        row.configure(fg_color=SELECTED if selected else CARD)
+        row.selected = selected

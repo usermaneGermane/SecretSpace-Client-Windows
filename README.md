@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.1.3): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.1.4): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
 [server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page).
 It has everything
@@ -133,6 +133,24 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 5.1.4: the list is there at once
+
+The list of entries no longer fills in chunk after chunk. It builds only the
+rows that fit on screen (about a dozen) and shows in them whatever entries
+you scroll to, so a long account is listed at once: on 464 entries in four
+vaults, unlocking to a full list took 8-17 s and now takes under half a
+second, and 2000 entries cost the same. The rows look as before, and
+search, sort, the vault picker, the shared mark and each row's vault name
+work as before.
+
+- **The keyboard** moves through the list once a row was clicked: Up and
+  Down, Page Up and Page Down, Home and End; the picked entry is scrolled
+  into view. A letter typed there goes on in the search box.
+- **The list follows the selected entry:** after a save, a sync or a search
+  the selected row stays where it was on screen; an entry that moved (an
+  edit puts it first in *Recently modified*) is followed. Picking another
+  vault starts at the top.
 
 ## New in 5.1.3: faster
 
@@ -955,6 +973,7 @@ SecretSpace-Client-Windows/
     ├── sync_ui.py       the sync, conflict and archive screens
     ├── history_ui.py    the revision history section of the entry details
     ├── widgets.py       reusable widgets and modal plumbing
+    ├── entry_list.py    the list of entries: builds only the rows on screen
     ├── theme.py         palette, fonts, asset lookup
     ├── vault.py         atomic file handling, schema validation, export
     ├── crypto_utils.py  the 2.x vault file (read by Import), key derivation

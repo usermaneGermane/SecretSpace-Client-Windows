@@ -451,18 +451,19 @@ def test_a_conflict_is_not_asked_about_at_unlock(monkeypatch):
 # ---------------------------------------------------------------------------
 # The shared mark
 # ---------------------------------------------------------------------------
-def test_a_row_is_built_again_when_its_vault_becomes_shared():
+def test_a_row_shows_the_shared_mark_when_its_vault_becomes_shared():
     class Window:
         _row_label = gui.PasswordManagerGUI._row_label
-        _row_mark = gui.PasswordManagerGUI._row_mark
+        _row_view = gui.PasswordManagerGUI._row_view
         _row_where = gui.PasswordManagerGUI._row_where
         _row_shared = gui.PasswordManagerGUI._row_shared
         vaults, vault_filter, _entry_vault = {"p": {}}, None, {"e": "p"}
         account = type("A", (), {"shared": False,
                                  "is_shared": lambda s, v: s.shared})()
-    w, entry = Window(), {"id": "e", "site": "Mail"}
+    w, entry = Window(), {"id": "e", "site": "Mail", "username": "me"}
     assert not w._row_shared(entry)
-    before = gui._row_signature(entry, w._row_mark(entry))
+    before = w._row_view(entry)
+    assert "shared" not in before[1]
     w.account.shared = True
     assert w._row_shared(entry)
-    assert gui._row_signature(entry, w._row_mark(entry)) != before
+    assert w._row_view(entry)[1] == "me  ·  shared"
