@@ -93,9 +93,9 @@ def _row_signature(acc, label=""):
     id (a click looks the entry up again), so the signature is made of the
     entry's own values, never of the dict that holds them: a save or a sync
     writes every entry into new dicts (vault.validate_vault), and an entry
-    that did not change keeps its row. ``label`` is what the row shows
-    besides the entry (the vault's name where vaults are mixed, and whether
-    the vault is shared).
+    that did not change keeps its row. ``label`` is what the row holds
+    besides the entry (the vault's name when there are several vaults --
+    shown only where they are mixed -- and whether the vault is shared).
     """
     return (label, acc.get("id"), acc.get("site"), acc.get("username"),
             bool(acc.get("notes")), bool(acc.get("totp")),
@@ -284,12 +284,13 @@ class PasswordManagerGUI:
         self.search_query = ""
         self.sort_order = appconfig.sort_order()
         self._search_job = None
-        # Account rows by (entry id, vault name shown on the row), as
-        # [row_signature, frame, grid position or None, painted selected].
-        # Building a row is slow -- each CTk widget draws itself on a canvas
-        # -- so a refresh reuses every row whose entry has not changed and
-        # only re-grids it; rows of vaults the filter hides are hidden, not
-        # destroyed, so picking the vault again shows them at once.
+        # Account rows by entry id, as [row_signature, frame, grid position
+        # or None, painted selected, vault name shown]. Building a row is
+        # slow -- each CTk widget draws itself on a canvas -- so a refresh
+        # reuses every row whose entry has not changed and only re-grids it;
+        # rows of vaults the filter hides are hidden, not destroyed, and a
+        # row's vault name is shown or hidden on the row itself, so picking
+        # a vault builds nothing.
         self._rows = {}
         self._row_job = None
         # The entry whose history is unfolded in the details pane.
@@ -1460,14 +1461,16 @@ class PasswordManagerGUI:
         """Is anyone else in this entry's vault?"""
         return self.account.is_shared(self._entry_vault.get(acc["id"]))
 
-    def _row_mark(self, acc):
-        """What a row shows besides the entry itself."""
-        return self._row_label(acc), self._row_shared(acc)
+    def _row_where(self, acc):
+        """The vault's name a row holds (shown or not): there is one only
+        when the account has several vaults."""
+        if len(self.vaults) < 2:
+            return ""
+        return self.vault_name(self._entry_vault.get(acc["id"]))
 
-    def _row_key(self, acc):
-        """The row cache's key: the same entry shows with its vault's name
-        under "All vaults" and without it in its own vault -- two rows."""
-        return acc["id"], self._row_label(acc)
+    def _row_mark(self, acc):
+        """What a row holds besides the entry itself."""
+        return self._row_where(acc), self._row_shared(acc)
 
     def _paint_row(self, cached, selected):
         """Colour a cached row as selected or not -- only if it is not
@@ -1477,6 +1480,18 @@ class PasswordManagerGUI:
         if cached[3] != selected:
             cached[1].configure(fg_color=SELECTED if selected else CARD)
             cached[3] = selected
+
+    @staticmethod
+    def _show_where(cached, shown):
+        """Show or hide the vault's name on a cached row (All vaults shows
+        it, one vault does not) -- the same row either way."""
+        label = cached[1].where_label
+        if label is not None and cached[4] != shown:
+            if shown:
+                label.pack(anchor="e")
+            else:
+                label.pack_forget()
+            cached[4] = shown
 
     def refresh_account_list(self):
         self._cancel_row_build()
@@ -1528,26 +1543,23 @@ class PasswordManagerGUI:
         # would overlap its new neighbour. Rows already where they belong
         # are not touched at all, and only a row whose selection changed is
         # painted again.
-        position = {self._row_key(a): i for i, a in enumerate(accounts)}
+        position = {a["id"]: i for i, a in enumerate(accounts)}
         mixed = len(self.vaults) > 1
-        for key, cached in list(self._rows.items()):
-            eid, label = key
+        show_where = mixed and self.vault_filter not in self.vaults
+        for eid, cached in list(self._rows.items()):
             sig, frame, pos = cached[:3]
             acc = everywhere.get(eid)
-            if acc is not None:
-                # What this row would show now, in the view it belongs to:
-                # a renamed vault, or one that became shared, needs a new row.
-                now = self.vault_name(home[eid]) if label and mixed else ""
-                if now != label or _row_signature(acc, (
-                        now, self.account.is_shared(home[eid]))) != sig:
-                    acc = None
-            if acc is None:
+            # A renamed vault, or one that became shared, needs a new row.
+            if acc is None or _row_signature(acc, (
+                    self.vault_name(home[eid]) if mixed else "",
+                    self.account.is_shared(home[eid]))) != sig:
                 frame.destroy()
-                del self._rows[key]
+                del self._rows[eid]
                 continue
-            if key in position:
+            if eid in position:
                 self._paint_row(cached, eid == self._selected_id)
-            if pos is not None and position.get(key) != pos:
+                self._show_where(cached, show_where)
+            if pos is not None and position.get(eid) != pos:
                 frame.grid_remove()
                 cached[2] = None
 
@@ -1557,7 +1569,7 @@ class PasswordManagerGUI:
             return
 
         self._place_rows([(i, a) for i, a in enumerate(accounts)
-                          if self._rows.get(self._row_key(a), (0, 0, None))[2]
+                          if self._rows.get(a["id"], (0, 0, None))[2]
                           is None])
 
     def _place_rows(self, pending):
@@ -1571,17 +1583,19 @@ class PasswordManagerGUI:
         deadline = time.perf_counter() + ROW_SLICE_SECONDS
         while pending and time.perf_counter() < deadline:
             i, acc = pending.pop(0)
-            key = self._row_key(acc)
-            cached = self._rows.get(key)
+            cached = self._rows.get(acc["id"])
             if cached:
-                # A row kept hidden may have missed a change of selection.
+                # A row kept hidden may have missed a change of selection
+                # or of the view.
                 self._paint_row(cached, acc["id"] == self._selected_id)
+                self._show_where(cached, bool(self._row_label(acc)))
                 cached[1].grid(row=i, column=0, sticky="ew", pady=SP.xs, padx=SP.hair)
                 cached[2] = i
             else:
-                self._rows[key] = [_row_signature(acc, self._row_mark(acc)),
-                                   self._add_row(i, acc), i,
-                                   acc["id"] == self._selected_id]
+                self._rows[acc["id"]] = [
+                    _row_signature(acc, self._row_mark(acc)),
+                    self._add_row(i, acc), i, acc["id"] == self._selected_id,
+                    bool(self._row_label(acc))]
         if pending:
             self._row_job = self.root.after(1, lambda: self._place_rows(pending))
 
@@ -1617,11 +1631,12 @@ class PasswordManagerGUI:
         subtitle = _clip(subtitle, 30 if not extras else 22)
         if extras:
             subtitle += "  ·  " + " · ".join(extras)
-        label = self._row_label(acc)
+        where = self._row_where(acc)
         row = entry_row(
             self.list_frame, _clip(acc["site"], 30), subtitle,
             history_ui.short_when(acc.get("updated_at", "")),
-            where=_clip(label, 16) if label else "",
+            where=_clip(where, 16) if where else "",
+            show_where=bool(self._row_label(acc)),
             selected=acc["id"] == self._selected_id,
             on_click=lambda eid=acc["id"]: self._select(eid))
         row.grid(row=i, column=0, sticky="ew", pady=SP.xs, padx=SP.hair)
@@ -1631,7 +1646,7 @@ class PasswordManagerGUI:
         self._selected_id = eid
         # Only the rows on show: one that is hidden is painted when it is
         # shown again (_place_rows).
-        for (key, _), cached in self._rows.items():
+        for key, cached in self._rows.items():
             if cached[2] is not None and (cached[3] or key == eid):
                 self._paint_row(cached, key == eid)
         self._show_detail()

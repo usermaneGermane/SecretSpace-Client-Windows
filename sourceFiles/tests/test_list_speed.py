@@ -2,7 +2,8 @@
 The account list and the details pane do only the work a change needs
 (5.1.3): a row is built again only when what it shows changed, painted again
 only when its selection changed, kept (hidden) while another vault is
-picked; an entry's history is built when asked for.
+picked -- the same row in every view, its vault's name shown or hidden on
+it; an entry's history is built when asked for.
 
 The real window on a withdrawn Tk root: nothing is shown.
 """
@@ -139,7 +140,7 @@ def test_a_refresh_with_nothing_changed_builds_and_paints_nothing(app):
 def test_picking_an_entry_paints_two_rows(app):
     painted = count_paints(app)
     shown = [k for k, c in app._rows.items() if c[2] is not None]
-    other = next(eid for eid, _ in shown if eid != app._selected_id)
+    other = next(eid for eid in shown if eid != app._selected_id)
     app._select(other)
     assert len(painted) == 2
     # ... and a search that keeps it listed paints nothing.
@@ -163,24 +164,36 @@ def test_a_sync_that_replaced_a_vaults_data_rebuilds_nothing_unchanged(app):
     assert refresh(app) == []
 
 
+def where_shown(cached):
+    return bool(cached[1].where_label.winfo_manager())
+
+
 def test_another_vault_hides_rows_and_picking_back_reuses_them(app):
     rows_before = {k: c[1] for k, c in app._rows.items()}
+    assert all(where_shown(c) for c in app._rows.values())   # All vaults
+    app.built.clear()
     app._on_vault_pick("Work")
     pump(app)
-    assert len(app.built) == 10 + 4              # Work's rows, without a label
-    assert all(app._rows[k][1] is frame for k, frame in rows_before.items())
-    shown = {eid for (eid, _), c in app._rows.items() if c[2] is not None}
+    assert app.built == []                      # the same rows, nothing built
+    assert {k: c[1] for k, c in app._rows.items()} == rows_before
+    shown = {eid for eid, c in app._rows.items() if c[2] is not None}
     assert shown == {a["id"] for a in app.vaults[app.work_id]["accounts"]}
+    assert not any(where_shown(app._rows[eid]) for eid in shown)
 
-    app.built.clear()
     app._on_vault_pick(gui.ALL_VAULTS)
     pump(app)
     assert app.built == []
+    assert all(where_shown(c) for c in app._rows.values())
     app._on_vault_pick("Work")
     pump(app)
     assert app.built == []
-    shown = {eid for (eid, _), c in app._rows.items() if c[2] is not None}
-    assert shown == {a["id"] for a in app.vaults[app.work_id]["accounts"]}
+    assert {k: c[1] for k, c in app._rows.items()} == rows_before
+
+
+def test_a_renamed_vault_rebuilds_its_rows(app):
+    app.account.rename_vault(app.work_id, "Job")
+    assert sorted(refresh(app)) == sorted(
+        a["id"] for a in app.vaults[app.work_id]["accounts"])
 
 
 def test_the_order_is_right_after_a_sort_and_a_vault_switch(app):
@@ -190,7 +203,7 @@ def test_the_order_is_right_after_a_sort_and_a_vault_switch(app):
     pump(app)
     app._on_sort(gui.SORT_LABELS["name_asc"])
     pump(app)
-    shown = sorted((c[2], eid) for (eid, _), c in app._rows.items()
+    shown = sorted((c[2], eid) for eid, c in app._rows.items()
                    if c[2] is not None)
     sites = {a["id"]: a["site"] for d in app.vaults.values()
              for a in d["accounts"]}
@@ -206,7 +219,7 @@ def test_a_hidden_row_shown_again_has_the_right_colour(app):
     app._select(work_entry)
     app._on_vault_pick(gui.ALL_VAULTS)
     pump(app)
-    for (eid, _), cached in app._rows.items():
+    for eid, cached in app._rows.items():
         if cached[2] is not None:
             assert cached[3] == (eid == app._selected_id)
             assert cached[1].cget("fg_color") == (
