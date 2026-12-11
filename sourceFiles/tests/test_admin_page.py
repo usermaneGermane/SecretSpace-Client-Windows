@@ -279,8 +279,23 @@ def test_a_sync_keeps_the_features_and_the_admin_port(server, alice):  # noqa: F
     assert alice.server_features is None
     account_sync.logged_in(alice).logout()
     assert account_sync.FEATURE_ADMIN_WEB in alice.server_features
-    # The copy in sync_server/ predates "admin_port": 443, as for any
-    # server that does not say.
+    # The copy in sync_server/ (5.1.7) says "admin_port": 0 here: its page
+    # was never started.
+    assert alice.server_admin_port == 0
+    assert account_sync.admin_page(alice) == ("off", None)
+
+
+def test_a_server_that_does_not_say_its_admin_port(server, alice,  # noqa: F811
+                                                   monkeypatch):
+    """A server older than 5.1.6 leaves the field out: 443."""
+    real = account_sync.AccountServer.health
+
+    def without(self):
+        found = dict(real(self))
+        found.pop("admin_port", None)
+        return found
+    monkeypatch.setattr(account_sync.AccountServer, "health", without)
+    account_sync.logged_in(alice).logout()
     assert alice.server_admin_port == 443
     state, link = account_sync.admin_page(alice)
     assert (state, link) == ("open", "https://127.0.0.1/admin")

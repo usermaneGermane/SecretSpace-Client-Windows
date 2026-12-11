@@ -1114,6 +1114,7 @@ class AccountStore:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             os.replace(os.path.join(self.vaults.root, vault_id),
                        os.path.join(graveyard, f"{vault_id}-{stamp}"))
+        self.admin_labels.forget([vault_id])
 
     # -- members ------------------------------------------------------------
     def _shared(self, vault_id: str) -> dict:
@@ -1430,6 +1431,11 @@ class AccountStore:
         """The web admins (<store>/_v2/admin_web.json)."""
         return AdminUsers(self.root)
 
+    @property
+    def admin_labels(self) -> "AdminLabels":
+        """The admins' labels for vaults (<store>/_v2/admin_labels.json)."""
+        return AdminLabels(self.root, self.vaults.root)
+
     def signup(self):
         """The sign-up code an admin set: {"open", "code"}, or None when none
         was set (then the server's token is the code)."""
@@ -1479,6 +1485,15 @@ class AccountStore:
                 except OSError:
                     pass
         return total
+
+    def _last_login_lines(self, event: str) -> dict:
+        """name -> the newest log line of ``event`` by it ({"at",
+        "address", ...})."""
+        found = {}
+        for line in self.login_log(ADMIN_LOG_LINES * 10)[::-1]:
+            if line.get("event") == event:
+                found[str(line.get("by", ""))] = line
+        return found
 
     def _last_logins(self, event: str = "login") -> dict:
         """name -> when it last logged in, from the log of logins (``event``
@@ -1651,6 +1666,7 @@ class AccountStore:
             os.replace(self._account_path(name),
                        os.path.join(graveyard, f"account-{name.lower()}-{stamp}.json"))
         self._drop_expired_sessions(user_to_end=name)
+        self.admin_labels.forget([v for v in gone if v])
         return {"vaults_deleted": len([v for v in gone if v]),
                 "vaults_left": len(shared) - len(alone)}
 
@@ -1705,8 +1721,99 @@ def check_vault_blob(raw: bytes, vault_id: str, generation: int = None) -> int:
     return FORMAT_NOW if raw[:4] == _VAULT_MAGIC else FORMAT_OLD
 
 
+#: Keep-alive (5.1.7). How long a connection may wait, idle, for its next
+#: request (and a new one for its first) before the server closes it, so an
+#: app that keeps its connection open between requests never holds a thread
+#: for longer than this once it stops talking.
+KEEPALIVE_IDLE_SECONDS = 30
+
+#: At most this many connections are kept open between requests at once.
+#: Beyond it every answer says "Connection: close" and the connection ends
+#: after that one request, as before 5.1.7, so one client opening many
+#: connections cannot keep many threads waiting. Each thread waits at most
+#: KEEPALIVE_IDLE_SECONDS.
+MAX_KEEPALIVE_CONNECTIONS = 64
+
+#: A request body the server answered without reading (a refusal before the
+#: body was needed) is read away before the answer when it is at most this
+#: big, so the connection stays usable; a larger one ends the connection.
+KEEPALIVE_DRAIN_BYTES = 64 * 1024
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "SecretSpaceSync/2"
+
+    # HTTP/1.1 (5.1.7): a connection carries many requests, so a sync is one
+    # TLS handshake rather than one per request. Every answer has a
+    # Content-Length (_send; send_error closes the connection), every
+    # request body is read or the connection closed (end_headers), an idle
+    # connection ends after KEEPALIVE_IDLE_SECONDS, and "Connection: close"
+    # from a client is honoured. An app that does not reuse connections
+    # (5.0/5.1) works as before: it closes after each answer.
+    protocol_version = "HTTP/1.1"
+    idle_seconds = KEEPALIVE_IDLE_SECONDS
+
+    # -- keep-alive -----------------------------------------------------------
+    def handle_one_request(self):
+        # The wait for a request line is the idle wait: bounded. Reading a
+        # body and writing the answer run without a timeout, as before.
+        self._body_left = 0
+        self._said_close = False
+        try:
+            self.connection.settimeout(self.idle_seconds)
+        except OSError:
+            self.close_connection = True
+            return
+        super().handle_one_request()
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        try:
+            self.connection.settimeout(None)
+        except OSError:
+            self.close_connection = True
+        if self.headers.get("Transfer-Encoding"):
+            # Never sent by a SecretSpace app: no body length to go by, so
+            # the connection cannot carry another request after this one.
+            self.close_connection = True
+        try:
+            self._body_left = max(0, int(self.headers.get("Content-Length", 0)))
+        except ValueError:
+            self._body_left = 0
+            self.close_connection = True
+        if getattr(self.server, "open_connections", 0) >                 MAX_KEEPALIVE_CONNECTIONS:
+            self.close_connection = True
+        return True
+
+    def _read_exact(self, length: int) -> bytes:
+        """The request body (``length`` bytes); counted, so end_headers knows
+        whether any of it is left unread."""
+        data = self.rfile.read(length)
+        self._body_left = max(0, getattr(self, "_body_left", 0) - len(data))
+        return data
+
+    def send_header(self, keyword, value):
+        if keyword.lower() == "connection" and value.lower() == "close":
+            self._said_close = True
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        left = getattr(self, "_body_left", 0)
+        if left and not self.close_connection:
+            # Answered without reading the body: read it away now (a small
+            # one), or end the connection after this answer -- left in the
+            # stream it would be taken for the next request.
+            if left <= KEEPALIVE_DRAIN_BYTES:
+                try:
+                    self._read_exact(left)
+                except OSError:
+                    pass
+            if self._body_left:
+                self.close_connection = True
+        if self.close_connection and not getattr(self, "_said_close", False)                 and self.request_version == "HTTP/1.1":
+            self.send_header("Connection", "close")
+        super().end_headers()
 
     # -- plumbing ---------------------------------------------------------
     def _send(self, status: int, payload: dict) -> None:
@@ -1735,6 +1842,12 @@ class Handler(BaseHTTPRequestHandler):
         recent = getattr(self.server, "recent_log", None)
         if recent is not None:
             recent.append(utc_now() + " " + line)
+
+    def log_error(self, fmt, *args):
+        # An idle connection ending (KEEPALIVE_IDLE_SECONDS) is not an error.
+        if fmt.startswith("Request timed out"):
+            return
+        super().log_error(fmt, *args)
 
     def log_request(self, code="-", size="-"):
         """The standard access line, with the query string cut out."""
@@ -1793,6 +1906,10 @@ class Handler(BaseHTTPRequestHandler):
             # "pq-only" = SecretSpace 5.0: only hybrid wrapped keys, each with
             # its ML-DSA signature, sign-up with post-quantum keys, sharing
             # only with accounts that have them, apps 5.0.0 or newer (5.0.0).
+            # "admin_port" (not a feature: a field) = the port the admin web
+            # page runs on, 0 when it is off or could not start (5.1.6). An
+            # app links to https://<host>[:port]/admin from it, without
+            # ":port" for 443, and assumes 443 when the field is missing.
             return self._send(200, {"ok": True, "service": SERVICE_NAME,
                                     "version": SERVER_VERSION,
                                     "min_client": MIN_CLIENT,
@@ -1801,7 +1918,9 @@ class Handler(BaseHTTPRequestHandler):
                                                  "recovery", "signed-keys",
                                                  "format-2", "admin", "pq1",
                                                  "pq2", "pq-only",
-                                                 "admin-web"]})
+                                                 "admin-web"],
+                                    "admin_port": int(getattr(
+                                        self.server, "admin_port", 0) or 0)})
         if self._refused():
             return None
         if self._is_v2():
@@ -1873,7 +1992,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(413, "That is far larger than a vault.")
             return None
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = json.loads(self._read_exact(length).decode("utf-8"))
         except Exception:
             self._error(400, "Body must be JSON.")
             return None
@@ -1893,7 +2012,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(413, "That is far larger than a vault.")
 
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = json.loads(self._read_exact(length).decode("utf-8"))
             blob = payload["blob"].encode("ascii")
         except Exception:
             return self._error(400, "Body must be JSON: {\"blob\": \"<base64>\"}")
@@ -2259,6 +2378,10 @@ class Handler(BaseHTTPRequestHandler):
 
 #: The web admins: <store>/_v2/ADMIN_WEB_FILE, a scrypt hash per name.
 ADMIN_WEB_FILE = "admin_web.json"
+#: The admins' own labels for vaults: <store>/_v2/ADMIN_LABELS_FILE. Seen on
+#: the admin page only, never sent to a device.
+ADMIN_LABELS_FILE = "admin_labels.json"
+ADMIN_LABEL_MAX = 40
 #: scrypt for an admin password: a person's password, so a slow hash.
 ADMIN_SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
 #: n=2^15, r=8 needs 32 MiB, OpenSSL's default ceiling: give it room.
@@ -2291,6 +2414,10 @@ ADMIN_CSP = ("default-src 'self'; frame-ancestors 'none'; form-action 'self'; "
              "base-uri 'none'")
 #: The largest form the page takes.
 ADMIN_FORM_MAX = 64 * 1024
+#: The longest search the Accounts and Log pages take (?q=).
+ADMIN_QUERY_MAX = 64
+#: The most lines of the log the Log page shows (the CSV has them all).
+ADMIN_LOG_SHOWN = 500
 
 #: Where "check for update" asks.
 RELEASE_REPOS = {"linux": "usermaneGermane/SecretSpace-Server-Linux",
@@ -2299,8 +2426,13 @@ RELEASE_REPOS = {"linux": "usermaneGermane/SecretSpace-Server-Linux",
 BACKUP_NAME = re.compile(r"secretspace-backup-\d{8}T\d{6}Z\.tar\.gz")
 
 #: The privileged helper: the only actions it takes.
-HELPER_ACTIONS = ("set-port", "firewall-allow", "firewall-remove", "tls-new",
-                  "update", "restart")
+HELPER_ACTIONS = ("set-port", "set-admin-networks", "firewall-allow",
+                  "firewall-remove", "tls-new", "update", "restart")
+#: set-admin-networks: at most this many networks, in at most this many
+#: characters, written with nothing but these (no space, no dash, no letter
+#: past f: nothing a command line could take for an option or a word).
+ADMIN_NETWORKS_MAX = 16
+_ADMIN_NETWORKS_TEXT = re.compile(r"[0-9a-fA-F:./,]{1,1024}")
 #: Linux: its socket (root:secretspace, 0660).
 HELPER_SOCKET = "/run/secretspace-admin/helper.sock"
 #: Windows: the request and reply folders beside the store.
@@ -2316,6 +2448,35 @@ _HOSTNAME = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
                        r"[A-Za-z0-9])?)*")
 
 
+def check_admin_networks(text) -> list:
+    """
+    The networks of a new admin_networks list, "10.0.0.0/8,fd00::/8": at
+    most ADMIN_NETWORKS_MAX IPv4 or IPv6 networks, separated by commas, none
+    of them everyone (/0), each once. ValueError says what is wrong. The
+    helper (set-admin-networks) and the page both check with it.
+    """
+    if not isinstance(text, str) or not _ADMIN_NETWORKS_TEXT.fullmatch(text):
+        raise ValueError("Type IP networks (CIDR) separated by commas, such "
+                         "as 192.168.1.0/24, 10.8.0.0/24.")
+    parts = text.split(",")
+    if len(parts) > ADMIN_NETWORKS_MAX:
+        raise ValueError(f"At most {ADMIN_NETWORKS_MAX} networks.")
+    networks = []
+    for part in parts:
+        if not part:
+            raise ValueError("One of the networks is empty (two commas).")
+        try:
+            network = ipaddress.ip_network(part, strict=False)
+        except ValueError:
+            raise ValueError(f"{part} is not an IP network (CIDR).") from None
+        if network.prefixlen == 0:
+            raise ValueError(f"{part} is every address: not on a LAN page. "
+                             "Name the networks.")
+        if network not in networks:
+            networks.append(network)
+    return networks
+
+
 def check_helper_request(action, args) -> list:
     """
     The helper's allow-list: ``args`` of ``action`` as they are carried
@@ -2324,6 +2485,9 @@ def check_helper_request(action, args) -> list:
 
     - set-port sync|admin N: the sync port (1024-65535) or the admin page's
       (1-65535, 0 = off);
+    - set-admin-networks CIDRS: who may open the admin page, one argument
+      of comma-separated networks (check_admin_networks), as
+      "10.0.0.0/8,192.168.1.0/24";
     - firewall-allow CIDR / firewall-remove CIDR: one IPv4 address or
       network, never everyone (/0);
     - tls-new [HOST]: a new certificate, also for HOST (an IP address or a
@@ -2332,8 +2496,9 @@ def check_helper_request(action, args) -> list:
     """
     if not isinstance(action, str) or action not in HELPER_ACTIONS:
         raise ValueError("That is not an action the helper takes.")
+    longest = 1024 if action == "set-admin-networks" else 253
     if not isinstance(args, list) or len(args) > 2 or \
-            not all(isinstance(a, str) and 0 < len(a) <= 253 for a in args):
+            not all(isinstance(a, str) and 0 < len(a) <= longest for a in args):
         raise ValueError(f"The arguments of {action} are not valid.")
     if action == "set-port":
         if len(args) != 2 or args[0] not in ("sync", "admin") or \
@@ -2346,6 +2511,10 @@ def check_helper_request(action, args) -> list:
             raise ValueError("The admin port must be from 1 to 65535, or 0 "
                              "to turn the page off.")
         return [args[0], str(port)]
+    if action == "set-admin-networks":
+        if len(args) != 1:
+            raise ValueError("set-admin-networks takes one list of networks.")
+        return [",".join(str(n) for n in check_admin_networks(args[0]))]
     if action in ("firewall-allow", "firewall-remove"):
         if len(args) != 1 or not re.fullmatch(r"[0-9./]{7,18}", args[0]):
             raise ValueError(f"{action} takes one IPv4 address or network, "
@@ -2548,6 +2717,95 @@ class AdminUsers:
         return ok and stored is not None
 
 
+_admin_labels_lock = threading.Lock()
+#: What a label may not hold: control characters, and the bidi controls that
+#: would turn the text around it.
+_LABEL_REFUSED = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e"
+                            "\u2066-\u2069]")
+
+
+def admin_label_problem(label: str) -> str:
+    """Why ``label`` (already stripped) cannot be a vault's label, or ""."""
+    if len(label) > ADMIN_LABEL_MAX:
+        return (f"A label is at most {ADMIN_LABEL_MAX} characters. "
+                "Nothing was changed.")
+    if _LABEL_REFUSED.search(label):
+        return "A label cannot hold control characters. Nothing was changed."
+    return ""
+
+
+class AdminLabels:
+    """The web admins' labels for vaults, in <store>/_v2/admin_labels.json:
+    {"labels": {vault_id: label}}. A vault's name is sealed on the devices;
+    a label is what an admin types to tell vaults apart on the admin page.
+    It is never sent to a device or through the sync API."""
+
+    def __init__(self, v2_root: str, vaults_root: str):
+        self.path = os.path.join(v2_root, ADMIN_LABELS_FILE)
+        self.vaults_root = vaults_root
+
+    def _load(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        labels = data.get("labels") if isinstance(data, dict) else None
+        if not isinstance(labels, dict):
+            return {}
+        return {v: t for v, t in labels.items()
+                if isinstance(v, str) and VAULT_ID.fullmatch(v)
+                and isinstance(t, str) and t.strip() == t and t
+                and not admin_label_problem(t)}
+
+    def _save(self, labels: dict) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        write_atomic(self.path, json.dumps({"labels": labels}, indent=2,
+                                           sort_keys=True).encode("utf-8"))
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+
+    def all(self) -> dict:
+        """vault id -> label."""
+        return self._load()
+
+    def set(self, vault_id, label) -> str:
+        """Give a vault its label, or take it away when ``label`` is empty;
+        returns the label as kept. ValueError says why it was refused."""
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id) \
+                or not os.path.isdir(os.path.join(self.vaults_root, vault_id)):
+            raise ValueError("There is no such vault. Nothing was changed.")
+        label = label.strip() if isinstance(label, str) else ""
+        problem = admin_label_problem(label)
+        if problem:
+            raise ValueError(problem)
+        with _admin_labels_lock:
+            labels = self._load()
+            if label:
+                labels[vault_id] = label
+            elif labels.pop(vault_id, None) is None:
+                return ""
+            self._save(labels)
+        return label
+
+    def forget(self, vault_ids) -> None:
+        """Drop the labels of vaults that are gone. Never raises: it runs
+        after a vault was deleted, which must not turn into an error."""
+        with _admin_labels_lock:
+            labels = self._load()
+            gone = [v for v in vault_ids if v in labels]
+            if not gone:
+                return
+            for vault_id in gone:
+                del labels[vault_id]
+            try:
+                self._save(labels)
+            except OSError:
+                pass
+
+
 # -- sessions and the login limit ---------------------------------------------
 class AdminSessions:
     """The page's logins, in memory only: a restart logs everyone out."""
@@ -2598,6 +2856,13 @@ class AdminSessions:
         if token:
             with self._lock:
                 self._sessions.pop(self._key(token), None)
+
+    def addresses(self, name: str) -> list:
+        """The addresses ``name`` is logged in from now (alive sessions)."""
+        now = self.clock()
+        with self._lock:
+            return sorted({s["address"] for s in self._sessions.values()
+                           if s["name"] == name and self._alive(s, now)})
 
     def end_for(self, name: str, keep=None) -> None:
         """End every login of ``name`` except the session ``keep``."""
@@ -2862,55 +3127,403 @@ def read_settings_file(path) -> dict:
 
 
 # -- the page ------------------------------------------------------------------
+# The look of the SecretSpace desktop app in its dark mode ("Soft", the
+# app's DESIGN-LOOK.md): every colour is the dark half of a token of the
+# app's theme.py, named beside it; sizes are its type scale (T), space comes
+# in its steps of 4 (SP) and corners are its radii (R). Cards have no
+# outline, as in the app. Green is for the one main action of a screen and
+# for what is selected; red is for what deletes or refuses.
 ADMIN_CSS = """\
-:root{--bg:#f5f6f8;--fg:#1c2230;--muted:#5d6678;--card:#fff;--line:#d8dce4;
---accent:#2d6bd9;--danger:#b83227;--ok:#1d7f48;--warn:#9a6400}
-@media (prefers-color-scheme: dark){:root{--bg:#14171d;--fg:#e5e8ee;
---muted:#9aa3b3;--card:#1c2028;--line:#2d333f;--accent:#5d8ff0;
---danger:#e2675c;--ok:#4cc38a;--warn:#e0b050}}
+@font-face{font-family:"Manrope";font-style:normal;font-weight:400;
+font-display:swap;src:url("/admin/fonts/Manrope-Regular.ttf") format("truetype")}
+@font-face{font-family:"Manrope";font-style:normal;font-weight:700;
+font-display:swap;src:url("/admin/fonts/Manrope-Bold.ttf") format("truetype")}
+:root{color-scheme:dark;
+--bg:#15161A;           /* theme.BG, the window */
+--bar:#1A1C21;          /* theme.HEADER_BG, the menu on the left */
+--card:#1F2127;         /* theme.CARD */
+--hover:#2A2D36;        /* theme.CARD_HOVER, also a quiet button */
+--selected:#1F3128;     /* theme.SELECTED, the page you are on; success */
+--input:#191B20;        /* theme.INPUT_BG, a field */
+--line:#2E313A;         /* theme.BORDER, lines inside a card */
+--fg:#F0F1F4;           /* theme.TEXT */
+--muted:#A2A8B3;        /* theme.MUTED, quiet text */
+--green:#56E39F;        /* theme.GREEN, the accent */
+--green-hover:#3FCB87;  /* theme.GREEN_HOVER */
+--on-green:#05230F;     /* theme.ON_ACCENT, text on the green */
+--danger:#F2766E;       /* theme.DANGER */
+--danger-hover:#FF938A; /* theme.DANGER_HOVER */
+--on-danger:#2A0603;    /* theme.ON_DANGER, text on the red */
+--danger-bg:#3A2523;    /* admin page only: a red chip (Disabled) */
+--warn:#F2B955}         /* theme.WARN */
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
-font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-header{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;
-padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
-header strong{margin-right:8px}
-nav{display:flex;flex-wrap:wrap;gap:4px}
-nav a{color:var(--fg);text-decoration:none;padding:4px 10px;border-radius:6px}
-nav a.on,nav a:hover{background:var(--bg);color:var(--accent)}
-header form{margin-left:auto}
-main{max-width:1120px;margin:0 auto;padding:16px}
-h1{font-size:1.4em;margin:8px 0 16px}
-h2{font-size:1.1em;margin:0 0 10px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;
-padding:14px 16px;margin:0 0 16px}
+font:14px/1.5 "Manrope","Segoe UI","DejaVu Sans",system-ui,sans-serif}
+body.app{display:flex;min-height:100vh}
+.side{flex:none;width:288px;background:var(--bar)}
+.side-in{position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;
+flex-direction:column;padding:36px 24px}
+.server{background:var(--card);border-radius:16px;padding:18px;
+margin:0 0 32px}
+.server strong{display:block;font-size:16px;line-height:1.3}
+.server span{display:block;margin-top:4px;font-size:13px;color:var(--muted);
+overflow-wrap:anywhere}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;
+margin:0 8px 1px 0;background:var(--green)}
+.side nav{display:flex;flex-direction:column;gap:32px}
+.group{display:flex;flex-direction:column;gap:6px}
+.group p{margin:0 0 2px 14px;font-size:11px;font-weight:700;
+letter-spacing:1.2px;text-transform:uppercase;color:var(--muted)}
+.group a{display:block;color:var(--muted);text-decoration:none;font-size:14px;
+font-weight:600;padding:11px 14px;border-radius:10px}
+.group a:hover{color:var(--fg);background:var(--card)}
+.group a.on,.group a.on:hover{color:var(--green);background:var(--selected)}
+.who{margin-top:auto;padding:32px 14px 0;font-size:13px;color:var(--muted)}
+.who span{display:block;overflow-wrap:anywhere}
+button.link{color:var(--green);background:transparent;padding:0;
+min-height:0;font-size:13px}
+button.link:hover{background:transparent;text-decoration:underline}
+main{flex:1;min-width:0;max-width:1184px;padding:64px 72px}
+.head{display:flex;flex-wrap:wrap;align-items:flex-end;
+justify-content:space-between;gap:16px 24px;margin:0 0 32px}
+.head form{margin:0}
+.over{margin:0 0 8px;font-size:13px;font-weight:700;color:var(--muted)}
+h1{font-size:34px;line-height:1.2;letter-spacing:-0.5px;margin:0}
+h2{font-size:17px;line-height:1.3;margin:0 0 16px}
+p{margin:0 0 12px}
+a{color:var(--green)}
+.card{background:var(--card);border-radius:18px;padding:32px 34px;
+margin:0 0 20px;min-width:0}
+.card>:last-child{margin-bottom:0}
 .scroll{overflow-x:auto}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;
+margin:0 0 20px}
+.tile{background:var(--card);border-radius:18px;padding:26px;min-width:0}
+.tile span,.tile small{display:block;font-size:13px;color:var(--muted)}
+.tile strong{display:block;font-size:32px;line-height:1.25;margin:6px 0 2px;
+overflow-wrap:anywhere}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;
+align-items:start}
+.pair>.card{margin:0}
+.pair+.card{margin-top:20px}
 table{border-collapse:collapse;width:100%}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);
+th,td{text-align:left;padding:16px 12px;border-bottom:1px solid var(--line);
 vertical-align:top}
-th{color:var(--muted);font-weight:600;white-space:nowrap}
-dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:0}
+th:first-child,td:first-child{padding-left:0}
+th:last-child,td:last-child{padding-right:0}
+tr:last-child td{border-bottom:0}
+th{color:var(--muted);font-size:12px;font-weight:700;white-space:nowrap;
+padding-top:0}
+td form.row{margin:0 0 8px;flex-wrap:nowrap}
+td form.row:last-child{margin:0}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:10px 24px;
+margin:0 0 16px}
 dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
-.flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;
-border:1px solid var(--ok);white-space:pre-wrap;overflow-wrap:anywhere}
-.flash.error{border-color:var(--danger)}
+code.hash{font-size:12px;overflow-wrap:anywhere;word-break:break-all}
+.nw{white-space:nowrap}
+.card>form.row:first-child{margin-bottom:20px}
+form.row input:not([size]){flex:1 1 200px;min-width:0;max-width:320px}
+.flash{padding:12px 16px;border-radius:12px;margin:0 0 20px;
+background:var(--selected);color:var(--fg);border:1px solid var(--green);
+white-space:pre-wrap;overflow-wrap:anywhere}
+.flash.error{background:var(--card);color:var(--danger);
+border-color:var(--danger)}
 .muted{color:var(--muted)}.warn{color:var(--warn)}
-.bad{color:var(--danger)}.good{color:var(--ok)}
-code,pre{font-family:ui-monospace,Consolas,monospace;font-size:.92em}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.bad{color:var(--danger);font-weight:700}.good{color:var(--green);font-weight:700}
+p.muted{font-size:13px}
+code,pre{font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;
+font-size:13px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:var(--muted)}
 form{margin:0}
-form.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0}
-input,select{font:inherit;color:var(--fg);background:var(--bg);
-border:1px solid var(--line);border-radius:6px;padding:5px 8px;max-width:100%}
-button{font:inherit;cursor:pointer;color:#fff;background:var(--accent);
-border:0;border-radius:6px;padding:5px 12px}
-button.plain{background:transparent;color:var(--accent);
-border:1px solid var(--line)}
-button.danger{background:var(--danger)}
-.login{max-width:380px;margin:40px auto}
-.login label{display:block;margin:10px 0 4px}
-.login input{width:100%}
-.login button{margin-top:14px;width:100%;padding:8px}
+form.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 12px}
+input,select{font:inherit;font-size:15px;color:var(--fg);background:var(--input);
+border:1px solid var(--line);border-radius:12px;padding:8px 12px;max-width:100%;
+min-height:40px}
+input[size]{box-sizing:content-box;min-height:0;min-width:8em}
+input::placeholder{color:var(--muted);opacity:1}
+input:focus,select:focus{border-color:var(--green)}
+button,.btn{font:inherit;font-size:13px;font-weight:700;cursor:pointer;
+color:var(--fg);background:var(--hover);border:0;border-radius:10px;
+padding:8px 16px;min-height:40px;white-space:nowrap}
+button:hover,.btn:hover{background:var(--line)}
+button.main{color:var(--on-green);background:var(--green)}
+button.main:hover{background:var(--green-hover)}
+button.danger{color:var(--on-danger);background:var(--danger)}
+button.danger:hover{background:var(--danger-hover)}
+button.plain{color:var(--fg);background:transparent;border:1px solid var(--line)}
+button.plain:hover{background:var(--hover)}
+.btn.plain{background:transparent;color:var(--muted)}
+.btn.plain:hover{background:transparent;color:var(--fg)}
+:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+main.alone{max-width:468px;min-height:100vh;margin:0 auto;padding:48px 24px;
+display:flex;flex-direction:column;justify-content:center}
+.brand{display:flex;flex-direction:column;align-items:center;gap:18px;
+text-align:center;margin:0 0 36px}
+.mark{display:flex;align-items:center;justify-content:center;width:56px;
+height:56px;border-radius:16px;background:var(--green);color:var(--on-green)}
+.brand h1{font-size:28px;letter-spacing:-0.4px}
+.brand p{margin:8px 0 0;font-size:14px;color:var(--muted);overflow-wrap:anywhere}
+.login{border-radius:22px;padding:40px}
+.login label{display:flex;flex-direction:column;gap:10px;margin:0 0 22px;
+font-size:13px;font-weight:600;color:var(--muted)}
+.login input{width:100%;min-height:48px;padding:0 16px}
+.login button{margin-top:8px;width:100%;min-height:50px;font-size:15px}
+.login .flash,.login p{margin:0 0 22px}
+/* 5.1.4: the pages as lists and cards (the approved mockups) */
+.sub{margin:8px 0 0;font-size:14px;line-height:1.6;color:var(--muted);
+max-width:720px}
+.btn{display:inline-flex;align-items:center;justify-content:center;
+text-decoration:none;user-select:none}
+button.red,.btn.red{color:var(--danger)}
+button:disabled,button:disabled:hover{opacity:.5;cursor:not-allowed;
+background:var(--hover)}
+summary{list-style:none;cursor:pointer}
+summary::-webkit-details-marker{display:none}
+details[open]>summary.btn{background:var(--line)}
+.chip{display:inline-flex;align-items:center;height:26px;padding:0 10px;
+border-radius:13px;font-size:12px;font-weight:600;white-space:nowrap;
+background:var(--hover);color:var(--muted)}
+.chip.ok{background:var(--selected);color:var(--green)}
+.chip.bad{background:var(--danger-bg);color:var(--danger)}
+.av{flex:none;display:flex;align-items:center;justify-content:center;
+width:44px;height:44px;border-radius:50%;background:var(--hover);
+color:var(--green);font-size:16px;font-weight:700}
+.list{background:var(--card);border-radius:18px;padding:8px 0;margin:0 0 20px;
+min-width:0}
+.item{display:flex;flex-wrap:wrap;align-items:center;gap:20px;
+padding:22px 32px;border-bottom:1px solid var(--hover)}
+.item:last-child{border-bottom:0}
+.list>p.muted{margin:0;padding:22px 32px;font-size:14px}
+.info{flex:1 1 260px;min-width:0;display:flex;flex-direction:column;gap:6px}
+.info strong{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;
+font-size:15px;overflow-wrap:anywhere}
+.info span{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.acts{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.acts form{margin:0}
+.panel{display:none;flex:1 1 100%;flex-wrap:wrap;align-items:center;gap:14px;
+margin-top:4px;padding:20px 22px;border-radius:14px;background:var(--bg)}
+.hold:has(details.p1[open]) .panel.p1,
+.hold:has(details.p2[open]) .panel.p2,
+.hold:has(details.p3[open]) .panel.p3{display:flex}
+@supports not selector(:has(a)){.panel{display:flex}}
+.panel>p{flex:1 1 320px;margin:0;font-size:13px;line-height:1.6;
+color:var(--muted)}
+.panel b{color:var(--fg);font-weight:600}
+.panel form.row{margin:0;flex:1 1 auto}
+.panel form.row:only-of-type{flex:0 1 auto}
+.panel input:not([size]){max-width:220px}
+.panel form.wide{flex:1 1 100%;min-width:0}
+.panel input.wide{box-sizing:border-box;flex:1 1 100%;width:100%;max-width:none;min-width:0}
+.find{margin:0}
+.find input{width:280px;max-width:100%;min-height:44px;padding:0 16px;
+font-size:14px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;
+margin:0 0 20px}
+.vault{display:flex;flex-direction:column;gap:20px;min-width:0;
+background:var(--card);border-radius:18px;padding:28px 30px}
+.top{display:flex;flex-wrap:wrap;align-items:center;
+justify-content:space-between;gap:12px}
+.top code{font-size:14px;color:var(--fg)}
+.name{display:flex;flex-direction:column;gap:4px;min-width:0}
+.name h2{margin:0;overflow-wrap:anywhere}
+.name h2+code{font-size:12px;color:var(--muted)}
+.name .muted{font-size:12px}
+.people{display:flex;align-items:center;gap:14px;min-width:0}
+.faces{display:flex;flex:none}
+.faces .av{width:34px;height:34px;margin-right:-8px;font-size:13px;
+border:2px solid var(--card)}
+.people>span{min-width:0;padding-left:10px;font-size:13px;line-height:1.5;
+color:var(--muted);overflow-wrap:anywhere}
+.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;
+padding-top:18px;border-top:1px solid var(--hover)}
+.facts span,.facts small{display:block;font-size:12px;color:var(--muted)}
+.facts strong{display:block;margin:4px 0 0;font-size:14px;font-weight:600;
+overflow-wrap:anywhere}
+.vault .panel{margin:0}
+.big{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;
+gap:32px;padding:40px 44px}
+.big .txt{flex:1 1 420px;min-width:0;display:flex;flex-direction:column;gap:16px}
+.big .txt p{margin:0;max-width:460px;font-size:14px;line-height:1.6;
+color:var(--muted)}
+.state{display:inline-flex;align-items:center;font-size:13px;font-weight:700;
+color:var(--green)}
+.state.off{color:var(--danger)}
+.state.off .dot{background:var(--danger)}
+.code{font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;
+font-size:40px;font-weight:700;line-height:1.25;letter-spacing:6px;
+word-break:break-all}
+.code.word{font-family:inherit;font-size:30px;letter-spacing:-0.4px}
+form.stackform+p{margin:20px 0 0}
+.stack{display:flex;flex-direction:column;gap:12px}
+.stack form{margin:0}
+.stack button,.stack .btn{width:100%;min-height:44px;font-size:14px}
+.card h2+.sub,.card .lead{margin:-10px 0 18px;font-size:14px}
+.split{display:flex;flex-wrap:wrap;align-items:flex-start;gap:20px;
+margin:0 0 20px}
+.split>.list{flex:3 1 420px;margin:0}
+.split>.card{flex:2 1 300px;margin:0;padding:32px}
+.split .item{padding:22px 30px;gap:18px}
+form.stackform label{display:flex;flex-direction:column;gap:10px;margin:0 0 20px;
+font-size:13px;font-weight:600;color:var(--muted)}
+form.stackform input{width:100%;max-width:none;min-height:46px;font-size:14px}
+form.stackform button{width:100%;min-height:46px;font-size:14px}
+.logcard{padding:24px 30px 10px}
+.logbar{display:flex;flex-wrap:wrap;align-items:center;
+justify-content:space-between;gap:16px;padding:0 0 14px}
+.seg{display:flex;flex-wrap:wrap;gap:4px;padding:4px;border-radius:12px;
+background:var(--bg)}
+.seg a{display:inline-flex;align-items:center;height:36px;padding:0 14px;
+border-radius:10px;font-size:13px;font-weight:600;text-decoration:none;
+color:var(--muted)}
+.seg a:hover{color:var(--fg)}
+.seg a.on{background:var(--selected);color:var(--green)}
+.logbar form{margin:0}
+.logbar input{width:260px;max-width:100%;min-height:42px;padding:0 16px;
+font-size:14px}
+.ev{display:grid;grid-template-columns:24px 150px minmax(0,1fr) 140px;
+align-items:center;gap:16px;padding:16px 0;border-top:1px solid var(--hover);
+font-size:14px}
+.ev>i{width:10px;height:10px;border-radius:50%;background:var(--muted)}
+.ev>i.ok{background:var(--green)}
+.ev>i.bad{background:var(--danger)}
+.ev>time,.ev .what,.ev small{color:var(--muted)}
+.ev>span{min-width:0;overflow-wrap:anywhere}
+.ev small{display:block;font-size:12px}
+.ev>code{text-align:right;color:var(--muted);overflow-wrap:anywhere}
+.logcard>p.muted{margin:0;padding:16px 0;border-top:1px solid var(--hover)}
+.inset{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;
+margin:0 0 18px}
+.inset div{background:var(--bg);border-radius:14px;padding:18px;min-width:0}
+.inset span,.kv span{display:block;font-size:12px;color:var(--muted)}
+.inset strong{display:block;margin-top:6px;font-size:26px;line-height:1.2}
+.cardhead{display:flex;flex-wrap:wrap;align-items:baseline;
+justify-content:space-between;gap:6px 12px;margin:0 0 18px}
+.cardhead h2{margin:0}
+.cardhead strong.good,.cardhead strong.bad{font-size:13px}
+.kv{margin:0 0 18px;min-width:0}
+.kv div{margin-top:6px;font-size:15px;overflow-wrap:anywhere}
+.kv code{font-size:12px;line-height:1.6;color:var(--muted);word-break:break-all}
+.chips{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px;
+margin:0 0 20px}
+details.src summary{display:inline-flex;align-items:center;gap:12px;height:40px;
+padding:0 8px 0 16px;border-radius:20px;background:var(--bg);color:var(--fg);
+font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;font-size:14px}
+details.src summary i{display:flex;align-items:center;justify-content:center;
+width:28px;height:28px;border-radius:50%;background:var(--hover);
+color:var(--muted);font-style:normal;font-size:14px}
+details.src summary:hover i,details.src[open] summary i{background:var(--line);
+color:var(--fg)}
+details.src[open]{flex:1 1 100%}
+details.src .panel{display:flex;margin-top:10px}
+.tiles.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.list.pad{padding:10px 30px}
+.list.pad .item{padding:20px 0;gap:18px}
+.ico{flex:none;display:flex;align-items:center;justify-content:center;width:40px;
+height:40px;border-radius:12px;background:var(--bg);color:var(--green)}
+.info code{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.size{min-width:80px;text-align:right;font-size:14px;color:var(--muted)}
+.foot{font-size:13px;line-height:1.6;color:var(--muted)}
+@media (max-height:820px) and (min-width:901px){
+.side-in{padding:24px}
+.server{margin:0 0 20px}
+.side nav{gap:16px}
+.group{gap:2px}
+.group a{padding:8px 14px}
+.who{padding-top:20px}
+}
+@media (max-width:1280px){
+main{padding:48px 40px}
+.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+.pair{grid-template-columns:minmax(0,1fr)}
+.ev{grid-template-columns:24px 120px minmax(0,1fr) 120px}
+}
+@media (max-width:900px){
+body.app{flex-direction:column}
+.side{width:auto}
+.side-in{height:auto;position:static;overflow:visible;padding:20px}
+.server{margin:0 0 20px}
+.side nav{flex-direction:row;flex-wrap:wrap;gap:12px 20px}
+.group{flex-direction:row;flex-wrap:wrap;align-items:center;gap:4px}
+.group p{flex-basis:100%;margin:0 0 2px 10px}
+.group a{padding:8px 10px}
+.who{margin-top:16px;padding:16px 10px 0;display:flex;flex-wrap:wrap;
+gap:4px 16px;align-items:center}
+main{padding:24px}
+.card{padding:24px 20px}
+.tile{padding:20px}
+.tile strong{font-size:26px}
+h1{font-size:28px}
+.grid,.tiles.three,.inset{grid-template-columns:minmax(0,1fr)}
+.item{padding:18px 20px;gap:14px}
+.info{flex-basis:180px}
+.list.pad{padding:6px 20px}
+.split .item{padding:18px 20px}
+.split>.card{padding:24px 20px}
+.big{padding:28px 22px;gap:24px}
+.code{font-size:26px;letter-spacing:2px}
+.vault{padding:24px 20px}
+.head>form,.find,.find input,.logbar form,.logbar input{width:100%}
+.ev{grid-template-columns:10px minmax(0,1fr);gap:4px 12px;align-items:start}
+.ev>i{margin-top:6px;grid-row:span 3}
+.ev>time,.ev>span,.ev>code{grid-column:2}
+.ev>code{text-align:left}
+.logcard{padding:20px 20px 6px}
+.size{min-width:0}
+}
 """
+
+#: Each text colour of ADMIN_CSS on each surface it is drawn on, as
+#: (text, surface) custom properties: WCAG AA wants 4.5:1 for every one of
+#: them (the app's test_look asks the same of theme.py). A test reads the
+#: hex values out of ADMIN_CSS itself.
+ADMIN_CONTRAST = (
+    [(fg, bg) for fg in ("--fg", "--muted", "--green", "--danger", "--warn")
+     for bg in ("--bg", "--bar", "--card", "--input")] +
+    [("--fg", "--hover"), ("--muted", "--hover"),     # quiet button, hover
+     ("--fg", "--line"),                              # a quiet button, hovered
+     ("--muted", "--line"),                           # a source's x, hovered
+     ("--danger", "--hover"), ("--danger", "--line"),  # Delete..., and hovered
+     ("--green", "--hover"),                          # an initial (avatar)
+     ("--danger", "--danger-bg"),                     # the Disabled chip
+     ("--fg", "--selected"), ("--green", "--selected"),   # page on, success
+     ("--on-green", "--green"), ("--on-green", "--green-hover"),
+     ("--on-danger", "--danger"), ("--on-danger", "--danger-hover")])
+
+#: The files the admin page serves from admin_assets/ beside this file
+#: (Manrope, SIL Open Font License: Manrope-OFL.txt), by their URL. Nothing
+#: of the request is ever joined to a path: only these names are read.
+ADMIN_ASSETS = {
+    "/admin/fonts/Manrope-Regular.ttf": ("Manrope-Regular.ttf", "font/ttf"),
+    "/admin/fonts/Manrope-Bold.ttf": ("Manrope-Bold.ttf", "font/ttf"),
+    "/admin/fonts/Manrope-OFL.txt": ("Manrope-OFL.txt",
+                                     "text/plain; charset=utf-8"),
+}
+ADMIN_ASSET_DIR = "admin_assets"
+_admin_asset_cache = {}
+
+
+def admin_asset(name: str):
+    """The bytes of one of ADMIN_ASSETS' files, or None when it is not
+    shipped. Looked for beside this file (the .deb, a checkout), then in a
+    PyInstaller bundle's folder (the Windows exe)."""
+    if name not in {file for file, _ in ADMIN_ASSETS.values()}:
+        return None
+    if name in _admin_asset_cache:
+        return _admin_asset_cache[name]
+    folders = [os.path.dirname(os.path.abspath(__file__))]
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        folders.append(bundle)
+    for folder in folders:
+        try:
+            with open(os.path.join(folder, ADMIN_ASSET_DIR, name), "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        _admin_asset_cache[name] = data
+        return data
+    return None
+
 
 ADMIN_JS = """\
 // SecretSpace Server admin page: asks before a form with data-confirm.
@@ -2920,12 +3533,56 @@ document.addEventListener("submit", function (event) {
     event.preventDefault();
   }
 });
+// Cancel in a panel: close it where it is, without loading the page again
+// (without this script the link loads the page, which closes it too).
+document.addEventListener("click", function (event) {
+  var link = event.target.closest ? event.target.closest("[data-close]") : null;
+  if (!link) {
+    return;
+  }
+  var hold = link.closest("details.src") || link.closest(".hold");
+  if (!hold) {
+    return;
+  }
+  event.preventDefault();
+  if (hold.tagName === "DETAILS") {
+    hold.open = false;
+  }
+  hold.querySelectorAll("details[open]").forEach(function (d) {
+    d.open = false;
+  });
+});
+// Copy code (sign-up): the button stays hidden without this script.
+document.querySelectorAll("button[data-copy]").forEach(function (button) {
+  var label = button.textContent;
+  button.hidden = false;
+  button.addEventListener("click", function () {
+    function said(text) {
+      button.textContent = text;
+      window.setTimeout(function () { button.textContent = label; }, 2000);
+    }
+    try {
+      navigator.clipboard.writeText(button.getAttribute("data-copy")).then(
+        function () { said("Copied"); },
+        function () { said("Could not copy"); });
+    } catch (e) {
+      said("Could not copy");
+    }
+  });
+});
 """
 
-ADMIN_NAV = (("status", "Status"), ("accounts", "Accounts"),
-             ("vaults", "Vaults"), ("signup", "Sign-up"),
-             ("admins", "Web admins"), ("log", "Log"),
-             ("network", "Network & HTTPS"), ("backups", "Backups"))
+#: The menu on the left (5.1.3): its groups, and the pages in each.
+ADMIN_GROUPS = (
+    ("Overview", (("status", "Status"), ("log", "Log"))),
+    ("People", (("accounts", "Accounts"), ("signup", "Sign-up"),
+                ("admins", "Web admins"))),
+    ("Data", (("vaults", "Vaults"), ("backups", "Backups"))),
+    ("System", (("network", "Network & HTTPS"),)))
+ADMIN_NAV = tuple(page for _, pages in ADMIN_GROUPS for page in pages)
+#: The group each page is in, for the small line above its title.
+ADMIN_GROUP_OF = {key: group for group, pages in ADMIN_GROUPS
+                  for key, _ in pages}
 
 
 def _e(value) -> str:
@@ -2941,6 +3598,31 @@ def _size(n) -> str:
     return ""
 
 
+def _time_left(seconds) -> str:
+    """How long until a date, roughly: "10 years", "8 months", "12 days"."""
+    if seconds <= 0:
+        return "expired"
+    if seconds < 86400:
+        return "less than a day"
+    days = -int(-seconds // 86400)  # a part of a day is a day still to go
+    if days >= 365:
+        years = days // 365
+        return f"{years} year{'s' if years != 1 else ''}"
+    if days >= 60:
+        return f"{days // 30} months"
+    return f"{days} day{'s' if days != 1 else ''}"
+
+
+def _when(text) -> str:
+    """A stored time ("2026-12-09T13:53:40Z") for a table cell, escaped:
+    it may break between the date and the time, never inside either."""
+    text = str(text)
+    if re.fullmatch(r"\d{4}-\d\d-\d\dT\S+", text):
+        return (f'<span class="nw">{_e(text[:10])}</span><wbr>'
+                f'<span class="nw">{_e(text[10:])}</span>')
+    return _e(text)
+
+
 def _duration(seconds) -> str:
     seconds = int(max(0, seconds))
     days, rest = divmod(seconds, 86400)
@@ -2951,6 +3633,95 @@ def _duration(seconds) -> str:
     if hours:
         return f"{hours} h {minutes} min"
     return f"{minutes} min"
+
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
+           "Oct", "Nov", "Dec")
+
+
+def _parse_at(text):
+    """A stored time ("2026-12-09T13:53:40Z", UTC) as a datetime, or None."""
+    try:
+        return datetime.strptime(str(text), "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _date(at, now) -> str:
+    """"3 Dec", or "3 Dec 2025" in another year."""
+    text = f"{at.day} {_MONTHS[at.month - 1]}"
+    return text if at.year == now.year else f"{text} {at.year}"
+
+
+def _ago(text, now=None) -> str:
+    """A stored time as people say it (not escaped): "just now", "5 minutes
+    ago", "2 hours ago", "yesterday", else the date. Times are UTC."""
+    at = _parse_at(text)
+    if at is None:
+        return str(text or "")
+    now = now or datetime.now(timezone.utc)
+    seconds = (now - at).total_seconds()
+    if -300 <= seconds < 60:
+        return "just now"
+    if 0 < seconds < 3600:
+        minutes = int(seconds // 60)
+        return f"{minutes} minute{'s' if minutes != 1 else ''} ago"
+    if 0 < seconds and at.date() == now.date():
+        hours = int(seconds // 3600)
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    if 0 < seconds and (now.date() - at.date()).days == 1:
+        return "yesterday"
+    return _date(at, now)
+
+
+def _stamp(text, now=None) -> str:
+    """A stored time with its clock time (not escaped): "Today 15:32",
+    "Yesterday 21:17", "8 Dec 18:40". Times are UTC."""
+    at = _parse_at(text)
+    if at is None:
+        return str(text or "")
+    now = now or datetime.now(timezone.utc)
+    clock = at.strftime("%H:%M")
+    days = (now.date() - at.date()).days
+    if days == 0:
+        return f"Today {clock}"
+    if days == 1:
+        return f"Yesterday {clock}"
+    return f"{_date(at, now)} {clock}"
+
+
+def _time(text, how=_ago) -> str:
+    """A stored time for the page: as people say it, the exact time in the
+    tooltip and in datetime=. Escaped."""
+    if _parse_at(text) is None:
+        return f"<time>{_e(text or '-')}</time>"
+    return (f'<time datetime="{_e(text)}" title="{_e(text)}">'
+            f"{_e(how(text))}</time>")
+
+
+def _initial(name) -> str:
+    return _e((str(name or "?")[:1] or "?").upper())
+
+
+def _chip(text, look: str = "") -> str:
+    """A small rounded label: quiet, "ok" (green) or "bad" (red)."""
+    return f'<span class="chip{" " + look if look else ""}">{_e(text)}</span>'
+
+
+def _toggle(label: str, n: int = 1, red: bool = False) -> str:
+    """The button that opens panel ``n`` of its .hold (a <details>: it works
+    without the script; CSS :has shows the panel)."""
+    return (f'<details class="p{n}"><summary class="btn{" red" if red else ""}">'
+            f"{_e(label)}</summary></details>")
+
+
+def _panel(inner: str, n: int = 1, cancel: str = "") -> str:
+    """A panel under its row or card, shown while its _toggle is open. Its
+    Cancel reloads ``cancel`` without the script, closes it with it."""
+    close = (f'<a class="btn plain" href="{_e(cancel)}" data-close>Cancel</a>'
+             if cancel else "")
+    return f'<div class="panel p{n}">{inner}{close}</div>'
 
 
 class AdminState:
@@ -3031,7 +3802,10 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", ADMIN_CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
+        # same-origin, not no-referrer: under no-referrer a browser sends
+        # "Origin: null" with the page's own forms, and _origin_ok refuses
+        # every POST (5.1.0 could not log in). Other sites still get nothing.
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         for key, value in headers:
             self.send_header(key, value)
@@ -3111,42 +3885,80 @@ class AdminHandler(BaseHTTPRequestHandler):
                                   **details)
 
     # -- the shell of every page --------------------------------------------
-    def _page(self, title: str, body: str, session=None, active: str = "",
-              status: int = 200, headers=()) -> None:
-        top = ""
-        if session is not None:
+    def _shown_host(self) -> str:
+        """The address the browser used, to show in the menu and nowhere
+        else: the Host header (443 left out), or "this server" when it is
+        missing or too long. Always escaped where it is used."""
+        host = self.headers.get("Host", "").strip()
+        if host.endswith(":443"):
+            host = host[:-4]
+        return host if 0 < len(host) <= 100 else "this server"
+
+    def _menu(self, session, active: str) -> str:
+        """The menu on the left: the server, the pages in their groups, who
+        is logged in and Log out."""
+        groups = ""
+        for group, pages in ADMIN_GROUPS:
             links = "".join(
-                f'<a href="/admin/{key}"{" class=on" if key == active else ""}>'
-                f"{_e(label)}</a>" for key, label in ADMIN_NAV)
-            top = (f"<nav>{links}</nav>"
-                   f'<form method="post" action="/admin/logout">'
-                   f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
-                   f'<button class="plain">Log out {_e(session["name"])}</button>'
-                   "</form>")
+                f'<a href="/admin/{key}" class="on" aria-current="page">'
+                f"{_e(label)}</a>" if key == active else
+                f'<a href="/admin/{key}">{_e(label)}</a>'
+                for key, label in pages)
+            groups += f'<div class="group"><p>{_e(group)}</p>{links}</div>'
+        return (
+            '<aside class="side"><div class="side-in"><div class="server">'
+            "<strong>SecretSpace Server</strong>"
+            '<span><i class="dot" aria-hidden="true"></i>'
+            f"{_e(self._shown_host())} · running · {_e(SERVER_VERSION or '?')}"
+            "</span></div>"
+            f'<nav aria-label="Admin pages">{groups}</nav>'
+            f'<div class="who"><span>{_e(session["name"])}</span>'
+            '<form method="post" action="/admin/logout">'
+            f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
+            '<button class="link">Log out</button></form></div></div></aside>')
+
+    def _page(self, title: str, body: str, session=None, active: str = "",
+              status: int = 200, headers=(), action: str = "",
+              sub: str = "") -> None:
+        """A page: the menu on the left and the content beside it, whose
+        header holds the page's one main action when it is a lone button
+        (``action``), and a line under the title (``sub``, HTML). Without a
+        session (the login page): no menu, the body alone."""
         flash = ""
         if session is not None:
             for kind, text in session["flash"]:
                 flash += (f'<div class="flash{" error" if kind == "error" else ""}"'
                           f' role="status">{_e(text)}</div>')
             session["flash"] = []
+        if session is not None:
+            group = ADMIN_GROUP_OF.get(active, "")
+            over = f'<p class="over">{_e(group)}</p>' if group else ""
+            sub = f'<p class="sub">{sub}</p>' if sub else ""
+            shell = (f'<body class="app">{self._menu(session, active)}<main>'
+                     f'<div class="head"><div>{over}<h1>{_e(title)}</h1>{sub}'
+                     f"</div>{action}</div>{flash}{body}</main></body>")
+        else:
+            shell = f'<body><main class="alone">{body}</main></body>'
         self._html(status, (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, "
             "initial-scale=1\">"
             f"<title>{_e(title)} - SecretSpace Server admin</title>"
             "<link rel=\"stylesheet\" href=\"/admin/style.css\">"
-            "<script src=\"/admin/app.js\" defer></script></head><body>"
-            f"<header><strong>SecretSpace Server</strong>{top}</header>"
-            f"<main><h1>{_e(title)}</h1>{flash}{body}</main></body></html>"),
-            headers)
+            "<script src=\"/admin/app.js\" defer></script></head>"
+            f"{shell}</html>"), headers)
 
     def _post_form(self, session, action: str, inner: str, button: str,
                    confirm: str = "", danger: bool = False,
-                   klass: str = "row") -> str:
+                   klass: str = "row", main: bool = False,
+                   red: bool = False) -> str:
+        """A form with one button: quiet, quiet with red text (red), red
+        (danger) or, for the one main action of a page, green (main)."""
         ask = f' data-confirm="{_e(confirm)}"' if confirm else ""
+        look = " class=danger" if danger else " class=main" if main else             " class=red" if red else ""
         return (f'<form class="{klass}" method="post" action="{_e(action)}"{ask}>'
                 f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
-                f'{inner}<button{" class=danger" if danger else ""}>'
+                f'{inner}<button{look}>'
                 f"{_e(button)}</button></form>")
 
     @staticmethod
@@ -3192,6 +4004,12 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/admin/app.js":
             return self._respond(200, ADMIN_JS.encode("utf-8"),
                                  "text/javascript; charset=utf-8")
+        if path in ADMIN_ASSETS:
+            name, kind = ADMIN_ASSETS[path]
+            data = admin_asset(name)
+            if data is None:
+                return self._text(404, "There is no such page.")
+            return self._respond(200, data, kind)
         if path == "/admin/login":
             return self._login_page()
         pages = {"/admin/status": self._status, "/admin/accounts": self._accounts,
@@ -3231,10 +4049,12 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/admin/logout": self._post_logout,
             "/admin/status/check-update": self._post_check_update,
             "/admin/helper": self._post_helper,
+            "/admin/network/admin-networks": self._post_admin_networks,
             "/admin/accounts/disable": self._post_account,
             "/admin/accounts/enable": self._post_account,
             "/admin/accounts/delete": self._post_account,
             "/admin/vaults/remove-member": self._post_remove_member,
+            "/admin/vaults/label": self._post_label_vault,
             "/admin/vaults/delete": self._post_delete_vault,
             "/admin/signup/new": self._post_signup,
             "/admin/signup/close": self._post_signup,
@@ -3255,6 +4075,14 @@ class AdminHandler(BaseHTTPRequestHandler):
                 section if section in dict(ADMIN_NAV) else "status"), True)
 
     # -- logging in and out ----------------------------------------------------
+    #: The lock of the login page (the app's mark): drawn in currentColor,
+    #: so its colour comes from the style sheet.
+    LOCK = ('<svg width="26" height="26" viewBox="0 0 24 24" fill="none" '
+            'stroke="currentColor" stroke-width="2.2" stroke-linecap="round" '
+            'stroke-linejoin="round" aria-hidden="true" focusable="false">'
+            '<rect x="5" y="11" width="14" height="10" rx="2"></rect>'
+            '<path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>')
+
     def _login_page(self, error: str = "", status: int = 200) -> None:
         token = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
         if self.state.accounts.admin_users.names():
@@ -3265,18 +4093,18 @@ class AdminHandler(BaseHTTPRequestHandler):
                     "</code></p>")
         problem = f'<div class="flash error">{_e(error)}</div>' if error else ""
         self._page("Log in", (
+            f'<div class="brand"><div class="mark">{self.LOCK}</div><div>'
+            "<h1>SecretSpace Server</h1>"
+            f"<p>{_e(self._shown_host())} · admin page</p></div></div>"
             f'<div class="card login">{problem}{note}'
             '<form method="post" action="/admin/login">'
             f'{self._hidden("csrf", token)}'
-            '<label for="name">Admin name</label>'
-            '<input id="name" name="name" required autocomplete="username" '
-            'autofocus>'
-            '<label for="password">Password</label>'
-            '<input id="password" name="password" type="password" required '
-            'autocomplete="current-password">'
-            "<button>Log in</button></form>"
-            "<p class=muted>Sessions end after 30 minutes without a click, "
-            "and after 8 hours.</p></div>"), status=status,
+            '<label>Admin name<input id="name" name="name" required '
+            'autocomplete="username" placeholder="Your admin name" autofocus>'
+            '</label><label>Password<input id="password" name="password" '
+            'type="password" required autocomplete="current-password" '
+            'placeholder="Your password"></label>'
+            "<button class=main>Log in</button></form></div>"), status=status,
             headers=[self._cookie_header(ADMIN_LOGIN_COOKIE, token)])
 
     def _login(self, form):
@@ -3318,16 +4146,25 @@ class AdminHandler(BaseHTTPRequestHandler):
         try:
             usage = shutil.disk_usage(accounts.root if os.path.isdir(accounts.root)
                                       else sync.store.root)
-            disk = f"{_size(usage.free)} free of {_size(usage.total)}"
+            disk, disk_of = _size(usage.free), f"free of {_size(usage.total)}"
         except OSError:
-            disk = "not known"
+            disk, disk_of = "not known", ""
         cert = getattr(sync, "tls_cert", None)
+        facts = certificate_facts(cert) if cert else {}
         if cert:
-            facts = certificate_facts(cert)
-            https = (f"on; expires {_e(facts.get('expires', '?'))}<br>"
-                     f"SHA-256 <code>{_e(facts.get('sha256', '?'))}</code>")
+            https = f"on; expires {_e(facts.get('expires', '?'))}"
+            left = facts.get("expires_at")
+            if left is None:
+                cert_tile, cert_look, cert_note = "?", "", "expiry not known"
+            else:
+                left -= time.time()
+                cert_tile = _time_left(left)
+                # Red from 30 days before it runs out: time to make a new one.
+                cert_look = "good" if left > 30 * 86400 else "bad"
+                cert_note = ("until " if left > 0 else "on ") +                     _e(facts.get("expires", "?")[:10])
         else:
             https = "off"
+            cert_tile, cert_look, cert_note = "off", "", "HTTPS is off"
         started = getattr(sync, "started", None)
         running = _e(getattr(sync, "started_at", "") or "?")
         if started:
@@ -3343,28 +4180,39 @@ class AdminHandler(BaseHTTPRequestHandler):
         else:
             latest = (f"<span class=good>up to date</span> (newest "
                       f"{_e(update['version'])}, checked {_e(update['at'])})")
+
+        def tile(label, value, note="", look=""):
+            klass = f' class="{look}"' if look else ""
+            return (f'<div class="tile"><span>{_e(label)}</span>'
+                    f"<strong{klass}>{_e(value)}</strong>"
+                    f"<small>{note or '&nbsp;'}</small></div>")
+        body = ('<div class="tiles">' +
+                tile("Accounts", len(accounts.usernames())) +
+                tile("Vaults", accounts.vault_count()) +
+                tile("Disk free", disk, _e(disk_of)) +
+                tile("Certificate", cert_tile, cert_note, cert_look) + "</div>")
         rows = [
             ("Version", _e(SERVER_VERSION or "?")),
             ("Running since", running),
             ("Platform", _e(f"{platform.platform(terse=True)} · Python "
                             f"{platform.python_version()}")),
-            ("Disk", _e(disk)),
-            ("Store", _e(f"{_size(accounts.store_bytes())} in "
-                         f"{os.path.dirname(accounts.root)}")),
-            ("Accounts", _e(len(accounts.usernames()))),
-            ("Vaults", _e(accounts.vault_count())),
-            ("HTTPS", https),
             ("Ports", _e(f"sync {sync.server_address[1]}, admin page "
                          f"{state.port}")),
             ("Oldest apps served", _e(", ".join(
                 f"{k} {v}" for k, v in sorted(MIN_CLIENT.items())))),
-            ("Update", latest)]
-        body = '<div class="card"><dl>' + "".join(
-            f"<dt>{label}</dt><dd>{value}</dd>" for label, value in rows) + \
-            "</dl></div>"
-        body += '<div class="card"><h2>Update and restart</h2>'
-        body += self._post_form(session, "/admin/status/check-update", "",
-                                "Check for update")
+            ("Store", _e(f"{_size(accounts.store_bytes())} in "
+                         f"{os.path.dirname(accounts.root)}")),
+            ("HTTPS", https)]
+        if cert:
+            rows.append(("Certificate SHA-256", '<code class="hash">' +
+                         _e(facts.get("sha256", "?")) + "</code>"))
+        body += ('<div class="pair"><div class="card"><h2>This server</h2><dl>' +
+                 "".join(f"<dt>{label}</dt><dd>{value}</dd>"
+                         for label, value in rows) + "</dl></div>")
+        body += ('<div class="card"><h2>Update and restart</h2>'
+                 "<p class=muted>Both run as root through the admin helper, and "
+                 "ask for your password again.</p>"
+                 f"<p>Update: {latest}</p>")
         body += self._post_form(
             session, "/admin/helper",
             self._hidden("action", "update") + self._password_field(),
@@ -3375,10 +4223,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             session, "/admin/helper",
             self._hidden("action", "restart") + self._password_field(),
             "Restart the server", confirm="Restart the server now?")
-        body += ("<p class=muted>The update and the restart run as root "
-                 "through the admin helper; the page asks for your password "
-                 "again for each.</p></div>")
-        return self._page("Status", body, session, "status")
+        body += "</div></div>"
+        check = self._post_form(session, "/admin/status/check-update", "",
+                                "Check for update", main=True, klass="act")
+        return self._page("Status", body, session, "status", action=check)
 
     def _post_check_update(self, session, form, path):
         state = self.state
@@ -3400,12 +4248,47 @@ class AdminHandler(BaseHTTPRequestHandler):
         back = "/admin/status" if action in ("update", "restart") \
             else "/admin/network"
         try:
+            if action == "set-admin-networks":
+                # Only through Allowed networks, which checks the admin
+                # keeps their own way in.
+                raise ValueError("Change the allowed networks with Allowed "
+                                 "networks….")
             args = check_helper_request(action, args)
         except ValueError as e:
             return self._done(session, f"{e} Nothing was done.", back, True)
         problem = self._reask(session, form.get("password", ""))
         if problem:
             return self._done(session, problem, back, True)
+        return self._call_helper(session, action, args, back)
+
+    def _post_admin_networks(self, session, form, path):
+        """Allowed networks: a new admin_networks list, through the helper
+        (it writes sync.env, the firewall, and restarts the server). Never
+        one without the admin's own address in it."""
+        back = "/admin/network"
+        text = ",".join(part.strip() for part in
+                        str(form.get("networks", "")).strip().split(","))
+        try:
+            networks = check_admin_networks(text)
+        except ValueError as e:
+            return self._done(session, f"{e} Nothing was done.", back, True)
+        if not admin_address_allowed(self.address, networks):
+            return self._done(
+                session, f"You would lock yourself out: your address "
+                f"{self.address} is in none of these networks. Nothing was "
+                "done.", back, True)
+        problem = self._reask(session, form.get("password", ""))
+        if problem:
+            return self._done(session, problem, back, True)
+        listed = ",".join(str(n) for n in networks)
+        self._audit(session, "admin_networks_set", networks=listed)
+        return self._call_helper(session, "set-admin-networks", [listed], back,
+                                 then=" The server restarts now: log in "
+                                      "again in a minute.")
+
+    def _call_helper(self, session, action, args, back, then=""):
+        """Ask the helper (``args`` already checked), audit, say its answer;
+        ``then`` is added to the answer when it is done."""
         try:
             reply = self.state.helper.call({"action": action, "args": args,
                                             "admin": session["name"],
@@ -3417,45 +4300,86 @@ class AdminHandler(BaseHTTPRequestHandler):
         ok = reply.get("ok") is True
         self._audit(session, "admin_helper", action=action, args=args, ok=ok)
         message = str(reply.get("message", "") or "")[:4000]
-        return self._done(session, message or ("Done." if ok else
-                                               "The helper refused."),
-                          back, not ok)
+        message = message or ("Done." if ok else "The helper refused.")
+        return self._done(session, message + (then if ok else ""), back,
+                          not ok)
 
     # -- Accounts ------------------------------------------------------------------
+    def _query(self) -> dict:
+        """The page address's ?fields: {name: first value}."""
+        try:
+            found = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query,
+                                          max_num_fields=10)
+        except ValueError:
+            return {}
+        return {key: values[0] for key, values in found.items()}
+
     def _accounts(self, session):
+        found = self.state.accounts.admin_accounts()
+        # ?q= (Find an account): a part of a name, at most 64 characters.
+        text = self._query().get("q", "").strip()[:ADMIN_QUERY_MAX]
+        shown = [a for a in found if text.lower() in a["username"].lower()]
+        off = sum(1 for a in found if a["disabled"])
+        here = "/admin/accounts" + (
+            "?" + urllib.parse.urlencode({"q": text}) if text else "")
         rows = ""
-        for a in self.state.accounts.admin_accounts():
+        for a in shown:
             name = a["username"]
+            vaults = f"{a['vaults']} vault{'s' if a['vaults'] != 1 else ''}"
+            login = (f"last login {_time(a['last_login'])}" if a["last_login"]
+                     else "never logged in")
+            meta = (f"{_e(vaults)} · {_e(_size(a['bytes']))} · {login}"
+                    + (f" · created {_time(a['created_at'])}"
+                       if a["created_at"] else ""))
+            state = _chip("Disabled", "bad") if a["disabled"] else _chip("Active")
+            keys = (_chip("Post-quantum", "ok") if a["pq_keys"]
+                    else _chip("Classic keys"))
             toggle = self._post_form(
                 session, "/admin/accounts/" + ("enable" if a["disabled"]
                                                else "disable"),
                 self._hidden("name", name),
                 "Enable" if a["disabled"] else "Disable",
                 confirm="" if a["disabled"] else
-                f"Disable {name}? Its devices are logged out at once.")
+                f"Disable {name}? Its devices are logged out at once.",
+                klass="act")
             delete = self._post_form(
                 session, "/admin/accounts/delete",
                 self._hidden("name", name) +
-                f'<input name="confirm" required placeholder="type {_e(name)}" '
-                f'aria-label="Type {_e(name)} to delete it" size="12">',
-                "Delete", danger=True,
+                f'<input name="confirm" required autocomplete="off" '
+                f'placeholder="{_e(name)}" aria-label="Type {_e(name)} to '
+                'confirm">', f"Delete {name}", danger=True,
                 confirm=f"Delete the account {name}, its personal vault and "
                         "its place in every shared vault?")
-            rows += (f"<tr><td>{_e(name)}</td><td>{_e(a['created_at'])}</td>"
-                     f"<td>{_e(a['last_login'] or '-')}</td>"
-                     f"<td>{_e(a['vaults'])}</td><td>{_e(_size(a['bytes']))}</td>"
-                     f"<td>{'<span class=bad>yes</span>' if a['disabled'] else 'no'}</td>"
-                     f"<td>{'yes' if a['pq_keys'] else '<span class=warn>no</span>'}</td>"
-                     f"<td>{toggle}{delete}</td></tr>")
-        body = ('<div class="card scroll"><table><tr><th>Account</th>'
-                "<th>Created</th><th>Last login</th><th>Vaults</th>"
-                "<th>Stored</th><th>Disabled</th><th>Post-quantum keys</th>"
-                f"<th>Actions</th></tr>{rows or '<tr><td colspan=8 class=muted>No accounts yet.</td></tr>'}"
-                "</table></div><p class=muted>Deleting an account moves its "
-                "personal vault, and every vault only it was in, to "
-                "_v2/deleted on the server. It is refused while the account "
-                "is the only owner of a vault that others are in.</p>")
-        return self._page("Accounts", body, session, "accounts")
+            rows += (
+                f'<div class="item hold"><span class="av" aria-hidden="true">'
+                f"{_initial(name)}</span>"
+                f'<div class="info"><strong>{_e(name)} {state}</strong>'
+                f"<span>{meta}</span></div>{keys}"
+                f'<div class="acts">{toggle}{_toggle("Delete…", red=True)}</div>'
+                + _panel(
+                    f"<p>Deleting <b>{_e(name)}</b> moves its personal vault, "
+                    "and every vault only it is in, to <b>_v2/deleted</b> on "
+                    "the server, and takes it out of every shared vault. It "
+                    "is refused while it is the only owner of a vault that "
+                    "others are in. Type the name to confirm.</p>" + delete,
+                    cancel=here) + "</div>")
+        if not rows:
+            rows = ('<p class="muted">' + (
+                f"No account name has “{_e(text)}” in it." if text
+                else "No accounts yet.") + "</p>")
+        counts = (f"{len(found)} account{'s' if len(found) != 1 else ''} · "
+                  f"{len(found) - off} active · {off} disabled")
+        if text:
+            counts += (f" · showing {len(shown)} with “{_e(text)}” "
+                       '<a href="/admin/accounts">Show all</a>')
+        find = ('<form class="find" method="get" action="/admin/accounts" '
+                'role="search"><input type="search" name="q" '
+                f'value="{_e(text)}" maxlength="{ADMIN_QUERY_MAX}" '
+                'placeholder="Find an account" aria-label="Find an account">'
+                "</form>")
+        body = f'<div class="list">{rows}</div>'
+        return self._page("Accounts", body, session, "accounts", action=find,
+                          sub=counts)
 
     def _post_account(self, session, form, path):
         what = path.rsplit("/", 1)[1]
@@ -3482,49 +4406,127 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/admin/accounts")
 
     # -- Vaults --------------------------------------------------------------------
+    #: The roles in the order the Vaults page names them, and their plurals.
+    ROLES = (("owner", "owners"), ("editor", "editors"), ("reader", "readers"))
+
+    @classmethod
+    def _who_is_in(cls, members) -> str:
+        """"alice (owner) · bob, carol (editors)", escaped; a member whose
+        copy of the key is still classic is marked so."""
+        order = [r for r, _ in cls.ROLES]
+        groups = {}
+        for m in members:
+            groups.setdefault(m["role"], []).append(
+                _e(m["username"]) + (" (classic key)" if m["wrap"] == "classic"
+                                     else ""))
+        parts = []
+        for role in sorted(groups, key=lambda r: (order.index(r) if r in order
+                                                  else len(order), r)):
+            names = groups[role]
+            plural = dict(cls.ROLES).get(role, role + "s")
+            parts.append(f"{', '.join(names)} "
+                         f"({_e(role if len(names) == 1 else plural)})")
+        return " · ".join(parts)
+
     def _vaults(self, session):
-        rows = ""
-        for v in self.state.accounts.admin_vaults():
-            members = "<br>".join(
-                f"{_e(m['username'])} <span class=muted>{_e(m['role'])}"
-                f"{' · classic key' if m['wrap'] == 'classic' else ''}</span>"
-                for m in v["members"]) or "<span class=muted>none</span>"
-            actions = "<span class=muted>goes with its account</span>"
-            if v["kind"] != "personal":
+        accounts = self.state.accounts
+        # Shared vaults first (what an admin acts on), then the personal.
+        vaults = sorted(accounts.admin_vaults(),
+                        key=lambda v: v["kind"] == "personal")
+        labels = accounts.admin_labels.all()
+        cards = ""
+        for v in vaults:
+            short = v["id"][:8]
+            label = labels.get(v["id"], "")
+            personal = v["kind"] == "personal"
+            members = v["members"]
+            faces = "".join(f'<span class="av">{_initial(m["username"])}</span>'
+                            for m in members[:4])
+            if personal:
+                who = _e(", ".join(m["username"] for m in members)) or \
+                    "nobody"
+                owner = accounts.account(members[0]["username"]) \
+                    if members else None
+                pq = "PQ" if owner and owner.get("mlkem_public") else "classic"
+            else:
+                who = self._who_is_in(members) or "nobody"
+                pq = "PQ" if v["post_quantum"] == "yes" else "not all PQ"
+            labeller = _panel(
+                "<p>Only seen here, on the admin page: the label is not sent "
+                "to anyone's apps. Each app shows the vault's short id "
+                f"(<b>{_e(short)}</b>) in the vault's settings, which is how "
+                "to tell which vault is which. Leave it empty to take the "
+                "label away.</p>" + self._post_form(
+                    session, "/admin/vaults/label",
+                    self._hidden("vault", v["id"]) +
+                    f'<input name="label" value="{_e(label)}" '
+                    f'maxlength="{ADMIN_LABEL_MAX}" autocomplete="off" '
+                    'placeholder="Label, e.g. Family" '
+                    f'aria-label="Label for vault {_e(short)}">',
+                    "Save label"), 3, "/admin/vaults")
+            if personal:
+                acts = (_toggle("Label…", 3) +
+                        '<span class="muted">A personal vault goes with its '
+                        "account.</span>")
+                panels = labeller
+            else:
                 options = "".join(f'<option value="{_e(m["username"])}">'
-                                  f'{_e(m["username"])}</option>'
-                                  for m in v["members"])
-                actions = self._post_form(
+                                  f'{_e(m["username"])} ({_e(m["role"])})'
+                                  "</option>" for m in members)
+                remove = self._post_form(
                     session, "/admin/vaults/remove-member",
                     self._hidden("vault", v["id"]) +
-                    f'<select name="member" aria-label="Member">{options}</select>',
-                    "Remove member",
+                    f'<select name="member" aria-label="Member">{options}'
+                    "</select>", "Remove member",
                     confirm="Take this member out of the vault? Its key is "
                             "not changed: an owner should give the vault a "
                             "new key from a device afterwards.")
-                actions += self._post_form(
+                delete = self._post_form(
                     session, "/admin/vaults/delete",
                     self._hidden("vault", v["id"]) +
-                    f'<input name="confirm" required size="9" placeholder="type '
-                    f'{_e(v["id"][:8])}" aria-label="Type {_e(v["id"][:8])} '
+                    f'<input name="confirm" required autocomplete="off" '
+                    f'placeholder="{_e(short)}" aria-label="Type {_e(short)} '
                     'to delete the vault">', "Delete vault", danger=True,
                     confirm="Delete this vault for every member? It is kept "
                             "in _v2/deleted on the server.")
-            rows += (f"<tr><td><code title=\"{_e(v['id'])}\">{_e(v['id'][:8])}"
-                     f"</code><br><span class=muted>{_e(v['kind'])}</span></td>"
-                     f"<td>{_e(', '.join(v['owners']) or '-')}</td>"
-                     f"<td>{members}</td><td>{_e(v['key_generation'])}</td>"
-                     f"<td>{_e(v['post_quantum'])}</td><td>{_e(_size(v['bytes']))}</td>"
-                     f"<td>{_e(v['updated_at'] or '-')}<br><span class=muted>"
-                     f"revision {_e(v['revision'])}</span></td><td>{actions}</td></tr>")
-        body = ('<p class=muted>A vault\'s name is encrypted on the devices, so '
-                "the server cannot show it: vaults are listed by their id.</p>"
-                '<div class="card scroll"><table><tr><th>Vault</th><th>Owners'
-                "</th><th>Members</th><th>Key generation</th><th>All "
-                "post-quantum</th><th>Size</th><th>Last change</th>"
-                f"<th>Actions</th></tr>{rows or '<tr><td colspan=8 class=muted>No vaults yet.</td></tr>'}"
-                "</table></div>")
-        return self._page("Vaults", body, session, "vaults")
+                acts = (_toggle("Label…", 3) +
+                        _toggle("Remove a member…", 1) +
+                        _toggle("Delete vault…", 2, red=True))
+                panels = (
+                    _panel("<p>The member no longer gets the vault. Its key "
+                           "is not changed (the server cannot): an owner "
+                           "should give the vault a new key from a device "
+                           "afterwards.</p>" + remove, 1, "/admin/vaults") +
+                    _panel(f"<p>Deletes vault <b>{_e(short)}</b> for every "
+                           "member. It is kept in <b>_v2/deleted</b> on the "
+                           "server. Type its short id to confirm.</p>" +
+                           delete, 2, "/admin/vaults") + labeller)
+            code = f'<code title="{_e(v["id"])}">{_e(short)}</code>'
+            name = (f"<h2>{_e(label)}</h2>{code}" if label else
+                    f'{code}<span class="muted">No label</span>')
+            cards += (
+                f'<section class="vault hold"><div class="top">'
+                f'<div class="name">{name}</div>'
+                f'{_chip("Personal") if personal else _chip("Shared", "ok")}'
+                f'</div><div class="people"><div class="faces" '
+                f'aria-hidden="true">{faces}</div><span>{who}</span></div>'
+                '<div class="facts">'
+                f"<div><span>Size</span><strong>{_e(_size(v['bytes']))}"
+                "</strong></div>"
+                f"<div><span>Key</span><strong>Gen {_e(v['key_generation'])}"
+                f" · {_e(pq)}</strong></div>"
+                f"<div><span>Changed</span><strong>"
+                f"{_time(v['updated_at']) if v['updated_at'] else 'never'}"
+                f"</strong><small>revision {_e(v['revision'])}</small></div>"
+                f'</div><div class="acts">{acts}</div>{panels}</section>')
+        shared = sum(1 for v in vaults if v["kind"] != "personal")
+        sub = (f"{len(vaults)} vault{'s' if len(vaults) != 1 else ''} · "
+               f"{shared} shared. Names and contents are encrypted: add "
+               "your own label to tell vaults apart (the apps show each "
+               "vault's short id).")
+        body = (f'<div class="grid">{cards}</div>' if cards else
+                '<div class="card"><p class="muted">No vaults yet.</p></div>')
+        return self._page("Vaults", body, session, "vaults", sub=sub)
 
     def _post_remove_member(self, session, form, path):
         vault_id = str(form.get("vault", ""))
@@ -3537,6 +4539,20 @@ class AdminHandler(BaseHTTPRequestHandler):
         return self._done(session, f"{member} is no longer in vault "
                                    f"{vault_id[:8]}. Give the vault a new key "
                                    "from an owner's device.", "/admin/vaults")
+
+    def _post_label_vault(self, session, form, path):
+        vault_id = str(form.get("vault", ""))
+        try:
+            label = self.state.accounts.admin_labels.set(
+                vault_id, str(form.get("label", "")))
+        except ValueError as e:
+            return self._done(session, str(e), "/admin/vaults", True)
+        self._audit(session, "admin_vault_labelled", vault=vault_id,
+                    label=label)
+        return self._done(session, f"Vault {vault_id[:8]} is now labelled "
+                                   f"“{label}”." if label else
+                          f"Vault {vault_id[:8]} has no label now.",
+                          "/admin/vaults")
 
     def _post_delete_vault(self, session, form, path):
         vault_id = str(form.get("vault", ""))
@@ -3564,29 +4580,47 @@ class AdminHandler(BaseHTTPRequestHandler):
     # -- Sign-up ------------------------------------------------------------------
     def _signup(self, session):
         signup = self.state.accounts.signup()
+        dot = '<i class="dot" aria-hidden="true"></i>'
+        close = self._post_form(session, "/admin/signup/close", "",
+                                "Close sign-up", confirm="Close sign-up?",
+                                klass="act", red=True)
+        copy = ""
         if signup is None:
-            state = ("<p><span class=good>Open</span>: the server's token is "
-                     "the sign-up code (as before an admin sets one).</p>")
+            state = (f'<span class="state">{dot}Sign-up is open</span>'
+                     "<span class=\"code word\">The server's token</span>"
+                     "<p>The server's token is the sign-up code, as it is "
+                     "until an admin makes a code here. Make a new code to "
+                     "give people a code of their own, or close sign-up.</p>")
         elif signup["open"]:
-            state = ("<p><span class=good>Open</span> with this code:</p>"
-                     f"<p><code>{_e(signup['code'])}</code></p>")
+            state = (f'<span class="state">{dot}Sign-up is open</span>'
+                     f'<span class="code">{_e(signup["code"])}</span>'
+                     "<p>Give this code to a person who should make an "
+                     "account on this server. Anyone with it can sign up "
+                     "until you make a new code or close sign-up.</p>")
+            copy = (f'<button type="button" data-copy="{_e(signup["code"])}" '
+                    "hidden>Copy code</button>")
         else:
-            state = "<p><span class=bad>Closed</span>: nobody can make an account.</p>"
-        body = f'<div class="card"><h2>Sign-up</h2>{state}'
-        body += self._post_form(session, "/admin/signup/new", "", "New code",
-                                confirm="Make a new sign-up code? The old "
-                                        "one (or the token) stops working "
-                                        "for sign-up.")
-        body += self._post_form(session, "/admin/signup/close", "",
-                                "Close sign-up", danger=True,
-                                confirm="Close sign-up?")
-        body += ("</div><div class=\"card\"><h2>The server's token</h2><p "
-                 "class=muted>The 2.x vault sync uses it, and it is the "
-                 "sign-up code until a code is set here.</p>")
+            state = (f'<span class="state off">{dot}Sign-up is closed</span>'
+                     "<p>Nobody can make an account on this server. Open "
+                     "sign-up to make a new code.</p>")
+            # Opening is making a new code, as the New code button does.
+            close = self._post_form(
+                session, "/admin/signup/new", "", "Open sign-up",
+                confirm="Open sign-up with a new code?", klass="act")
+        body = (f'<div class="card big"><div class="txt">{state}</div>'
+                f'<div class="stack">{copy}{close}</div></div>')
+        new = self._post_form(session, "/admin/signup/new", "", "New code",
+                              confirm="Make a new sign-up code? The old "
+                                      "one (or the token) stops working "
+                                      "for sign-up.", main=True, klass="act")
+        body += ('<div class="card"><h2>Server token</h2><p class="sub lead">'
+                 "The 2.x vault sync uses it, and older apps join with it; it "
+                 "is the sign-up code until a code is set here. It stays "
+                 "hidden until you type your password.</p>")
         body += self._post_form(session, "/admin/signup/token",
                                 self._password_field(), "Show the token")
         body += "</div>"
-        return self._page("Sign-up", body, session, "signup")
+        return self._page("Sign-up", body, session, "signup", action=new)
 
     def _post_signup(self, session, form, path):
         accounts = self.state.accounts
@@ -3611,37 +4645,72 @@ class AdminHandler(BaseHTTPRequestHandler):
     def _admins(self, session):
         users = self.state.accounts.admin_users
         records = users.records()
-        logins = self.state.accounts._last_logins("admin_login")
+        names = users.names()
+        logins = self.state.accounts._last_login_lines("admin_login")
         rows = ""
-        for name in users.names():
-            remove = "<span class=muted>you</span>" if name == session["name"] \
-                else self._post_form(
-                    session, "/admin/admins/remove",
-                    self._hidden("name", name) + self._password_field(),
-                    "Remove", danger=True,
-                    confirm=f"Remove the web admin {name}?")
-            rows += (f"<tr><td>{_e(name)}</td><td>{_e(logins.get(name) or '-')}"
-                     f"</td><td>{_e(records[name]['changed_at'] or '-')}</td>"
-                     f"<td>{remove}</td></tr>")
-        body = ('<div class="card scroll"><table><tr><th>Admin</th><th>Last '
-                f"login</th><th>Password set</th><th></th></tr>{rows}</table>"
-                '</div><div class="card"><h2>Add an admin, or change a '
-                "password</h2>")
-        body += self._post_form(
+        for name in names:
+            you = name == session["name"]
+            now = self.state.sessions.addresses(name)
+            last = logins.get(name)
+            if now:
+                seen = "Logged in now from " + _e(", ".join(now))
+            elif last:
+                seen = (f"Last login {_time(last.get('at', ''))}" +
+                        (f" from {_e(last.get('address'))}"
+                         if last.get("address") else ""))
+            else:
+                seen = "Never logged in"
+            changed = records[name]["changed_at"]
+            if changed:
+                seen += f" · password set {_time(changed)}"
+            if you or len(names) <= 1:
+                why = ("You cannot remove yourself: another admin can, or "
+                       "the setup on the server." if you else
+                       "The last web admin stays.")
+                remove = (f'<button class="red" disabled title="{_e(why)}">'
+                          "Remove</button>")
+                panel = ""
+            else:
+                remove = _toggle("Remove…", red=True)
+                panel = _panel(
+                    f"<p>Remove the web admin <b>{_e(name)}</b>? It is logged "
+                    "out at once. Type your password to confirm.</p>" +
+                    self._post_form(session, "/admin/admins/remove",
+                                    self._hidden("name", name) +
+                                    self._password_field(), "Remove",
+                                    danger=True,
+                                    confirm=f"Remove the web admin {name}?"),
+                    cancel="/admin/admins")
+            rows += (f'<div class="item hold"><span class="av" '
+                     f'aria-hidden="true">{_initial(name)}</span>'
+                     f'<div class="info"><strong>{_e(name)}'
+                     f'{" " + _chip("You", "ok") if you else ""}</strong>'
+                     f"<span>{seen}</span></div>"
+                     f'<div class="acts">{remove}</div>{panel}</div>')
+        form = self._post_form(
             session, "/admin/admins/set",
-            '<input name="name" required placeholder="Admin name" '
-            'aria-label="Admin name" autocomplete="off">'
-            '<input type="password" name="new" required autocomplete="new-password" '
-            f'placeholder="New password ({ADMIN_PASSWORD_MIN}+ characters)" '
-            'aria-label="New password">'
-            '<input type="password" name="again" required autocomplete="new-password" '
-            'placeholder="New password again" aria-label="New password again">'
-            + self._password_field(), "Save")
-        body += ("<p class=muted>An existing name gets the new password, and is "
-                 "logged out everywhere else. Web admins are not SecretSpace "
-                 "accounts. On the server: <code>" +
-                 _e(admin_password_command("NAME")) + "</code></p></div>")
-        return self._page("Web admins", body, session, "admins")
+            '<label>Name<input name="name" required placeholder="e.g. maria" '
+            'autocomplete="off"></label>'
+            '<label>New password<input type="password" name="new" required '
+            'autocomplete="new-password" placeholder="At least '
+            f'{ADMIN_PASSWORD_MIN} characters"></label>'
+            '<label>New password again<input type="password" name="again" '
+            'required autocomplete="new-password" placeholder="The same '
+            'again"></label>'
+            '<label>Your password<input type="password" name="password" '
+            'required autocomplete="current-password" placeholder="To '
+            'confirm it is you"></label>', "Save", main=True,
+            klass="stackform")
+        body = (f'<div class="split"><div class="list">{rows}</div>'
+                '<div class="card"><h2>Add or change a web admin</h2>'
+                '<p class="sub lead">A known name gets the new password, and '
+                "is logged out everywhere else.</p>" + form +
+                '<p class="muted">Web admins are not SecretSpace accounts. On '
+                "the server: <code>" + _e(admin_password_command("NAME")) +
+                "</code></p></div></div>")
+        return self._page("Web admins", body, session, "admins",
+                          sub="Who can log in to this page. They are separate "
+                              "from SecretSpace accounts.")
 
     def _post_set_admin(self, session, form, path):
         name = str(form.get("name", "")).strip()
@@ -3687,13 +4756,78 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     # -- Log ------------------------------------------------------------------------
     LOG_KINDS = {"all": "Everything", "logins": "Logins",
-                 "failed": "Failed logins", "admin": "Admin actions"}
+                 "failed": "Failed", "admin": "Admin actions"}
+
+    #: What each event of the log of logins says, after who did it. {field}
+    #: is a field of the line (shown escaped); anything a line has beyond
+    #: these is shown after it.
+    LOG_TEXT = {
+        "login": "logged in",
+        "login_failed": "failed to log in",
+        "account_created": "made an account (signed up)",
+        "account_converted": "moved the account to post-quantum keys",
+        "account_recovered": "recovered the account",
+        "recovery_failed": "failed to recover the account",
+        "recovery_phrase_changed": "changed the recovery phrase",
+        "admin_login": "logged in to the admin page",
+        "admin_login_failed": "failed admin login (wrong name or password)",
+        "admin_login_paused": "admin login paused (too many failures)",
+        "admin_logout": "logged out of the admin page",
+        "admin_reask_failed": "typed a wrong admin password",
+        "admin_disable": "disabled the account {account}",
+        "admin_enable": "enabled the account {account}",
+        "admin_delete": "deleted the account {account}",
+        "admin_member_removed": "took {member} out of vault {vault}",
+        "admin_vault_deleted": "deleted vault {vault}",
+        "admin_signup_new": "made a new sign-up code",
+        "admin_signup_off": "closed sign-up",
+        "admin_token_shown": "showed the server's token",
+        "admin_web_admin_added": "added the web admin {admin}",
+        "admin_web_admin_removed": "removed the web admin {admin}",
+        "admin_web_password_changed": "changed the password of {admin}",
+        "admin_log_downloaded": "downloaded the log",
+        "admin_update_check": "checked for an update",
+        "admin_helper": "asked the admin helper: {action}",
+        "admin_backup_made": "made a backup",
+        "admin_backup_deleted": "deleted the backup {backup}",
+    }
+
+    @classmethod
+    def _log_what(cls, line) -> tuple:
+        """(what the line says, escaped HTML; its dot: "ok", "bad" or "")."""
+        event = str(line.get("event", ""))
+        rest = {k: v for k, v in line.items()
+                if k not in ("at", "event", "by", "address")}
+        pattern = cls.LOG_TEXT.get(event)
+        if pattern is None:
+            what = _e(event.replace("_", " "))
+        else:
+            used = set(re.findall(r"\{(\w+)\}", pattern))
+
+            def field(found):
+                value = rest.get(found.group(1), "?")
+                if found.group(1) == "vault" and isinstance(value, str):
+                    value = value[:8]
+                return _e(value)
+            what = re.sub(r"\{(\w+)\}", field, _e(pattern))
+            rest = {k: v for k, v in rest.items() if k not in used}
+        if rest:
+            what += " <small>" + _e(", ".join(
+                f"{k}: {v if isinstance(v, str) else json.dumps(v)}"
+                for k, v in sorted(rest.items()))) + "</small>"
+        if event.endswith(("_failed", "_paused")) or rest.get("ok") is False:
+            look = "bad"
+        elif event in ("login", "admin_login") or event.startswith("admin_"):
+            look = "ok"
+        else:
+            look = ""
+        return what, look
 
     def _log_lines(self):
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        kind = (query.get("kind") or ["all"])[0]
+        query = self._query()
+        kind = query.get("kind", "all")
         kind = kind if kind in self.LOG_KINDS else "all"
-        text = (query.get("q") or [""])[0].strip()[:100]
+        text = query.get("q", "").strip()[:ADMIN_QUERY_MAX]
         lines = []
         for line in self.state.accounts.login_log(ADMIN_LOG_LINES):
             event = str(line.get("event", ""))
@@ -3703,38 +4837,51 @@ class AdminHandler(BaseHTTPRequestHandler):
                 continue
             if kind == "admin" and not event.startswith("admin_"):
                 continue
-            if text and text.lower() not in json.dumps(line).lower():
+            if text and text.lower() not in json.dumps(line).lower() and \
+                    text.lower() not in html.unescape(
+                        re.sub("<[^>]+>", "", self._log_what(line)[0])).lower():
                 continue
             lines.append(line)
         return kind, text, lines
 
     def _log(self, session):
         kind, text, lines = self._log_lines()
-        options = "".join(f'<option value="{k}"{" selected" if k == kind else ""}>'
-                          f"{_e(v)}</option>" for k, v in self.LOG_KINDS.items())
         query = urllib.parse.urlencode({"kind": kind, "q": text})
+        seg = ""
+        for key, label in self.LOG_KINDS.items():
+            where = "/admin/log?" + urllib.parse.urlencode(
+                {"kind": key, **({"q": text} if text else {})})
+            on = ' class="on" aria-current="true"' if key == kind else ""
+            seg += f'<a href="{_e(where)}"{on}>{_e(label)}</a>'
         rows = ""
-        for line in lines[:500]:
-            rest = {k: v for k, v in line.items()
-                    if k not in ("at", "event", "by", "address")}
-            rows += (f"<tr><td>{_e(line.get('at', ''))}</td>"
-                     f"<td>{_e(line.get('event', ''))}</td>"
-                     f"<td>{_e(line.get('by', ''))}</td>"
-                     f"<td>{_e(line.get('address', ''))}</td>"
-                     f"<td>{_e(json.dumps(rest, sort_keys=True) if rest else '')}"
-                     "</td></tr>")
+        for line in lines[:ADMIN_LOG_SHOWN]:
+            what, look = self._log_what(line)
+            rows += (f'<div class="ev" title="{_e(line.get("event", ""))}">'
+                     f'<i{" class=" + look if look else ""}></i>'
+                     f"{_time(line.get('at', ''), _stamp)}"
+                     f"<span><b>{_e(line.get('by', '') or '-')}</b> "
+                     f'<span class="what">{what}</span></span>'
+                     f"<code>{_e(line.get('address', ''))}</code></div>")
+        if not rows:
+            rows = '<p class="muted">Nothing.</p>'
+        elif len(lines) > ADMIN_LOG_SHOWN:
+            rows += (f'<p class="muted">The newest {ADMIN_LOG_SHOWN} of '
+                     f"{len(lines)}: download the CSV for all of them.</p>")
         access = list(getattr(self.state.sync, "recent_log", []))[::-1][:200]
-        body = ('<form class="row" method="get" action="/admin/log">'
-                f'<select name="kind" aria-label="Show">{options}</select>'
-                f'<input name="q" value="{_e(text)}" placeholder="Filter" '
-                'aria-label="Filter"><button>Filter</button>'
-                f'<a href="/admin/log.csv?{_e(query)}">Download as CSV</a></form>'
-                '<div class="card scroll"><table><tr><th>When</th><th>Event'
-                "</th><th>By</th><th>Address</th><th>Details</th></tr>"
-                f"{rows or '<tr><td colspan=5 class=muted>Nothing.</td></tr>'}"
-                '</table></div><div class="card"><h2>Recent requests</h2>'
+        body = ('<div class="card logcard"><div class="logbar">'
+                f'<nav class="seg" aria-label="Show">{seg}</nav>'
+                '<form method="get" action="/admin/log" role="search">'
+                f'{self._hidden("kind", kind)}'
+                f'<input type="search" name="q" value="{_e(text)}" '
+                f'maxlength="{ADMIN_QUERY_MAX}" placeholder="Name, address or '
+                'action" aria-label="Filter the log"></form></div>'
+                f'{rows}</div><p class="foot">Times are UTC; the exact time '
+                "is in each time's tooltip.</p>"
+                '<div class="card"><h2>Recent requests</h2>'
                 f"<pre>{_e(chr(10).join(access)) or 'None yet.'}</pre></div>")
-        return self._page("Log", body, session, "log")
+        csv_link = (f'<a class="btn" href="/admin/log.csv?{_e(query)}">'
+                    "Download CSV</a>")
+        return self._page("Log", body, session, "log", action=csv_link)
 
     def _log_csv(self, session):
         _, _, lines = self._log_lines()
@@ -3761,98 +4908,179 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     # -- Network & HTTPS --------------------------------------------------------------
     def _helper_form(self, session, action, inner, button, confirm="",
-                     danger=False):
+                     danger=False, main=False):
         return self._post_form(session, "/admin/helper",
                                self._hidden("action", action) + inner +
-                               self._password_field(), button, confirm, danger)
+                               self._password_field(), button, confirm, danger,
+                               main=main)
 
     def _network(self, session):
         state, sync = self.state, self.state.sync
-        allow = [a for a in state.setting("ALLOW_FROM").split(",") if a.strip()]
-        body = '<div class="card"><h2>Ports</h2><dl>'
-        body += (f"<dt>Sync port</dt><dd>{_e(sync.server_address[1])}</dd>"
-                 f"<dt>Admin page port</dt><dd>{_e(state.port)}</dd>"
-                 "<dt>Admin page answers on</dt><dd>" +
-                 _e(", ".join(str(n) for n in state.networks)) +
-                 " <span class=muted>(admin_networks; change it on the server "
-                 "with secretspace-setup admin networks)</span></dd></dl>")
-        body += self._helper_form(
-            session, "set-port", self._hidden("arg1", "sync") +
-            '<input name="arg2" required inputmode="numeric" size="7" '
-            'placeholder="1024-65535" aria-label="New sync port">',
-            "Change the sync port",
-            confirm="Change the sync port? Every device must then use the new "
-                    "address in Settings -> Sync.")
-        body += self._helper_form(
-            session, "set-port", self._hidden("arg1", "admin") +
-            '<input name="arg2" required inputmode="numeric" size="7" '
-            'placeholder="443, 0 = off" aria-label="New admin page port">',
-            "Change the admin page port",
-            confirm="Change the admin page's port? This page then moves "
-                    "there (0 turns it off).")
-        body += '</div><div class="card"><h2>Firewall: also let in</h2>'
-        if allow:
-            for source in allow:
-                body += self._helper_form(
-                    session, "firewall-remove",
-                    f"<code>{_e(source.strip())}</code>" +
-                    self._hidden("arg1", source.strip()), "Remove",
-                    danger=True, confirm=f"Stop letting {source.strip()} in?")
-        else:
-            body += ("<p class=muted>Only the networks the server is on (no "
-                     "extra addresses).</p>")
-        body += self._helper_form(
-            session, "firewall-allow",
-            '<input name="arg1" required size="18" placeholder="192.168.0.1 or '
-            '10.20.0.0/24" aria-label="Address or network to let in">',
-            "Let in")
+        allow = [a.strip() for a in state.setting("ALLOW_FROM").split(",")
+                 if a.strip()]
+        ports = (
+            '<section class="card hold"><h2>Ports</h2><div class="inset">'
+            f"<div><span>Sync (apps)</span><strong>"
+            f"{_e(sync.server_address[1])}</strong></div>"
+            f"<div><span>Admin page</span><strong>{_e(state.port)}</strong>"
+            '</div></div><p class="muted">The admin page answers on ' +
+            _e(", ".join(str(n) for n in state.networks)) +
+            ' (admin_networks).</p><div class="acts">' +
+            _toggle("Change a port…") + _toggle("Allowed networks…", 2) +
+            "</div>" +
+            _panel("<p>A new sync port: every device must then use the new "
+                   "address in Settings → Sync. A new admin page port moves "
+                   "this page there (0 turns it off). Both ask for your "
+                   "password.</p>" +
+                   self._helper_form(
+                       session, "set-port", self._hidden("arg1", "sync") +
+                       '<input name="arg2" required inputmode="numeric" '
+                       'size="7" placeholder="1024-65535" '
+                       'aria-label="New sync port">',
+                       "Change the sync port",
+                       confirm="Change the sync port? Every device must then "
+                               "use the new address in Settings -> Sync.") +
+                   self._helper_form(
+                       session, "set-port", self._hidden("arg1", "admin") +
+                       '<input name="arg2" required inputmode="numeric" '
+                       'size="7" placeholder="443, 0 = off" '
+                       'aria-label="New admin page port">',
+                       "Change the admin page port",
+                       confirm="Change the admin page's port? This page then "
+                               "moves there (0 turns it off)."),
+                   cancel="/admin/network") +
+            _panel("<p>Who may open this page: up to "
+                   f"{ADMIN_NETWORKS_MAX} networks, separated by commas. Your "
+                   f"address, <b>{_e(self.address)}</b>, must be in one of "
+                   "them. Saving restarts the server: log in again in a "
+                   "minute. Asks for your password.</p>" +
+                   self._post_form(
+                       session, "/admin/network/admin-networks",
+                       '<input class="wide" name="networks" required '
+                       'autocomplete="off" spellcheck="false" value="' +
+                       _e(", ".join(str(n) for n in state.networks)) +
+                       '" aria-label="Allowed networks, separated by commas">'
+                       + self._password_field(), "Save networks",
+                       confirm="Save the allowed networks? The server "
+                               "restarts; log in again in a minute.",
+                       klass="row wide"),
+                   2, cancel="/admin/network") + "</section>")
         cert = getattr(sync, "tls_cert", None)
         facts = certificate_facts(cert) if cert else {}
-        body += '</div><div class="card"><h2>HTTPS certificate</h2>'
         if cert:
-            body += (f"<dl><dt>File</dt><dd><code>{_e(cert)}</code></dd>"
-                     f"<dt>Expires</dt><dd>{_e(facts.get('expires', '?'))}</dd>"
-                     f"<dt>SHA-256</dt><dd><code>{_e(facts.get('sha256', '?'))}"
-                     "</code></dd></dl>")
+            left = facts.get("expires_at")
+            if left is None:
+                look, said = "", "expiry not known"
+            else:
+                left -= time.time()
+                # Red from 30 days before it runs out, as on Status.
+                look = "good" if left > 30 * 86400 else "bad"
+                said = ("Expired" if left <= 0 else
+                        f"{'Valid' if look == 'good' else 'Expires soon'} · "
+                        f"{_time_left(left)} left")
+            expires = facts.get("expires", "?")
+            at = _parse_at(expires)
+            shown = (f"{at.day} {_MONTHS[at.month - 1]} {at.year}, "
+                     f"{at.strftime('%H:%M')} UTC" if at else expires)
+            state_html = (f'<strong class="{look}">{_e(said)}</strong>'
+                          if look else f'<span class="muted">{_e(said)}</span>')
+            facts_html = (
+                f'<div class="kv"><span>Expires</span><div>'
+                f'<time datetime="{_e(expires)}" title="{_e(expires)}">'
+                f"{_e(shown)}</time></div></div>"
+                '<div class="kv"><span>SHA-256 (devices pin this)</span><div>'
+                f'<code>{_e(facts.get("sha256", "?"))}</code></div></div>'
+                '<div class="kv"><span>File</span><div><code>'
+                f"{_e(cert)}</code></div></div>")
         else:
-            body += "<p class=bad>HTTPS is off.</p>"
-        body += ("<p class=warn>A new certificate replaces this one: every "
-                 "device must then be given the new certificate file (Settings "
-                 "-> Sync), or it stops syncing. This page also shows a new "
-                 "certificate warning.</p>")
-        body += self._helper_form(
-            session, "tls-new",
-            '<input name="arg1" size="18" placeholder="also for (optional)" '
-            'aria-label="Also for this address or host name">',
-            "Make a new certificate", danger=True,
-            confirm="Make a new certificate? Every device then needs the new "
-                    "certificate file.")
-        body += "</div>"
+            state_html = '<strong class="bad">HTTPS is off</strong>'
+            facts_html = '<p class="bad">HTTPS is off.</p>'
+        certificate = (
+            '<section class="card hold"><div class="cardhead">'
+            f"<h2>HTTPS certificate</h2>{state_html}</div>{facts_html}"
+            '<div class="acts">' +
+            _toggle("Make a new certificate…", red=True) + "</div>" +
+            _panel("<p class=warn>A new certificate replaces this one: every "
+                   "device must then be given the new certificate file "
+                   "(Settings → Sync), or it stops syncing. This page also "
+                   "shows a new certificate warning.</p>" +
+                   self._helper_form(
+                       session, "tls-new",
+                       '<input name="arg1" size="18" placeholder="also for '
+                       '(optional)" aria-label="Also for this address or '
+                       'host name">', "Make a new certificate", danger=True,
+                       confirm="Make a new certificate? Every device then "
+                               "needs the new certificate file."),
+                   cancel="/admin/network") + "</section>")
+        chips = ""
+        for source in allow:
+            chips += (
+                f'<details class="src"><summary aria-label="Remove '
+                f'{_e(source)}…">{_e(source)}<i aria-hidden="true">×</i>'
+                '</summary><div class="panel">'
+                f"<p>Stop letting <b>{_e(source)}</b> in? Type your password "
+                "to confirm.</p>" +
+                self._helper_form(session, "firewall-remove",
+                                  self._hidden("arg1", source), "Remove",
+                                  danger=True,
+                                  confirm=f"Stop letting {source} in?") +
+                '<a class="btn plain" href="/admin/network" data-close>'
+                "Cancel</a></div></details>")
+        if not chips:
+            chips = ('<p class="muted">Only the networks the server is on (no '
+                     "extra addresses).</p>")
+        firewall = (
+            '<section class="card"><h2>Who can reach the server</h2>'
+            '<p class="sub lead">Firewall sources let in besides the networks '
+            "the server is on, for sync and this page. Everything else is "
+            f'refused.</p><div class="chips">{chips}</div>' +
+            self._helper_form(
+                session, "firewall-allow",
+                '<input name="arg1" required size="18" placeholder="e.g. '
+                '10.20.0.0/24" aria-label="Address or network to allow">',
+                "Allow", main=True) + "</section>")
+        body = f'<div class="pair">{ports}{certificate}</div>{firewall}'
         return self._page("Network & HTTPS", body, session, "network")
 
     # -- Backups ----------------------------------------------------------------------
+    #: A database, for a backup in the list (the mockup's icon).
+    DATABASE = ('<svg width="18" height="18" viewBox="0 0 24 24" fill="none" '
+                'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+                'aria-hidden="true" focusable="false"><ellipse cx="12" cy="5" '
+                'rx="8" ry="3"></ellipse><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 '
+                '8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"></path></svg>')
+
     def _backups(self, session):
         state = self.state
+        backups = list_backups(state.backup_dir)
         rows = ""
-        for b in list_backups(state.backup_dir):
-            rows += (f"<tr><td><code>{_e(b['name'])}</code></td><td>{_e(b['at'])}"
-                     f"</td><td>{_e(_size(b['bytes']))}</td><td>" +
+        for b in backups:
+            rows += (f'<div class="item"><span class="ico">{self.DATABASE}</span>'
+                     f'<div class="info"><strong>{_time(b["at"], _stamp)}'
+                     f'</strong><code>{_e(b["name"])}</code></div>'
+                     f'<span class="size">{_e(_size(b["bytes"]))}</span>' +
                      self._post_form(session, "/admin/backups/delete",
                                      self._hidden("name", b["name"]), "Delete",
-                                     danger=True,
-                                     confirm=f"Delete {b['name']}?") +
-                     "</td></tr>")
-        body = (f'<p class=muted>In <code>{_e(state.backup_dir)}</code> on the '
-                "server, readable by the server's own account only. A backup "
-                "holds the vaults as the server has them, encrypted.</p>"
-                '<div class="card">' +
-                self._post_form(session, "/admin/backups/make", "",
-                                "Make a backup now") +
-                '</div><div class="card scroll"><table><tr><th>Backup</th>'
-                "<th>Made</th><th>Size</th><th></th></tr>"
-                f"{rows or '<tr><td colspan=4 class=muted>No backups yet.</td></tr>'}"
-                "</table></div>")
-        return self._page("Backups", body, session, "backups")
+                                     confirm=f"Delete {b['name']}?",
+                                     klass="act", red=True) + "</div>")
+        if not rows:
+            rows = '<p class="muted">No backups yet.</p>'
+
+        def tile(label, value):
+            return (f'<div class="tile"><span>{_e(label)}</span>'
+                    f"<strong>{value}</strong></div>")
+        last = _time(backups[0]["at"], _stamp) if backups else "None yet"
+        body = ('<div class="tiles three">' + tile("Last backup", last) +
+                tile("Backups kept", _e(len(backups))) +
+                tile("Space used", _e(_size(sum(b["bytes"] for b in backups))))
+                + f'</div><div class="list pad">{rows}</div>'
+                f'<p class="foot">Backups are copies of the store in '
+                f"<code>{_e(state.backup_dir)}</code> on the server, readable "
+                "by the server's own account only. Vault contents stay "
+                "encrypted in them.</p>")
+        make = self._post_form(session, "/admin/backups/make", "",
+                               "Make a backup now", main=True, klass="act")
+        return self._page("Backups", body, session, "backups", action=make)
 
     def _post_make_backup(self, session, form, path):
         try:
@@ -4071,8 +5299,20 @@ class SyncServer(ThreadingHTTPServer):
         self.started_at = utc_now()
         self.started = time.time()
         self.recent_log = collections.deque(maxlen=RECENT_LOG_LINES)
+        # Connections open now (MAX_KEEPALIVE_CONNECTIONS).
+        self.open_connections = 0
+        self._open_lock = threading.Lock()
 
     def finish_request(self, request, client_address):
+        with self._open_lock:
+            self.open_connections += 1
+        try:
+            self._finish_request(request, client_address)
+        finally:
+            with self._open_lock:
+                self.open_connections -= 1
+
+    def _finish_request(self, request, client_address):
         if self.ssl_context is not None:
             request.settimeout(TLS_HANDSHAKE_SECONDS)
             try:
@@ -4147,6 +5387,7 @@ def certificate_facts(path: str) -> dict:
         expires = ssl.cert_time_to_seconds(decoded["notAfter"])
         facts["expires"] = datetime.fromtimestamp(
             expires, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        facts["expires_at"] = expires
     except Exception:
         pass
     return facts

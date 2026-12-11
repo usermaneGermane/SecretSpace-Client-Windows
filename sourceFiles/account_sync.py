@@ -25,6 +25,7 @@ these on a worker thread.
 """
 
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -138,6 +139,11 @@ class AccountServer(SyncClient):
         # asks the server once per vault. Gone with the session; any change
         # to a vault's members or key drops that vault's.
         self._members = {}
+        # What /v2/me said about each vault in this session (listed): a sync
+        # asks /v2/me once, and a vault whose revision there is the one this
+        # device last agreed with is not downloaded again (AccountSync).
+        # Gone with the session; anything sent about a vault drops its entry.
+        self._listed = {}
 
     #: Calls that are not made with the session (or that end it): a 401 on
     #: them is an answer, not an expired login.
@@ -150,6 +156,9 @@ class AccountServer(SyncClient):
             vault_id = path.split("/")[3]
             if not (method == "PUT" and path == f"/v2/vaults/{vault_id}"):
                 self._members.pop(vault_id, None)
+            # Its revision, key or members as /v2/me listed them may be
+            # stale now: the next sync of it downloads.
+            self._listed.pop(vault_id, None)
         try:
             return super()._request(method, path, body, headers)
         except LoginFailed:
@@ -344,18 +353,36 @@ class AccountServer(SyncClient):
             "login_key": base64.b64encode(login_key).decode("ascii")})
         self.token = reply["session"]
         self._members = {}
+        self._listed = {}
 
     def logout(self) -> None:
-        if self.token:
-            try:
-                self._request("POST", "/v2/logout", body={})
-            except SyncError:
-                pass
-            self.token = ""
-        self._members = {}
+        """End the session and close the connection (5.1.4: one connection
+        carries a whole sync)."""
+        try:
+            if self.token:
+                try:
+                    self._request("POST", "/v2/logout", body={})
+                except SyncError:
+                    pass
+                self.token = ""
+        finally:
+            self._members = {}
+            self._listed = {}
+            self.close()
 
     def me(self) -> dict:
-        return self._request("GET", "/v2/me")
+        reply = self._request("GET", "/v2/me")
+        try:
+            self._listed = {str(v["id"]): dict(v) for v in reply.get("vaults")
+                            or [] if isinstance(v, dict) and v.get("id")}
+        except (TypeError, ValueError, AttributeError):
+            self._listed = {}
+        return reply
+
+    def listed(self, vault_id: str):
+        """The vault as /v2/me listed it in this session, or None (not
+        asked, or something about it was sent since)."""
+        return self._listed.get(vault_id)
 
     def put_keyset(self, login_key: bytes, sealed_keyset: str) -> None:
         self._request("PUT", "/v2/me/keyset", body={
@@ -682,7 +709,10 @@ def server_features(account: accounts.Account) -> list:
     now, without logging in; kept on the account for Settings, with the
     admin page's port."""
     server = server_for(account)
-    server._heard(server.health())
+    try:
+        server._heard(server.health())
+    finally:
+        server.close()
     account.server_features = list(server._features)
     account.server_admin_port = server.admin_port
     return account.server_features
@@ -847,6 +877,8 @@ class AccountSync:
         # the vault itself is in the current format (the personal vault of
         # a converted account): it is uploaded again as it is here.
         self._reformat = False
+        # Set by prepare() when the vault was in step and not downloaded.
+        self.skipped = False
 
     def prepare(self, local_vault: dict):
         # A server handed in is the sync's logged-in session: used as it is
@@ -855,29 +887,99 @@ class AccountSync:
         # and a session left open on the server for each.
         if self.server is None:
             self.server = logged_in(self.account)
+        self.skipped = False
+        unchanged = self._unchanged(local_vault)
+        if unchanged is not None:
+            # Nothing moved on either side since the last sync: the server
+            # holds the base, so the merge runs against the base instead of
+            # a download of the same thing. Only when that leaves nothing to
+            # do is the download skipped; otherwise it runs as always.
+            revision, base = unchanged
+            self._reformat = False
+            self._merge(local_vault, revision, copy.deepcopy(base), base)
+            if not self.has_work():
+                self.skipped = True
+                return self.result
         stored = self.server.get_vault(self.file.hex)
-        self.revision = stored["revision"]
-        self._fingerprint = sync_client.SyncSession.fingerprint(local_vault)
         blob = stored["blob"]
-        self.first_push = blob is None
-        if blob is None:
-            remote = {"accounts": []}
-        else:
+        remote = None
+        self._reformat = False
+        if blob is not None:
             try:
                 remote = self.file.decrypt(blob)
             except (CryptoError, ValueError) as e:
                 raise SyncError(f"The vault on the server cannot be read: {e}") from e
             self._reformat = account_crypto.vault_header(blob)["format"] \
                 < self.file.fmt.number
+        return self._merge(local_vault, stored["revision"], remote,
+                           self.file.load_base() if blob is not None else None)
+
+    def _unchanged(self, local_vault: dict):
+        """
+        (revision, base) when this vault need not be downloaded: /v2/me (this
+        session's) lists it at the revision this device last agreed with
+        this same server, under the key generation held here, and the vault
+        here is exactly that agreed state (the base). Else None -- and the
+        vault is downloaded as before. A base rewritten by an account
+        conversion is never trusted for this: the server's copy may still
+        need uploading in the new format.
+        """
+        listed = getattr(self.server, "listed", None)
+        there = listed(self.file.hex) if listed is not None else None
+        if not there:
+            return None
+        try:
+            revision = int(there.get("revision"))
+            generation = int(there.get("key_generation", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        if self.file.hex == self.account.personal_id:
+            held, members = generation, None
+        else:
+            record = self.account.vault_record(self.file.hex)
+            held = int(record.get("key_generation", 0) or 0)
+            members = int(record.get("members", 1) or 1)
+        try:
+            if members is not None and \
+                    int(there.get("members", 1) or 1) != members:
+                return None
+        except (TypeError, ValueError):
+            return None
+        if revision <= 0 or generation != held \
+                or generation != self.file.generation:
+            return None
+        base = self.file.load_base()
+        origin = vault.base_origin(base)
+        if not origin or set(origin) != {"url", "revision"} \
+                or not origin.get("url") \
+                or not sync_client.same_server(origin["url"], self.server.url):
+            return None
+        try:
+            if int(origin["revision"]) != revision:
+                return None
+        except (TypeError, ValueError):
+            return None
+        agreed = {k: v for k, v in base.items() if k != vault.BASE_ORIGIN_KEY}
+        if json.dumps(agreed, sort_keys=True) != \
+                json.dumps(local_vault, sort_keys=True):
+            return None
+        return revision, agreed
+
+    def _merge(self, local_vault: dict, revision: int, remote, base):
+        """prepare() from the server's copy (``remote``, None when the
+        server has none) and the base loaded for it."""
+        blob_there = remote is not None
+        self.revision = revision
+        self._fingerprint = sync_client.SyncSession.fingerprint(local_vault)
+        self.first_push = not blob_there
+        if not blob_there:
+            remote = {"accounts": []}
         # The 2.x rules for the base (sync_client.SyncSession.prepare): none
         # when the server is empty, and none if it was agreed elsewhere.
         self.base_ignored = False
-        base = None
-        if blob is not None:
-            base = self.file.load_base()
-            if base is not None and not sync_client.base_matches(
-                    base, self.server.url, self.revision):
-                base, self.base_ignored = None, True
+        if blob_there and base is not None and not sync_client.base_matches(
+                base, self.server.url, self.revision):
+            base, self.base_ignored = None, True
         self.result = merge_vaults(base, local_vault, remote)
         # The change log is merged on its own: each side's lines, once.
         self._remote_log = changelog.lines_of(remote)
@@ -886,8 +988,8 @@ class AccountSync:
         merged = {l["id"] for l in changelog.merge(
             changelog.lines_of(local_vault), self._remote_log)}
         self._log_in = merged != here            # lines to take from the server
-        self._log_out = merged != there and blob is not None   # ... to give it
-        self._prepare_seals(local_vault, remote, blob is not None)
+        self._log_out = merged != there and blob_there   # ... to give it
+        self._prepare_seals(local_vault, remote, blob_there)
         if vault.too_new(remote) or vault.too_new(local_vault):
             # Only taken, as it is. With changes of this device's own it is
             # left alone: they stay here until SecretSpace is updated.
