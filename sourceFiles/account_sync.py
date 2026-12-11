@@ -130,6 +130,41 @@ class AccountServer(SyncClient):
         self.version = ""               # the server's, once check_api ran
         # The admin page's port from /health (0 = off), once it was asked.
         self.admin_port = None
+        # Set by logged_in(): logs this session in again. A call the server
+        # answers 401 (the session expired, or another device ended it) runs
+        # it once and is sent again, so a long sync does not fail half-way.
+        self.relogin = None
+        # Member lists asked for in this session (members_once): one sync
+        # asks the server once per vault. Gone with the session; any change
+        # to a vault's members or key drops that vault's.
+        self._members = {}
+
+    #: Calls that are not made with the session (or that end it): a 401 on
+    #: them is an answer, not an expired login.
+    _NO_RELOGIN = ("/v2/login", "/v2/logout", "/v2/prelogin/", "/v2/recovery")
+
+    def _request(self, method: str, path: str, body=None, headers=None) -> dict:
+        if method != "GET" and path.startswith("/v2/vaults/"):
+            # Whatever changes a vault's members or key makes a member list
+            # asked for before it stale (a new blob does not).
+            vault_id = path.split("/")[3]
+            if not (method == "PUT" and path == f"/v2/vaults/{vault_id}"):
+                self._members.pop(vault_id, None)
+        try:
+            return super()._request(method, path, body, headers)
+        except LoginFailed:
+            if (self.relogin is None or not self.token
+                    or path.startswith(self._NO_RELOGIN)
+                    or (method == "POST" and path == "/v2/accounts")):
+                raise
+        # The session is gone: log in once more, then send the call again.
+        # A second 401 is an answer.
+        relogin, self.relogin = self.relogin, None
+        try:
+            relogin()
+        finally:
+            self.relogin = relogin
+        return super()._request(method, path, body, headers)
 
     @staticmethod
     def _http_error(e) -> SyncError:
@@ -244,6 +279,15 @@ class AccountServer(SyncClient):
     def members(self, vault_id: str) -> dict:
         return self._request("GET", f"/v2/vaults/{vault_id}/members")
 
+    def members_once(self, vault_id: str) -> dict:
+        """members(), asked once per session: one sync's back-fill and its
+        upgrade check share it. Never kept past the session (logout), so
+        each sync -- and the membership check after every unlock -- asks
+        the server again."""
+        if vault_id not in self._members:
+            self._members[vault_id] = self.members(vault_id)
+        return self._members[vault_id]
+
     def put_member(self, vault_id: str, username: str, role: str,
                    wrapped_key: str = None, key_sig: str = None,
                    key_sig_pq: str = None) -> dict:
@@ -299,6 +343,7 @@ class AccountServer(SyncClient):
             "username": username,
             "login_key": base64.b64encode(login_key).decode("ascii")})
         self.token = reply["session"]
+        self._members = {}
 
     def logout(self) -> None:
         if self.token:
@@ -307,6 +352,7 @@ class AccountServer(SyncClient):
             except SyncError:
                 pass
             self.token = ""
+        self._members = {}
 
     def me(self) -> dict:
         return self._request("GET", "/v2/me")
@@ -547,7 +593,7 @@ def backfill_key_sig_pq(account: accounts.Account, server: "AccountServer",
         and int(there.get("key_generation", 0) or 0) == held)
     if int(there.get("members", 1) or 1) < 2:
         return sent                         # nobody else holds a copy
-    listing = server.members(vault_id)
+    listing = server.members_once(vault_id)
     if int(listing.get("key_generation", 0) or 0) != held:
         return sent                         # changed meantime: next sync
     for member in listing.get("members") or []:
@@ -617,13 +663,17 @@ def logged_in(account: accounts.Account, server: AccountServer = None) -> Accoun
     account.server_version = server.version
     account.server_features = list(server._features or [])
     account.server_admin_port = server.admin_port
-    try:
-        _login(server, account)
-    except LoginFailed:
-        raise LoginFailed(
-            "The server did not accept this account's login. If the master "
-            "password was changed on another device, use “Sign in from a "
-            "server” on the login screen with the new password.") from None
+
+    def log_in():
+        try:
+            _login(server, account)
+        except LoginFailed:
+            raise LoginFailed(
+                "The server did not accept this account's login. If the master "
+                "password was changed on another device, use “Sign in from a "
+                "server” on the login screen with the new password.") from None
+    log_in()
+    server.relogin = log_in
     return server
 
 
@@ -799,7 +849,12 @@ class AccountSync:
         self._reformat = False
 
     def prepare(self, local_vault: dict):
-        self.server = logged_in(self.account, self.server)
+        # A server handed in is the sync's logged-in session: used as it is
+        # (it logs in again by itself if the session expired). Logging in
+        # once per vault cost a health check, a login (the server's scrypt)
+        # and a session left open on the server for each.
+        if self.server is None:
+            self.server = logged_in(self.account)
         stored = self.server.get_vault(self.file.hex)
         self.revision = stored["revision"]
         self._fingerprint = sync_client.SyncSession.fingerprint(local_vault)
@@ -1407,7 +1462,7 @@ def pq_upgrade_due(account: accounts.Account, server: AccountServer,
             or not record.get("on_server") or record.get("gone_from_server") \
             or not account.pq_ready:
         return False
-    listing = server.members(vault_id)
+    listing = server.members_once(vault_id)
     listed = list(listing.get("members") or [])
     if not listed or not members_converted(listing):
         return False

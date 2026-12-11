@@ -455,6 +455,7 @@ def test_a_row_is_built_again_when_its_vault_becomes_shared():
     class Window:
         _row_label = gui.PasswordManagerGUI._row_label
         _row_mark = gui.PasswordManagerGUI._row_mark
+        _row_where = gui.PasswordManagerGUI._row_where
         _row_shared = gui.PasswordManagerGUI._row_shared
         vaults, vault_filter, _entry_vault = {"p": {}}, None, {"e": "p"}
         account = type("A", (), {"shared": False,

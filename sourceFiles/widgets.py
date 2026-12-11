@@ -543,12 +543,16 @@ def toast_pill(parent, message, kind="info", on_card=False, room=0):
 
 
 def entry_row(parent, site, subtitle, when, where="", selected=False,
-              on_click=None):
+              on_click=None, show_where=True):
     """
     One entry in the main window's list: its tile, the site in bold, the
     line under it, and on the right when it changed (and, with several
     vaults showing, which vault). The texts come ready to show; the caller
     grids the row. A click anywhere on it calls on_click().
+
+    ``row.where_label`` is the vault's name (None without ``where``); with
+    ``show_where`` False it is made but not shown, for the caller to show
+    later (pack(anchor="e")) instead of building the row again.
     """
     row = ctk.CTkFrame(parent, corner_radius=R.row,
                        fg_color=SELECTED if selected else CARD)
@@ -571,10 +575,13 @@ def entry_row(parent, site, subtitle, when, where="", selected=False,
     stamp = ctk.CTkLabel(side, text=when, font=F(T.caption), text_color=MUTED)
     stamp.pack(anchor="e")
     clickable = [row, tile, info, name, line, side, stamp]
+    row.where_label = None
     if where:
-        label = ctk.CTkLabel(side, text=where, font=F(T.caption, "bold"),
-                             text_color=MUTED, height=16)
-        label.pack(anchor="e")
+        label = row.where_label = ctk.CTkLabel(
+            side, text=where, font=F(T.caption, "bold"), text_color=MUTED,
+            height=16)
+        if show_where:
+            label.pack(anchor="e")
         clickable.append(label)
     if on_click:
         for w in clickable:

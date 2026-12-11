@@ -9,7 +9,7 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.1.2): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.1.3): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
 [server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page).
 It has everything
@@ -133,6 +133,28 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 5.1.3: faster
+
+The same app, with less waiting on an account with many entries (measured on
+464 entries in four vaults):
+
+- **Search, sort and the end of a sync** no longer repaint every row of the
+  list: only the rows whose selection changed are painted again.
+- **Saving an entry, or a sync that brought a change,** builds again only the
+  rows of entries that changed, not every row of the vault.
+- **Picking a vault** in the list on the left hides the rows of the others
+  instead of throwing them away, so going back to *All vaults* (or to a
+  vault already shown) is immediate.
+- **Opening an entry** no longer builds its earlier versions:
+  *Show history (N)* under *History* unfolds them.
+- **A sync logs in once.** It used to log in again for every vault (a
+  health check, a login and a session left open on the server each time);
+  now one session serves the whole sync and is logged out at its end. A
+  session that ends half-way (it expired, or another device ended it) is
+  logged in again once, and the sync carries on. A shared vault's member
+  list is asked for once per sync instead of twice; nothing of it is kept
+  from one sync to the next.
 
 ## New in 5.1: server admin moved to the server's web page
 
@@ -1082,7 +1104,7 @@ back from the other on the next sync.
 
 Every edit keeps the version it replaces. The **History** section of the
 selected entry lists its earlier versions, newest first, with the date and
-what changed:
+what changed (from 5.1.3 folded: *Show history (N)* unfolds them):
 
 - **Show** / **Copy** an earlier password — handy when a site still has the
   old one. Copies clear from the clipboard after 30 seconds, as usual.
