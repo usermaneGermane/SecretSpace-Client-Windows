@@ -122,6 +122,9 @@ def test_a_login_that_is_refused_again_is_not_tried_a_third_time(server, four,
             os.remove(os.path.join(server.store.root, "_v2", "sessions", name))
         owner.login_key = b"\1" * 32
         owner.old_login_key = None
+        # A change here, so the vault is downloaded (5.1.4: a vault in step
+        # on both sides is not) and the expired session is met there.
+        add_entry(owner, owner.personal_id, "changed meanwhile")
     with pytest.raises(account_sync.LoginFailed):
         full_sync(owner, between=expire_and_break)
     assert count(calls, "POST", "/v2/login") == 2

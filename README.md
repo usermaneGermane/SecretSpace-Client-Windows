@@ -134,7 +134,7 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
-## New in 5.1.4: the list is there at once
+## New in 5.1.4: the list is there at once, and a faster sync
 
 The list of entries no longer fills in chunk after chunk. It builds only the
 rows that fit on screen (about a dozen) and shows in them whatever entries
@@ -151,6 +151,19 @@ work as before.
   the selected row stays where it was on screen; an entry that moved (an
   edit puts it first in *Recently modified*) is followed. Picking another
   vault starts at the top.
+- **A faster sync.** A vault that changed neither here nor on the server
+  since the last sync is no longer downloaded: the server's list of vaults
+  (asked once per sync) says each one's revision, and when that is the
+  revision this device last agreed on and nothing changed here, the vault
+  is skipped. Anything else — a change on either side, a new key, other
+  members, a first sync — downloads it as before, with the same result.
+  And one connection now carries the whole sync, so the TLS handshake
+  happens once instead of once per request (with SecretSpace Server 5.1.7;
+  an older server still gets one connection per request, and works as
+  before). Measured on 464 entries in four vaults over a 40 ms round trip:
+  a sync with nothing to do went from 11 requests on 11 connections,
+  2 MB and 1.9 s to 7 requests on one connection, 70 KB and 0.7 s; a sync
+  of one edited entry from 2 MB and 2.1 s to 0.57 MB and 0.9 s.
 
 ## New in 5.1.3: faster
 

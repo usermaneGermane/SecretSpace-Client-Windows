@@ -1133,6 +1133,13 @@ def _rewrite_old_account(username: str, info: dict, keyset: dict, secret: bytes,
                         "nothing was converted. Open the account with "
                         "SecretSpace 3 and check its vaults.") from None
                 generation = account_crypto.vault_header(blob)["key_generation"]
+                origin = data.get(vault.BASE_ORIGIN_KEY) if suffix else None
+                if isinstance(origin, dict):
+                    # The server's copy is still in the old format: the next
+                    # sync must fetch it (and upload it again), never skip it
+                    # as unchanged (account_sync.AccountSync). Its own base
+                    # replaces this one.
+                    data[vault.BASE_ORIGIN_KEY] = dict(origin, converted=True)
                 target = _new_vault_path(username, vault_id) + suffix
                 _write_text(target, account_crypto.encrypt_vault(
                     key, raw_id, generation, data))

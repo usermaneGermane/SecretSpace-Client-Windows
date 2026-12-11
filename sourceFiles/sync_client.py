@@ -1,7 +1,8 @@
 """
 Talking to the sync server.
 
-Deliberately built on urllib from the standard library rather than requests:
+Deliberately built on the standard library (http.client, urllib) rather
+than requests:
 the app ships as a compiled bundle (Nuitka), and every dependency added here is
 another package the build has to find and another way for the exe to fail on
 a machine that cannot be debugged remotely. There is nothing here requests
@@ -13,10 +14,15 @@ never derived anywhere but locally, so a compromised server yields ciphertext
 and an offline attack on the master password, nothing more.
 """
 
+import io
 import json
 import re
+import select
 import ssl
 import hashlib
+import threading
+import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -237,7 +243,41 @@ def older(have: str, needed) -> bool:
         tuple(map(int, b.groups()))
 
 
+#: Errors of a connection the server (or the network) closed while it sat
+#: unused between two requests: worth one more try on a fresh connection.
+_STALE = (http.client.RemoteDisconnected, http.client.BadStatusLine,
+          http.client.IncompleteRead, ConnectionResetError,
+          ConnectionAbortedError, BrokenPipeError)
+
+#: Requests other than GET that may be sent again after a kept connection
+#: broke before any of the answer arrived: a login (at worst a second
+#: session, which expires on its own), a logout, and a vault upload --
+#: guarded by If-Match, so an upload that did arrive the first time is
+#: refused (409) the second time and the sync merges again, never stored
+#: twice. Anything else is never sent twice: its error is shown, as it
+#: always was.
+_RETRY_SAFE = re.compile(r"(POST /v2/log(in|out)|PUT /v2/vaults/[0-9a-f]+"
+                         r"|PUT /vault/[^/?]+)")
+
+#: A kept connection unused for longer than this is not trusted with the
+#: next request: it is closed and a new one opened (a 5.1.7 server ends an
+#: idle connection after 30 s).
+REUSE_IDLE_SECONDS = 20
+
+
 class SyncClient:
+    """
+    The server's address and the calls to it.
+
+    From 5.1.4 (performance batch 3) one connection carries every request of
+    a sync: one TCP connection and one TLS handshake instead of one each per
+    request. The TLS context is the same object as before -- the pinned
+    certificate file (or the system's) and the hostname check -- and it
+    checks every new connection, the first and any that replaces one. A
+    server that closes after each answer (HTTP/1.0, before 5.1.7) gets a new
+    connection per request, as before. ``close`` ends the connection.
+    """
+
     def __init__(self, url: str, token: str, ca_file: str = "",
                  timeout: int = DEFAULT_TIMEOUT):
         if not url:
@@ -256,15 +296,182 @@ class SyncClient:
             else:
                 self.context = ssl.create_default_context()
 
+        self._conn = None
+        self._last_used = 0.0
+        self._lock = threading.Lock()
+        #: How many connections this client opened (for tests and timing).
+        self.connections_opened = 0
+        parts = urllib.parse.urlsplit(self.url)
+        self._scheme = parts.scheme.lower()
+        self._prefix = parts.path.rstrip("/")
+        # A system or environment proxy, or anything but http(s): sent the
+        # way it always was, through urllib (which honours the proxy).
+        self._direct = self._scheme in ("http", "https") and bool(parts.hostname) \
+            and not self._proxied(self._scheme, parts.netloc)
+
+    @staticmethod
+    def _proxied(scheme: str, netloc: str) -> bool:
+        try:
+            proxies = urllib.request.getproxies()
+            return bool(proxies.get(scheme)) and \
+                not urllib.request.proxy_bypass(netloc)
+        except Exception:
+            return True                 # cannot tell: the old way
+
+    def _headers(self, body) -> dict:
+        headers = {"Authorization": f"Bearer {self.token}",
+                   CLIENT_HEADER: f"{version.PLATFORM}/{version.__version__}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        return headers
+
     def _request(self, method: str, path: str, body=None, headers=None) -> dict:
+        if not self._direct:
+            return self._request_urllib(method, path, body, headers)
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        sent = self._headers(body)
+        sent.update(headers or {})
+        with self._lock:
+            status, reason, reply_headers, raw = self._exchange(
+                method, self._prefix + path, data, sent)
+        if 300 <= status < 400:
+            # Never sent by a SecretSpace server: whatever stands in front
+            # of it is answered the way urllib always did (it follows).
+            return self._request_urllib(method, path, body, headers)
+        if status >= 400:
+            error = urllib.error.HTTPError(f"{self.url}{path}", status, reason,
+                                           reply_headers, io.BytesIO(raw))
+            raise self._http_error(error) from None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError as e:
+            raise SyncError(f"Unexpected reply from the server: {e}") from e
+
+    # -- the kept connection ---------------------------------------------------
+    def _new_connection(self):
+        parts = urllib.parse.urlsplit(self.url)
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(parts.hostname, parts.port,
+                                               timeout=self.timeout,
+                                               context=self.context)
+        return http.client.HTTPConnection(parts.hostname, parts.port,
+                                          timeout=self.timeout)
+
+    @staticmethod
+    def _dropped(sock) -> bool:
+        """Has the other end closed this idle connection? It is readable
+        with nothing asked: an end of file, or junk -- either way unusable.
+        Over TLS what arrives may also be the server's session tickets
+        (TLS 1.3), which leave the connection fine: those are read here."""
+        try:
+            if not select.select([sock], [], [], 0)[0]:
+                return False
+        except (OSError, ValueError):
+            return True
+        if not isinstance(sock, ssl.SSLSocket):
+            return True
+        timeout = sock.gettimeout()
+        try:
+            sock.setblocking(False)
+            sock.recv(1)                # data or the end: not for reuse
+            return True
+        except ssl.SSLWantReadError:
+            return False                # only TLS's own records: still good
+        except (OSError, ValueError):
+            return True
+        finally:
+            try:
+                sock.settimeout(timeout)
+            except OSError:
+                pass
+
+    def _open(self):
+        """The connection to send on, and whether it carried a request
+        before. A new one is connected here, so that failing to reach the
+        server reads as it always did."""
+        conn = self._conn
+        if conn is not None and conn.sock is not None and (
+                time.monotonic() - self._last_used > REUSE_IDLE_SECONDS
+                or self._dropped(conn.sock)):
+            conn.close()
+        if conn is None:
+            conn = self._conn = self._new_connection()
+        if conn.sock is not None:
+            return conn, True
+        try:
+            conn.connect()
+        except ssl.SSLError as e:
+            conn.close()
+            raise SyncError(
+                f"The server's certificate was rejected ({e}). If it "
+                f"is self-signed, point the CA file setting at it.") from e
+        except OSError as e:
+            conn.close()
+            raise ServerUnreachable(
+                f"Could not reach {self.url} ({e}). Check the address, "
+                f"and that this PC is on the server's network or VPN.") from e
+        self.connections_opened += 1
+        return conn, False
+
+    def _exchange(self, method, path, data, headers):
+        """(status, reason, headers, body) of one request. A kept connection
+        that turns out to be closed is replaced once, for a request that is
+        safe to send again (_RETRY_SAFE); a new connection never is."""
+        retry_ok = method == "GET" or bool(
+            _RETRY_SAFE.fullmatch(f"{method} {path.split('?')[0]}"))
+        for attempt in (1, 2):
+            conn, reused = self._open()
+            sent = answered = False
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                sent = True
+                response = conn.getresponse()
+                answered = True
+                raw = response.read()
+            except _STALE as e:
+                conn.close()
+                if reused and attempt == 1 and (
+                        method == "GET" or (retry_ok and not answered)):
+                    continue
+                raise self._broken(e, sent) from e
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                conn.close()
+                raise self._broken(e, sent) from e
+            self._last_used = time.monotonic()
+            if response.will_close:
+                conn.close()
+            return response.status, response.reason, response.headers, raw
+        raise AssertionError("unreachable")
+
+    def _broken(self, e, sent) -> SyncError:
+        """What a failed request says: as urllib had it, a failure while
+        sending is the network's (or the certificate's), one while reading
+        the answer is an unexpected reply."""
+        if not sent and isinstance(e, OSError):
+            if isinstance(e, ssl.SSLError):
+                return SyncError(
+                    f"The server's certificate was rejected ({e}). If it "
+                    f"is self-signed, point the CA file setting at it.")
+            return ServerUnreachable(
+                f"Could not reach {self.url} ({e}). Check the address, "
+                f"and that this PC is on the server's network or VPN.")
+        return SyncError(f"Unexpected reply from the server: {e}")
+
+    def close(self) -> None:
+        """End the kept connection (the next request opens a new one)."""
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    # -- the old way: one urllib connection per request ------------------------
+    def _request_urllib(self, method: str, path: str, body=None,
+                        headers=None) -> dict:
         request = urllib.request.Request(
             f"{self.url}{path}", method=method,
             data=json.dumps(body).encode("utf-8") if body is not None else None)
-        request.add_header("Authorization", f"Bearer {self.token}")
-        request.add_header(CLIENT_HEADER,
-                           f"{version.PLATFORM}/{version.__version__}")
-        if body is not None:
-            request.add_header("Content-Type", "application/json")
+        for key, value in self._headers(body).items():
+            request.add_header(key, value)
         for key, value in (headers or {}).items():
             request.add_header(key, value)
 
