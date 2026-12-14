@@ -90,6 +90,9 @@ Source: "..\build\installer\SecretSpace.dist\*"; DestDir: "{app}"; Flags: ignore
 Source: "..\build\installer\SecretSpace-CLI.dist\*"; DestDir: "{app}\cli"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "installed"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+; Browser autofill: the browsers' host manifests, beside the command line
+; that is the helper they start (their "path" is relative to them).
+Source: "browser\*.json"; DestDir: "{app}\cli"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\SecretSpace"; Filename: "{app}\SecretSpace.exe"
@@ -97,6 +100,14 @@ Name: "{autodesktop}\SecretSpace"; Filename: "{app}\SecretSpace.exe"; Tasks: des
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\cli"; Tasks: clipath; Check: NotOnPath
+; Browser autofill (browser_register.py): where each browser of this user
+; finds SecretSpace's helper. The app's Settings, Browser autofill,
+; Connect browsers writes the same keys. Removed with the program.
+Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\io.github.usermanegermane.secretspace"; ValueType: string; ValueName: ""; ValueData: "{app}\cli\io.github.usermanegermane.secretspace.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\io.github.usermanegermane.secretspace"; ValueType: string; ValueName: ""; ValueData: "{app}\cli\io.github.usermanegermane.secretspace.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\io.github.usermanegermane.secretspace"; ValueType: string; ValueName: ""; ValueData: "{app}\cli\io.github.usermanegermane.secretspace.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\io.github.usermanegermane.secretspace"; ValueType: string; ValueName: ""; ValueData: "{app}\cli\io.github.usermanegermane.secretspace.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\io.github.usermanegermane.secretspace"; ValueType: string; ValueName: ""; ValueData: "{app}\cli\io.github.usermanegermane.secretspace.firefox.json"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\SecretSpace.exe"; Description: "Start SecretSpace now"; Flags: nowait postinstall skipifsilent

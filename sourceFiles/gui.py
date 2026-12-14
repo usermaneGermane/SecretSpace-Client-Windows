@@ -22,6 +22,7 @@ import pyperclip
 
 import account_lock
 import ai_ui
+import browser_ui
 import accounts
 import appconfig
 import changelog
@@ -1000,6 +1001,9 @@ class PasswordManagerGUI:
 
     # Answers AI agents while the account is open (ai_ui).
     ai_guard = None
+    # Answers the browsers (browser_ui): made at the first unlock, kept
+    # while the app runs -- also locked, when a request asks to unlock.
+    browser_guard = None
 
     def _close_ai(self):
         guard, self.ai_guard = self.ai_guard, None
@@ -1191,6 +1195,9 @@ class PasswordManagerGUI:
         self._close_ai()
         self.ai_guard = ai_ui.Guard(self)
         self.ai_guard.refresh()
+        if self.browser_guard is None:
+            self.browser_guard = browser_ui.Guard(self)
+        self.browser_guard.opened()
         newer = [v for v in self.vaults if account.needs_newer_app(v)]
         if newer:
             self.toast("Read only here: “" + "”, “".join(
@@ -1973,6 +1980,8 @@ class PasswordManagerGUI:
         self._cancel_idle_timer()
         self._cancel_lockout_timer()
         self._close_ai()
+        if self.browser_guard is not None:
+            self.browser_guard.close()
         try:
             if self.master_password and self.current_user and self.vault is not None:
                 self._save()

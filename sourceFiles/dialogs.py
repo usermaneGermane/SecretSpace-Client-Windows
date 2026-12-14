@@ -23,6 +23,8 @@ import account_sync_ui
 import accounts
 import ai_access
 import ai_ui
+import browser_access
+import browser_ui
 import appconfig
 import importers
 import moves
@@ -1002,6 +1004,18 @@ def settings_dialog(app):
         "Configure…", lambda: (top.destroy(), ai_ui.settings_dialog(app)),
         width=150).pack()
 
+    # ---- browser autofill ----
+    if getattr(app, "browser_guard", None) is not None:
+        browsers = section(wrap, "Browser autofill")
+        app._ghost_button(
+            setting_row(browsers, "On" if browser_access.is_enabled(app.account)
+                        else "Off",
+                        "Fill logins in Chrome, Edge, Brave and Firefox from "
+                        "this app, when you click.", hint, first=True),
+            "Configure…",
+            lambda: (top.destroy(), browser_ui.settings_dialog(app)),
+            width=150).pack()
+
     # ---- archive ----
     arc = section(wrap, "Archive")
 
@@ -1223,6 +1237,8 @@ def _delete_user_flow(app, parent_top):
         except Exception as e:
             err.configure(text=str(e)); return
         top.destroy(); parent_top.destroy()
+        if getattr(app, "browser_guard", None) is not None:
+            app.browser_guard.forget(app.current_user)
         app.vault = app.master_password = app.current_user = None
         app.account = None
         app._close_ai()
