@@ -137,11 +137,10 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 ## New in 5.2.0: browser autofill
 
 The SecretSpace extension for **Chrome, Edge, Brave and Firefox** fills your
-logins from this app. There is no account in the browser and no server in
-between: the extension talks only to the SecretSpace app running on this PC
-(the browser's *native messaging*), and passwords never leave the PC.
-(This first part fills. Saving and updating a login from the browser come
-before 5.2.0 is released.)
+logins from this app, and offers to save a new login or a changed password.
+There is no account in the browser and no server in between: the extension
+talks only to the SecretSpace app running on this PC (the browser's *native
+messaging*), and passwords never leave the PC.
 
 **Connect it, once per browser:**
 
@@ -185,6 +184,31 @@ before 5.2.0 is released.)
   message after the pairing is encrypted between the extension and the app
   (X25519, AES-GCM) with a counter and a time against replay. The helper the
   browser starts (`secretspace-cli`) only hands messages on and reads none.
+
+**Saving and updating:**
+
+- **When you sign in** with a login SecretSpace does not have yet, or with
+  a new password (a sign-in with a known username, or a site's *change
+  password* form), the SecretSpace button in the toolbar gets a mark: **+**
+  to save, **↻** to update. Its window asks "*Save this login for …?*" or
+  "*Update the password of …?*". Never a prompt inside the page, and
+  nothing at all for a login SecretSpace just filled or already has.
+- **Nothing is stored until you say so twice:** the extension sends the
+  login to the app only when you press *Save* or *Update* in its window,
+  and the app then shows its own window: for a save the vault (only vaults
+  you may change; a vault shared with you for reading is never offered),
+  the name and the username, the password not shown; for an update which
+  of this site's entries gets the new password (the one with that username
+  is picked). Locked? It asks you to unlock first (your master password, or Windows Hello where it is on).
+- **The app's own save:** the entry is added or changed as when you edit
+  it in the app: the old password stays in the entry's history, the change
+  is in the vault's change log (who, when, which fields; never a value) and
+  goes to the server with the next sync. An entry of another site is never
+  updated. The log in *Settings → Browser autofill* notes each save and
+  update (never a value).
+- **Kept briefly:** what you typed stays only in the extension's memory
+  (not on disk, not visible to pages) for at most five minutes, or until
+  you answer or close the tab.
 - **The limit:** like any password manager, this is no wall against malware
   that already runs as you: it can read what the app or the browser shows.
 

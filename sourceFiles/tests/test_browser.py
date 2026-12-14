@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import accounts
 import browser_access
+import changelog
 import browser_host
 import browser_register
 import cli
@@ -168,7 +169,10 @@ def vaults(acc):
                       url="http://router.example")
     vault.add_account(theirs, "Bank (work)", "work-me", "work-pass",
                       url="login.bank.example")
-    return {acc.personal_id: mine, work.hex: theirs}
+    out = {acc.personal_id: mine, work.hex: theirs}
+    for vault_id, data in out.items():           # as the app has them on disk
+        acc.vault_file(vault_id).save(data)
+    return out
 
 
 class UI:
@@ -179,7 +183,9 @@ class UI:
         self.unlocked = True
         self.unlock_to = None                # who unlocks when asked
         self.pair_answers, self.passwords = [], []
+        self.save_answers, self.update_answers = [], []
         self.asked = []
+        self.writes = []
 
     def current(self):
         return (self.account, self.vaults) if self.unlocked else None
@@ -204,6 +210,30 @@ class UI:
 
     def changed(self):
         pass
+
+    def ask_save(self, browser, site, proposal):
+        self.asked.append(("save", browser, site, proposal))
+        answer = self.save_answers.pop(0)
+        return answer(proposal) if callable(answer) else answer
+
+    def ask_update(self, browser, site, entries, preferred):
+        self.asked.append(("update", browser, site, entries, preferred))
+        answer = self.update_answers.pop(0)
+        return answer(entries, preferred) if callable(answer) else answer
+
+    def write(self, vault_id):
+        """As the app's _save: the change log, then the file; never a vault
+        this account may only read."""
+        file = self.account.vault_file(vault_id)
+        if not self.account.can_write(vault_id):
+            return False
+        data = self.vaults[vault_id]
+        before = file.load() if file.has_file else {"accounts": []}
+        changelog.record(data, before, self.account.username,
+                         self.account.keyset, file.hex, file.fmt)
+        file.save(data)
+        self.writes.append(vault_id)
+        return True
 
 
 @pytest.fixture
@@ -803,3 +833,229 @@ def test_the_installer_registers_every_browser_the_app_does():
                 + browser_register.manifest_file_name(kind)
                 + '"; Flags: uninsdeletekey')
         assert line in script, browser
+
+
+# ---------------------------------------------------------------------------
+# Step 2: save and update
+# ---------------------------------------------------------------------------
+import hmac                                                    # noqa: E402
+
+NEW_PW = "brand-new pässword"
+
+
+def stored(acc, vault_id):
+    """The vault as it is on disk now."""
+    return acc.vault_file(vault_id).load()
+
+
+def entry_named(data, name):
+    return next(e for e in vault.active_accounts(data) if e["site"] == name)
+
+
+def test_known_gives_a_check_never_the_password(ext, ui, acc):
+    reply = ext.ask({"type": "known", "origin": SITE})
+    assert not reply["locked"]
+    text = json.dumps(reply, ensure_ascii=False)
+    for secret in (SECRET, "work-pass", OTP_SECRET):
+        assert secret not in text
+    bank = next(e for e in reply["entries"] if e["name"] == "Bank")
+    salt = browser_access.unb64(bank["salt"], 32)
+    assert hmac.new(salt, SECRET.encode(), "sha256").hexdigest() == bank["check"]
+    assert hmac.new(salt, b"other", "sha256").hexdigest() != bank["check"]
+    assert all(e["writable"] for e in reply["entries"])
+    assert ext.ask({"type": "known", "origin": "https://evil.test/"})["entries"] == []
+
+
+def test_known_never_asks_to_unlock(ext, ui):
+    ui.unlocked = False
+    assert ext.ask({"type": "known", "origin": SITE}) == \
+        {"ok": True, "locked": True, "entries": []}
+    assert not [a for a in ui.asked if a[0] == "unlock"]
+
+
+def test_save_and_update_need_a_pairing(gate):
+    e = Extension()
+    e.hello()
+    e.id, e.key = browser_access.pairing_id(e.public), os.urandom(32)
+    for kind in ("known", "save", "update"):
+        reply = e.ask({"type": kind, "origin": SITE, "password": NEW_PW})
+        assert reply["error"] == "not_paired"
+
+
+def test_nothing_is_stored_without_the_windows_save(ext, ui, acc, vaults):
+    before = {v: json.dumps(stored(acc, v), sort_keys=True) for v in vaults}
+    ui.save_answers = [None]
+    reply = ext.ask({"type": "save", "origin": SITE, "username": "new-me",
+                     "password": NEW_PW, "name": "bank.example"})
+    assert reply["error"] == "refused" and "cancelled" in reply["message"]
+    assert ui.writes == []
+    assert {v: json.dumps(stored(acc, v), sort_keys=True) for v in vaults} == \
+        before
+    assert browser_access.read_log(acc)[-1]["what"] == "save refused"
+
+
+def test_save_goes_into_the_chosen_vault_the_apps_way(ext, ui, acc, vaults):
+    work = next(v for v in vaults if v != acc.personal_id)
+
+    def choose(proposal):
+        assert proposal["name"] == "bank.example"          # as suggested
+        assert proposal["username"] == "new-me"
+        assert proposal["url"] == "https://bank.example"
+        assert [v for v, _ in proposal["vaults"]] == [acc.personal_id, work]
+        assert proposal["vault"] == acc.personal_id
+        assert NEW_PW not in json.dumps(proposal, ensure_ascii=False)
+        return {"vault": work, "name": "Bank new", "username": "new-me"}
+    ui.save_answers = [choose]
+    reply = ext.ask({"type": "save", "origin": SITE, "username": "new-me",
+                     "password": NEW_PW, "name": "bank.example"})
+    assert reply["ok"] and reply["name"] == "Bank new"
+    assert ui.writes == [work]
+    saved = entry_named(stored(acc, work), "Bank new")
+    assert (saved["username"], saved["password"], saved["url"]) == \
+        ("new-me", NEW_PW, "https://bank.example")
+    assert saved.get("updated_by") == "alice"
+    lines = changelog.lines_of(stored(acc, work))
+    assert lines[-1]["action"] == changelog.ADDED and lines[-1]["by"] == "alice"
+    assert NEW_PW not in json.dumps(lines, ensure_ascii=False)
+    log = browser_access.read_log(acc)[-1]
+    assert (log["what"], log["entry"], log["site"]) == \
+        ("saved", "Bank new", "https://bank.example")
+    assert NEW_PW not in json.dumps(browser_access.read_log(acc),
+                                    ensure_ascii=False)
+    # And it is offered there from now on.
+    names = [e["name"] for e in ext.ask({"type": "list",
+                                         "origin": SITE})["entries"]]
+    assert "Bank new" in names
+
+
+def test_save_on_http_keeps_http(ext, ui, acc):
+    ui.save_answers = [lambda p: {"vault": p["vault"], "name": "Router 2",
+                                  "username": "root"}]
+    assert ext.ask({"type": "save", "origin": "http://router.example/x",
+                    "username": "root", "password": NEW_PW})["ok"]
+    listed = ext.ask({"type": "list", "origin": "http://router.example/"})
+    assert "Router 2" in [e["name"] for e in listed["entries"]]
+
+
+def test_a_read_only_vault_is_neither_offered_nor_written(ext, ui, acc,
+                                                           vaults, monkeypatch):
+    work = next(v for v in vaults if v != acc.personal_id)
+    monkeypatch.setattr(acc, "can_write", lambda v: v != work)
+    seen = []
+
+    def choose(proposal):
+        seen.append([v for v, _ in proposal["vaults"]])
+        return {"vault": work, "name": "Sneaky", "username": "x"}
+    ui.save_answers = [choose]
+    reply = ext.ask({"type": "save", "origin": SITE, "password": NEW_PW})
+    assert reply["error"] == "refused" and "cannot be changed" in reply["message"]
+    assert seen == [[acc.personal_id]] and ui.writes == []
+    assert "Sneaky" not in [e["site"] for e in stored(acc, work)["accounts"]]
+    # Its entries are not offered for an update either.
+    ui.update_answers = [lambda entries, preferred: (
+        seen.append([e["name"] for e in entries]), preferred)[1]]
+    ext.ask({"type": "update", "origin": SITE, "username": "work-me",
+             "password": NEW_PW})
+    assert seen[-1] == ["Bank"]
+    assert entry_named(stored(acc, work), "Bank (work)")["password"] == \
+        "work-pass"
+
+
+def test_no_vault_to_write_asks_nothing(ext, ui, acc, monkeypatch):
+    monkeypatch.setattr(acc, "can_write", lambda v: False)
+    reply = ext.ask({"type": "save", "origin": SITE, "password": NEW_PW})
+    assert reply["error"] == "refused" and not [
+        a for a in ui.asked if a[0] == "save"]
+
+
+def test_update_offers_the_sites_entries_and_picks_by_username(
+        ext, ui, acc, vaults):
+    picked = []
+
+    def choose(entries, preferred):
+        picked.append(([e["name"] for e in entries], preferred))
+        return preferred
+    ui.update_answers = [choose]
+    reply = ext.ask({"type": "update", "origin": SITE, "username": "me",
+                     "password": NEW_PW})
+    assert reply["ok"] and reply["name"] == "Bank"
+    names, preferred = picked[0]
+    assert names == ["Bank", "Bank (work)"]                  # not Mail
+    assert preferred.endswith(eid(vaults, "Bank"))
+    bank = entry_named(stored(acc, acc.personal_id), "Bank")
+    assert bank["password"] == NEW_PW
+    assert bank["history"][-1]["password"] == SECRET          # kept, as an edit
+    line = changelog.lines_of(stored(acc, acc.personal_id))[-1]
+    assert line["action"] == changelog.EDITED and line["fields"] == ["password"]
+    assert NEW_PW not in json.dumps(line) and SECRET not in json.dumps(line)
+    assert browser_access.read_log(acc)[-1]["what"] == "password updated"
+
+
+def eid(vaults, site):
+    return next(a["id"] for d in vaults.values() for a in d["accounts"]
+                if a["site"] == site)
+
+
+def test_update_never_touches_another_sites_entry(ext, ui, acc, vaults):
+    mail = f"{acc.personal_id}:{eid(vaults, 'Mail')}"
+    # Asked by its ref: not offered, the site's own are.
+    ui.update_answers = [lambda entries, preferred: mail]
+    reply = ext.ask({"type": "update", "origin": SITE, "ref": mail,
+                     "password": NEW_PW})
+    assert reply["error"] == "refused"
+    assert not any(e["ref"] == mail for e in ui.asked[-1][3])
+    assert entry_named(stored(acc, acc.personal_id), "Mail")["password"] == \
+        "mail-pass"
+    # A site without entries of its own: nothing to update, no window.
+    asked = len(ui.asked)
+    reply = ext.ask({"type": "update", "origin": "https://evil.test/",
+                     "ref": mail, "password": NEW_PW})
+    assert reply["error"] == "refused" and len(ui.asked) == asked
+    assert ui.writes == []
+
+
+def test_update_cancelled_changes_nothing(ext, ui, acc):
+    ui.update_answers = [None]
+    reply = ext.ask({"type": "update", "origin": SITE, "username": "me",
+                     "password": NEW_PW})
+    assert reply["error"] == "refused" and ui.writes == []
+    assert entry_named(stored(acc, acc.personal_id), "Bank")["password"] == \
+        SECRET
+
+
+def test_an_archived_entry_is_not_updated(ext, ui, acc, vaults):
+    old = f"{acc.personal_id}:{eid(vaults, 'Bank old')}"
+    ui.update_answers = [lambda entries, preferred: old]
+    reply = ext.ask({"type": "update", "origin": SITE, "ref": old,
+                     "password": NEW_PW})
+    assert reply["error"] == "refused" and ui.writes == []
+
+
+def test_a_locked_app_asks_to_unlock_before_the_save_window(ext, ui, acc):
+    ui.unlocked, ui.save_answers = False, [None]
+    ext.ask({"type": "save", "origin": SITE, "password": NEW_PW})
+    assert [a[0] for a in ui.asked if a[0] != "pair"] == ["unlock"]
+    ui.unlock_to = acc
+    ext.ask({"type": "save", "origin": SITE, "password": NEW_PW})
+    assert [a[0] for a in ui.asked if a[0] != "pair"] == \
+        ["unlock", "unlock", "save"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"password": ""}, {"password": None}, {"password": 7},
+    {"password": "x" * 5000}, {"password": "a\0b"},
+    {"password": "p", "username": ["x"]}, {"password": "p", "name": "n" * 300},
+])
+def test_what_a_page_sends_is_checked(ext, ui, bad):
+    ui.save_answers = [lambda p: {"vault": p["vault"], "name": "x",
+                                  "username": ""}]
+    reply = ext.ask(dict({"type": "save", "origin": SITE}, **bad))
+    assert reply["error"] == "refused" and ui.writes == []
+    assert not [a for a in ui.asked if a[0] == "save"]
+
+
+def test_the_twins_are_shown_in_the_save_window(ext, ui):
+    ui.save_answers = [None]
+    ext.ask({"type": "save", "origin": SITE, "username": "me",
+             "password": NEW_PW})
+    assert ui.asked[-1][3]["twins"] == ["Bank"]

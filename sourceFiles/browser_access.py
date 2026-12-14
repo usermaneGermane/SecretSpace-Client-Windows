@@ -26,14 +26,28 @@ What a browser can ask:
 ``fill``      ONE entry's username and password, for that site (sealed);
 ``fill_otp``  ONE entry's current 2FA code: the app asks the master password
               EVERY time, Windows Hello does not count (sealed).
+``known``     what the extension needs to decide whether to offer to save
+              or update after a login: the site's entries with a one-time
+              check of their passwords (a random key and HMAC-SHA256 of the
+              password under it), never the password; nothing when locked,
+              and it never asks to unlock (sealed);
+``save``      a new login for the site, from a login form: the app shows
+              its own window (vault, name, username; the password hidden)
+              and stores it only on that window's Save (sealed);
+``update``    a new password for an entry of the site: the app's window
+              lets the user pick which of the site's entries; only on its
+              Update (sealed).
 
 The site is the address the browser gives for the frame (never the page's
 content) and is matched as site_match says. Archived and removed entries are
 never offered. A locked app asks to be unlocked first.
 
-Step 2 (save and update) adds its questions to ``Gate.ASKS``: ``save`` and
-``update`` will be answered by ``Gate._save`` / ``Gate._update`` with a
-window of the app that confirms; nothing is stored without it.
+A save or update goes the app's own way: the entry is added (vault.add_account)
+or changed (vault.update_entry, which keeps the old version as history) in the
+open vaults and written by the app's save (``ui.write``), which notes the
+change in the vault's change log (who, when, which fields; never a value) and
+never writes a vault this account may only read. Only vaults the account may
+change are offered, only entries that match the site are updated.
 
 Like the rest of the app, this is no wall against programs that already run
 as the same user.
@@ -351,10 +365,15 @@ class Gate:
     ``ask_pairing(browser, code)``            True: Allow
     ``ask_master_password(title, text)``      True: typed right
     ``changed()``                 the pairings or the log changed
+    ``ask_save(browser, site, proposal)``  the save window: None, or
+                                  {"vault", "name", "username"}
+    ``ask_update(browser, site, entries, preferred)``  the update window:
+                                  the ref picked, or None
+    ``write(vault_id)``           save that vault as the app saves (True: done)
     """
 
-    #: The sealed questions, and what answers them. Step 2 adds save/update.
-    ASKS = ("status", "list", "fill", "fill_otp")
+    #: The sealed questions.
+    ASKS = ("status", "list", "fill", "fill_otp", "known", "save", "update")
 
     def __init__(self, ui):
         self.ui = ui
@@ -544,8 +563,16 @@ class Gate:
         if kind == "fill":
             return self._fill(username, browser, origin, site,
                               inner.get("ref"))
-        return self._fill_otp(username, browser, origin, site,
-                              inner.get("ref"))
+        if kind == "fill_otp":
+            return self._fill_otp(username, browser, origin, site,
+                                  inner.get("ref"))
+        if kind == "known":
+            return self._known(username, origin)
+        login = check_login(inner)
+        if kind == "save":
+            return self._save(username, browser, origin, site, login)
+        return self._update(username, browser, origin, site, login,
+                            inner.get("ref"))
 
     def _with_user(self, work):
         """Only one request at a time may wait for the user."""
@@ -627,3 +654,161 @@ class Gate:
             self.ui.changed()
         except Exception:
             pass
+
+    # -- step 2: save and update ---------------------------------------------
+    def _known(self, username, origin) -> dict:
+        """Never asks to unlock: a login on a page is no reason to."""
+        if not self._is_open(username):
+            return {"ok": True, "locked": True, "entries": []}
+
+        def work():
+            account, vaults = self._account_now(username)
+            return {"ok": True, "locked": False,
+                    "entries": known_entries(account, vaults, origin)}
+        return self.ui.on_main(work, 10)
+
+    def _save(self, username, browser, origin, site, login) -> dict:
+        def ask():
+            self._account(username, f"{browser} wants to save a login for "
+                                    f"{site}")
+
+            def propose():
+                account, vaults = self._account_now(username)
+                writable = writable_vaults(account, vaults)
+                if not writable:
+                    raise Refused("There is no vault you may change.")
+                personal = account.personal_id
+                return {"name": login["name"] or site_name(origin),
+                        "username": login["username"],
+                        "url": site,
+                        "vaults": [(v, account.vault_file(v).name)
+                                   for v in writable],
+                        "vault": personal if personal in writable
+                        else writable[0],
+                        "twins": [e["name"] for e in known_entries(
+                            account, vaults, origin)
+                            if e["username"] == login["username"]]}
+            proposal = self.ui.on_main(propose, 10)
+            choice = self.ui.on_main(lambda: self.ui.ask_save(
+                browser, site, proposal), DECIDE_SECONDS * 10)
+            if not choice:
+                self._log(username, browser, site, proposal["name"],
+                          "save refused")
+                raise Refused("Not saved: it was cancelled in SecretSpace.")
+
+            def store():
+                account, vaults = self._account_now(username)
+                vault_id = choice.get("vault")
+                if vault_id not in writable_vaults(account, vaults):
+                    raise Refused("That vault cannot be changed here.")
+                name = label(choice.get("name"), 200).strip()
+                if not name:
+                    raise Refused("A name is needed.")
+                entry = vault.add_account(
+                    vaults[vault_id], name,
+                    label(choice.get("username"), 500).strip(),
+                    login["password"], url=site)
+                if not self.ui.write(vault_id):
+                    raise Refused("SecretSpace could not save it.")
+                self._log(username, browser, site, name, "saved")
+                return {"ok": True, "name": name,
+                        "ref": f"{vault_id}:{entry['id']}"}
+            return self.ui.on_main(store, 30)
+        return self._with_user(ask)
+
+    def _update(self, username, browser, origin, site, login, ref) -> dict:
+        def ask():
+            self._account(username, f"{browser} wants to update a password "
+                                    f"for {site}")
+
+            def offer():
+                account, vaults = self._account_now(username)
+                entries = [e for e in known_entries(account, vaults, origin)
+                           if e["writable"]]
+                if not entries:
+                    raise Refused("No login of yours for this site can be "
+                                  "updated here.")
+                refs = [e["ref"] for e in entries]
+                preferred = ref if ref in refs else next(
+                    (e["ref"] for e in entries
+                     if e["username"] == login["username"]), refs[0])
+                return [{k: e[k] for k in ("ref", "name", "username",
+                                           "vault")} for e in entries], \
+                    preferred
+            entries, preferred = self.ui.on_main(offer, 10)
+            picked = self.ui.on_main(lambda: self.ui.ask_update(
+                browser, site, entries, preferred), DECIDE_SECONDS * 10)
+            if not picked:
+                self._log(username, browser, site, "", "update refused")
+                raise Refused("Not updated: it was cancelled in SecretSpace.")
+
+            def store():
+                account, vaults = self._account_now(username)
+                entry = find_for_site(account, vaults, picked, origin)
+                vault_id = picked.split(":")[0]
+                if vault_id not in writable_vaults(account, vaults):
+                    raise Refused("That vault cannot be changed here.")
+                vault.update_entry(entry, password=login["password"])
+                if not self.ui.write(vault_id):
+                    raise Refused("SecretSpace could not save it.")
+                self._log(username, browser, site, entry.get("site", ""),
+                          "password updated")
+                return {"ok": True, "name": entry.get("site", ""),
+                        "ref": picked}
+            return self.ui.on_main(store, 30)
+        return self._with_user(ask)
+
+
+# ---------------------------------------------------------------------------
+# Step 2's helpers
+# ---------------------------------------------------------------------------
+#: How long a name, a username and a password from a page may be.
+LOGIN_CHARS = {"name": 200, "username": 500, "password": 4096}
+
+
+def check_login(inner: dict) -> dict:
+    """What a save or an update brings, as it must be, or Refused."""
+    out = {}
+    for field, most in LOGIN_CHARS.items():
+        value = inner.get(field, "")
+        if value is None:
+            value = ""
+        if not isinstance(value, str) or len(value) > most or "\0" in value:
+            raise Refused(f"The {field} cannot be saved.")
+        out[field] = value
+    out["username"] = out["username"].strip()
+    if not out["password"]:
+        raise Refused("There is no password to save.")
+    return out
+
+
+def writable_vaults(account, vaults: dict) -> list:
+    """The vaults this account may change, that are open here."""
+    return [v for v in account.vault_ids()
+            if v in vaults and account.can_write(v)]
+
+
+def known_entries(account, vaults: dict, origin: str) -> list:
+    """The site's live entries, each with a one-time check of its password:
+    {"ref", "name", "username", "vault", "writable", "salt", "check"}."""
+    import hmac
+    writable = set(writable_vaults(account, vaults))
+    out = []
+    for e in candidates(account, vaults, origin):
+        vault_id, entry_id = e["ref"].split(":")
+        entry = vault.find_entry(vaults.get(vault_id) or {"accounts": []},
+                                 entry_id)
+        salt = os.urandom(32)
+        out.append({"ref": e["ref"], "name": e["name"],
+                    "username": e["username"], "vault": e["vault"],
+                    "writable": vault_id in writable, "salt": b64(salt),
+                    "check": hmac.new(salt, str(entry.get("password", ""))
+                                      .encode("utf-8"), "sha256").hexdigest()})
+    return out
+
+
+def site_name(origin) -> str:
+    """A name for a new entry: the site's host without www."""
+    page = site_match.parse_origin(origin)
+    host = page[1] if page else ""
+    return host[4:] if host.startswith("www.") else host

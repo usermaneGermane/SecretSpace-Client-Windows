@@ -6,10 +6,17 @@ Questions come in on worker threads; widgets are touched only on the main
 one. The door opens when an account with browser autofill on is unlocked and
 stays open while the app runs, also locked: a browser's request then asks
 the user to unlock (master password, or Windows Hello where it is on). A 2FA
-code always asks the master password again.
+code always asks the master password again. A login the browser offers to
+save, or a new password to update, is stored only from the app's own window
+(save_window, update_window), through the app's own save.
+
+Each window is built by a ``build_*`` function into any container and
+reports through ``done``: the tests build them into a withdrawn root, so
+no window is shown.
 """
 
 import threading
+from types import SimpleNamespace
 
 import customtkinter as ctk
 
@@ -19,7 +26,8 @@ import local_door
 from history_ui import local_time
 from theme import T, SP, F, TEXT, MUTED, GREEN
 from widgets import (accent_button, dialog_shell, ghost_button, note,
-                     section, setting_row, small_button)
+                     option_menu, section, setting_row, small_button,
+                     error_label, field)
 
 #: Allow cannot be pressed at once: a click meant for something else, as the
 #: window appears, must not count.
@@ -139,6 +147,23 @@ class Guard:
         return dialogs.ask_master_password(self.app, title, text,
                                            action="Give the code")
 
+    def ask_save(self, browser, site, proposal):
+        self._to_front()
+        return save_window(self.app, browser, site, proposal)
+
+    def ask_update(self, browser, site, entries, preferred):
+        self._to_front()
+        return update_window(self.app, browser, site, entries, preferred)
+
+    def write(self, vault_id):
+        """The app's own save: the change log, history, read-only rules."""
+        saved = self.app._save()
+        try:
+            self.app.refresh_account_list()
+        except Exception:
+            pass
+        return bool(saved)
+
     def changed(self):
         """Settings, if open, shows the new pairings and log lines."""
         rebuild = self._settings
@@ -168,53 +193,171 @@ class Guard:
             pass
 
 
-def pairing_window(app, browser, code):
-    """
-    "<browser> wants to fill from SecretSpace - code NNNN": True for Allow.
-    Closing the window, or no answer in time, is a no.
-    """
-    top = app._modal("A browser asks", 520, 380)
+def run_window(app, title, width, height, build):
+    """A modal window of the app: ``build(top, done)`` fills it; closing it,
+    Escape or no answer is None. Returns what ``done`` was given."""
+    top = app._modal(title, width, height)
+    outcome = {}
+
+    def done(value):
+        if "value" in outcome:
+            return
+        outcome["value"] = value
+        if top.winfo_exists():
+            top.destroy()
+    build(top, done)
+    top.protocol("WM_DELETE_WINDOW", lambda: done(None))
+    top.bind("<Escape>", lambda e: done(None))
+    app.root.wait_window(top)
+    return outcome.get("value")
+
+
+def _countdown(top, buttons, seconds, done):
+    """No answer in time is a no."""
+    left = ctk.CTkLabel(buttons, text="", font=F(T.small), text_color=MUTED)
+    left.pack(side="right", padx=SP.m)
+
+    def tick(n):
+        if not top.winfo_exists():
+            return
+        if n <= 0:
+            return done(None)
+        left.configure(text=f"{n} s")
+        top.after(1000, lambda: tick(n - 1))
+    tick(seconds)
+    return left
+
+
+def build_pairing(top, browser, code, done):
+    """'<browser> wants to fill from SecretSpace' and the code. Allow
+    waits a moment before it can be pressed."""
     shell = dialog_shell(
         top, f"{printable(browser)} wants to fill from SecretSpace",
         "Allow only if you started this in the SecretSpace extension and it "
         "shows the same code.")
-    width = shell.text_width
-    outcome = {"yes": False}
     ctk.CTkLabel(shell.body, text=" ".join(code), font=F(T.heading * 2, "bold"),
                  text_color=TEXT).pack(pady=(SP.l, SP.s))
     note(shell.body, "The browser can then ask for the logins of the sites "
-         "you visit, each time you click the SecretSpace icon. 2FA codes "
-         "always ask your master password.", width, pady=(SP.s, 0))
-
-    def end(yes):
-        outcome["yes"] = yes
-        if top.winfo_exists():
-            top.destroy()
-
-    ghost_button(shell.buttons, "Refuse", lambda: end(False),
-                 width=120).pack(side="left")
-    allow = accent_button(shell.buttons, "Allow", lambda: end(True), width=150)
+         "you visit, each time you click the SecretSpace icon, and offer to "
+         "save new ones. 2FA codes always ask your master password.",
+         shell.text_width, pady=(SP.s, 0))
+    refuse = ghost_button(shell.buttons, "Refuse", lambda: done(False),
+                          width=120)
+    refuse.pack(side="left")
+    allow = accent_button(shell.buttons, "Allow", lambda: done(True), width=150)
     allow.pack(side="right")
     allow.configure(state="disabled")
     top.after(WAIT_MS, lambda: allow.winfo_exists()
               and allow.configure(state="normal"))
-    left = ctk.CTkLabel(shell.buttons, text="", font=F(T.small),
-                        text_color=MUTED)
-    left.pack(side="right", padx=SP.m)
+    _countdown(top, shell.buttons, browser_access.DECIDE_SECONDS,
+               lambda _: done(False))
+    return SimpleNamespace(allow=allow, refuse=refuse)
 
-    def tick(seconds):
-        if not top.winfo_exists():
+
+def pairing_window(app, browser, code):
+    """True for Allow; closing the window, or no answer in time, is a no."""
+    return bool(run_window(app, "A browser asks", 520, 380,
+                           lambda top, done: build_pairing(top, browser, code,
+                                                           done)))
+
+
+def build_save(top, browser, site, proposal, done):
+    """
+    Save a login the browser saw: which vault (only those the account may
+    change), the name, the username. The password is not shown, nor put
+    into any field here. ``done({"vault", "name", "username"})`` or
+    ``done(None)``.
+    """
+    shell = dialog_shell(
+        top, f"Save this login for {printable(site)}?",
+        f"{printable(browser)} saw you sign in. Nothing is saved unless you "
+        "press Save.", scroll=False)
+    width = shell.text_width
+    name = field(shell.body, "Name")
+    name.insert(0, proposal.get("name", ""))
+    user = field(shell.body, "Username")
+    user.insert(0, proposal.get("username", ""))
+    note(shell.body, "Password: •••••••• (as typed on the page; shown in "
+         "SecretSpace once saved)", width, pady=(SP.s, 0))
+    note(shell.body, "Web address: " + printable(site), width, pady=(SP.xs, 0))
+    if proposal.get("twins"):
+        note(shell.body, "You already have a login for this site with this "
+             "username: “" + "”, “".join(printable(t) for t in
+                                          proposal["twins"])
+             + "”. Save another one only if you mean to.", width,
+             color=TEXT, pady=(SP.s, 0))
+    err = error_label(shell.body, width)
+    names = {printable(n): v for v, n in proposal["vaults"]}
+    picked = {"vault": proposal["vault"]}
+    menu = None
+    if len(names) > 1:
+        menu = option_menu(shell.buttons, list(names),
+                           lambda label: picked.update(vault=names[label]),
+                           width=150)
+        menu.set(next(n for n, v in names.items() if v == proposal["vault"]))
+
+    def save():
+        if not name.get().strip():
+            err.configure(text="A name is needed.")
             return
-        if seconds <= 0:
-            return end(False)
-        left.configure(text=f"{seconds} s")
-        top.after(1000, lambda: tick(seconds - 1))
+        done({"vault": picked["vault"], "name": name.get().strip(),
+              "username": user.get().strip()})
+    cancel = ghost_button(shell.buttons, "Cancel", lambda: done(None),
+                          width=110)
+    cancel.pack(side="left")
+    button = accent_button(shell.buttons, "Save", save, width=120)
+    button.pack(side="right")
+    if menu is not None:
+        menu.pack(side="right", padx=(0, SP.m))
+    return SimpleNamespace(name=name, username=user, menu=menu, save=button,
+                           cancel=cancel, error=err, picked=picked,
+                           vaults=names)
 
-    tick(browser_access.DECIDE_SECONDS)
-    top.protocol("WM_DELETE_WINDOW", lambda: end(False))
-    top.bind("<Escape>", lambda e: end(False))
-    app.root.wait_window(top)
-    return outcome["yes"]
+
+def save_window(app, browser, site, proposal):
+    return run_window(app, "Save a login", 520, 520,
+                      lambda top, done: build_save(top, browser, site,
+                                                   proposal, done))
+
+
+def build_update(top, browser, site, entries, preferred, done):
+    """
+    Which of the site's entries gets the new password: only entries that
+    match the site, in vaults the account may change. ``done(ref)`` or
+    ``done(None)``.
+    """
+    shell = dialog_shell(
+        top, f"Update a password for {printable(site)}?",
+        f"{printable(browser)} saw a new password. The old one is kept in "
+        "the entry's history. Nothing changes unless you press Update.")
+    width = shell.text_width
+    choice = ctk.StringVar(value=preferred)
+    radios = {}
+    for e in entries:
+        text = printable(e["name"]) + (f" — {printable(e['username'])}"
+                                       if e["username"] else "") + \
+            f"  ·  {printable(e['vault'])}"
+        radio = ctk.CTkRadioButton(shell.body, text=text, variable=choice,
+                                   value=e["ref"], font=F(T.label),
+                                   text_color=TEXT, fg_color=GREEN)
+        radio.pack(anchor="w", pady=(SP.s, 0))
+        radios[e["ref"]] = radio
+    note(shell.body, "The new password: •••••••• (as typed on the page)",
+         width, pady=(SP.m, 0))
+    cancel = ghost_button(shell.buttons, "Cancel", lambda: done(None),
+                          width=110)
+    cancel.pack(side="left")
+    button = accent_button(shell.buttons, "Update",
+                           lambda: done(choice.get() or None), width=120)
+    button.pack(side="right")
+    return SimpleNamespace(radios=radios, choice=choice, update=button,
+                           cancel=cancel)
+
+
+def update_window(app, browser, site, entries, preferred):
+    return run_window(app, "Update a password", 520, 460,
+                      lambda top, done: build_update(top, browser, site,
+                                                     entries, preferred, done))
 
 
 def settings_dialog(app):
