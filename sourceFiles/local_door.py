@@ -23,6 +23,8 @@ import vault
 
 #: How long a program may take to say what it wants.
 ASK_SECONDS = 5
+#: How long closing waits for its own knock to get in.
+KNOCK_SECONDS = 3
 MESSAGE_BYTES = 64 * 1024
 NOT_UNDERSTOOD = "The question was not understood."
 
@@ -80,7 +82,9 @@ class Door:
         # Closing a listener does not wake an accept() that waits: knock.
         def knock():
             try:
-                Client(self.address, authkey=self._key).close()
+                connection = _connect(self.address, self._key, KNOCK_SECONDS)
+                if connection is not None:
+                    connection.close()
             except Exception:
                 pass
             try:
@@ -126,14 +130,53 @@ class Door:
             connection.close()
 
 
+def _connect(address: str, key: bytes, wait: float):
+    """``Client(address, authkey=key)`` that gives up after ``wait`` seconds.
+
+    Its handshake has no timeout of its own: a pipe that takes the connection
+    but never answers (a listener between its last accept() and its close())
+    would hold the caller forever. So it runs on a daemon thread; ``None``
+    when that is not done in time (a connection made later is closed),
+    otherwise the connection or what ``Client`` raised."""
+    lock = threading.Lock()
+    box = {}
+
+    def work():
+        try:
+            connection = Client(address, authkey=key)
+        except Exception as e:
+            with lock:
+                box["error"] = e
+            return
+        with lock:
+            if not box.get("gave_up"):
+                box["connection"] = connection
+                return
+        connection.close()
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(wait)
+    with lock:
+        if "connection" in box:
+            return box["connection"]
+        if "error" in box:
+            raise box["error"]
+        box["gave_up"] = True
+    return None
+
+
 def ask(session_path: str, request: dict, wait: float, closed_text: str,
         refused=Refused) -> dict:
     """Ask the open app. ``refused`` when it says no or is not there."""
     try:
         with open(session_path, encoding="utf-8") as f:
             found = json.load(f)
-        with Client(str(found["address"]),
-                    authkey=bytes.fromhex(found["key"])) as c:
+        connection = _connect(str(found["address"]),
+                              bytes.fromhex(found["key"]), wait)
+        if connection is None:
+            raise refused("SecretSpace did not answer.")
+        with connection as c:
             c.send_bytes(json.dumps(request).encode("utf-8"))
             if not c.poll(wait):
                 raise refused("SecretSpace did not answer.")
