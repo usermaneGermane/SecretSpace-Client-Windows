@@ -1,0 +1,43 @@
+{
+  "about": "Browser autofill's site matching. The first two lists are the cases of the Android app's MatchingTest.kt (Matching.kt, its site part): the PC must give the same results. 'pc_only' are what the PC adds: the page's scheme and IP addresses.",
+  "host_of": [
+    ["https://www.Bank.example/login?x=1", "bank.example"],
+    ["bank.example/login", "bank.example"],
+    ["https://10.10.10.3:59872", "10.10.10.3"],
+    ["", null],
+    ["   ", null],
+    [null, null],
+    ["HTTP://WWW.Example.COM.", "example.com"],
+    ["ftp://files.example", "files.example"],
+    ["https://my_host.example", null],
+    ["https://bad host.example", null],
+    ["https://user@login.example:8443/x", "login.example"],
+    ["www.", "www"]
+  ],
+  "matches": [
+    ["https://bank.example", "bank.example", true, "the same host"],
+    ["https://bank.example", "www.bank.example", true, "www. is ignored"],
+    ["https://bank.example", "login.bank.example", true, "a subdomain of the entry's"],
+    ["https://login.bank.example", "bank.example", true, "the entry's is a subdomain of the page's"],
+    ["https://bank.example", "bank.example.evil.test", false, "not a lookalike"],
+    ["https://bank.example", "notbank.example", false, "not a longer name"],
+    ["", "bank.example", false, "a site needs the web address"],
+    ["bank.example", "bank.example", true, "no scheme in the entry"]
+  ],
+  "pc_only": [
+    ["https://bank.example", "https://bank.example/login", true, "https page"],
+    ["bank.example", "https://www.bank.example:8443/", true, "port and www. ignored"],
+    ["https://bank.example", "http://bank.example/login", false, "http page, https entry"],
+    ["bank.example", "http://bank.example/", false, "http page, entry without a scheme"],
+    ["http://router.example", "http://router.example/", true, "http page, http entry"],
+    ["http://router.example", "https://router.example/", true, "https page, http entry"],
+    ["https://bank.example", "file:///C:/bank.example/index.html", false, "not a web page"],
+    ["https://bank.example", "chrome-extension://abc/bank.example", false, "not a web page"],
+    ["https://bank.example", "javascript:alert(1)", false, "not a web page"],
+    ["https://10.10.10.3:59872", "https://10.10.10.3/", true, "the same IP address"],
+    ["https://10.3", "https://10.10.10.3/", false, "an IP address is not a subdomain"],
+    ["https://10.10.10.3", "https://110.10.10.3/", false, "another IP address"],
+    ["https://bank.example", "https://bank.example@evil.test/", false, "user info is not the host"],
+    ["https://bank.example", "https://evil.test/?bank.example", false, "the query is not the host"]
+  ]
+}

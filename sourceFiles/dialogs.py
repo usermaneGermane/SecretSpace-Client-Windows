@@ -23,6 +23,8 @@ import account_sync_ui
 import accounts
 import ai_access
 import ai_ui
+import browser_access
+import browser_ui
 import appconfig
 import importers
 import moves
@@ -1002,6 +1004,18 @@ def settings_dialog(app):
         "Configure…", lambda: (top.destroy(), ai_ui.settings_dialog(app)),
         width=150).pack()
 
+    # ---- browser autofill ----
+    if getattr(app, "browser_guard", None) is not None:
+        browsers = section(wrap, "Browser autofill")
+        app._ghost_button(
+            setting_row(browsers, "On" if browser_access.is_enabled(app.account)
+                        else "Off",
+                        "Fill logins in Chrome, Edge, Brave and Firefox from "
+                        "this app, when you click.", hint, first=True),
+            "Configure…",
+            lambda: (top.destroy(), browser_ui.settings_dialog(app)),
+            width=150).pack()
+
     # ---- archive ----
     arc = section(wrap, "Archive")
 
@@ -1182,28 +1196,46 @@ def ask_master_password(app, title, subtitle, action="Continue"):
     dialog is closed.
     """
     top = app._modal(title, 460, 300)
-    shell = dialog_shell(top, title, subtitle)
-    pw = app._field(shell.body, "Master password", show="•")
-    err = error_label(shell.body, shell.text_width)
     outcome = {"ok": False}
 
+    def done(ok):
+        outcome["ok"] = ok
+        if top.winfo_exists():
+            top.destroy()
+
+    build_master_password(
+        top, title, subtitle, action,
+        lambda typed: password_matches(typed, app.master_password), done)
+    top.bind("<Escape>", lambda e: top.destroy())
+    app.root.wait_window(top)
+    return outcome["ok"]
+
+
+def build_master_password(top, title, subtitle, action, check, done):
+    """The master password window's content, in any container (the tests
+    build it into a withdrawn root): ``done(True)`` once ``check(typed)``
+    says it is right, ``done(False)`` for Cancel."""
+    from types import SimpleNamespace
+    from widgets import accent_button, field, ghost_button
+    shell = dialog_shell(top, title, subtitle)
+    pw = field(shell.body, "Master password", show="•")
+    err = error_label(shell.body, shell.text_width)
+
     def go():
-        if not password_matches(pw.get(), app.master_password):
+        if not check(pw.get()):
             pw.delete(0, "end")
             err.configure(text="Incorrect master password.")
             return
-        outcome["ok"] = True
-        top.destroy()
+        done(True)
 
-    app._ghost_button(shell.buttons, "Cancel", top.destroy,
-                      width=110).pack(side="left")
-    app._accent_button(shell.buttons, action, go,
-                       width=150).pack(side="right")
+    cancel = ghost_button(shell.buttons, "Cancel", lambda: done(False),
+                          width=110)
+    cancel.pack(side="left")
+    ok = accent_button(shell.buttons, action, go, width=150)
+    ok.pack(side="right")
     pw.bind("<Return>", lambda e: go())
-    top.bind("<Escape>", lambda e: top.destroy())
-    top.after(200, pw.focus)
-    app.root.wait_window(top)
-    return outcome["ok"]
+    top.after(200, lambda: pw.winfo_exists() and pw.focus())
+    return SimpleNamespace(password=pw, ok=ok, cancel=cancel, error=err)
 
 
 def _delete_user_flow(app, parent_top):
@@ -1223,6 +1255,8 @@ def _delete_user_flow(app, parent_top):
         except Exception as e:
             err.configure(text=str(e)); return
         top.destroy(); parent_top.destroy()
+        if getattr(app, "browser_guard", None) is not None:
+            app.browser_guard.forget(app.current_user)
         app.vault = app.master_password = app.current_user = None
         app.account = None
         app._close_ai()

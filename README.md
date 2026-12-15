@@ -9,9 +9,10 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.1.4): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.2.0): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
-[server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page).
+[server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page); in 5.2
+[browser autofill](#new-in-520-browser-autofill) (Chrome, Edge, Brave, Firefox).
 It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
@@ -133,6 +134,88 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 5.2.0: browser autofill
+
+The SecretSpace extension for **Chrome, Edge, Brave and Firefox** fills your
+logins from this app, and offers to save a new login or a changed password.
+There is no account in the browser and no server in between: the extension
+talks only to the SecretSpace app running on this PC (the browser's *native
+messaging*), and passwords never leave the PC.
+
+**Connect it, once per browser:**
+
+1. In the app: *Settings → Browser autofill → Configure…*, turn on *Let
+   browsers fill* (asks your master password) and press *Connect browsers*.
+   The installer already tells Chrome, Edge, Brave, Chromium and Firefox where SecretSpace's helper is (registry keys under HKEY_CURRENT_USER, removed again by the uninstaller); *Connect browsers* does the same for a copy that is not installed, or repairs it. Restart a browser that was open.
+2. Add the extension. Until it is in the browsers' stores, load it by hand
+   from the [SecretSpace-Browser releases](https://github.com/usermaneGermane/SecretSpace-Browser/releases/latest)
+   (or build it from that project with `python build.py`):
+   - Chrome, Edge, Brave: download `SecretSpace-Browser-<version>-chromium.zip`
+     and unzip it to a folder you keep, then chrome://extensions (Edge:
+     edge://extensions, Brave: brave://extensions) → *Developer mode* →
+     *Load unpacked* → that folder.
+   - Firefox: download `SecretSpace-Browser-<version>-firefox.zip`, then
+     about:debugging → *This Firefox* → *Load Temporary Add-on* → the zip
+     (gone when Firefox closes, until the extension is signed for Firefox),
+     then allow it on all websites in the add-on's permissions.
+3. Pair: press the SecretSpace button in the browser's toolbar, then *Pair*.
+   The app shows "*Chrome wants to fill from SecretSpace*" with a four-digit
+   code; press *Allow* only if the extension shows the same code. Each
+   browser profile pairs once; *Settings → Browser autofill* lists the
+   paired browsers, with *Remove*.
+
+**How it fills, and what it never does:**
+
+- **Only when you click**, never when a page loads: the SecretSpace icon in
+  a login field, then an entry of its list; or the toolbar button (or
+  Alt+Shift+L) and an entry there. A field you cannot see is never filled.
+- **The site comes from the browser** (the address of the tab, or of the
+  frame the form is in), not from anything the page says. An entry is
+  offered when its web address is the page's host, or one is a subdomain of
+  the other (`www.` ignored): the Android app's rules. An `http://` page
+  only gets an entry whose address is `http://`. A login form in a frame of
+  another site is matched by that frame's own address.
+- **Two steps:** the list has names and usernames only; the password of one
+  entry goes to the page when you pick it, and only for that site. Archived
+  entries are never offered.
+- **2FA codes:** in a 2FA field the icon offers the code; the app asks
+  your master password every time (Windows Hello does not count for codes).
+- **Locked?** The app comes to the front and asks you to unlock it
+  (your master password, or Windows Hello where it is on); the fill goes on then.
+- **Noted:** every fill is a line in an encrypted log on this device (site,
+  entry, browser, time; never a value), in *Settings → Browser autofill*.
+- **Paired, then sealed:** each browser profile has its own key pair; every
+  message after the pairing is encrypted between the extension and the app
+  (X25519, AES-GCM) with a counter and a time against replay. The helper the
+  browser starts (`secretspace-cli`) only hands messages on and reads none.
+
+**Saving and updating:**
+
+- **When you sign in** with a login SecretSpace does not have yet, or with
+  a new password (a sign-in with a known username, or a site's *change
+  password* form), the SecretSpace button in the toolbar gets a mark: **+**
+  to save, **↻** to update. Its window asks "*Save this login for …?*" or
+  "*Update the password of …?*". Never a prompt inside the page, and
+  nothing at all for a login SecretSpace just filled or already has.
+- **Nothing is stored until you say so twice:** the extension sends the
+  login to the app only when you press *Save* or *Update* in its window,
+  and the app then shows its own window: for a save the vault (only vaults
+  you may change; a vault shared with you for reading is never offered),
+  the name and the username, the password not shown; for an update which
+  of this site's entries gets the new password (the one with that username
+  is picked). Locked? It asks you to unlock first (your master password, or Windows Hello where it is on).
+- **The app's own save:** the entry is added or changed as when you edit
+  it in the app: the old password stays in the entry's history, the change
+  is in the vault's change log (who, when, which fields; never a value) and
+  goes to the server with the next sync. An entry of another site is never
+  updated. The log in *Settings → Browser autofill* notes each save and
+  update (never a value).
+- **Kept briefly:** what you typed stays only in the extension's memory
+  (not on disk, not visible to pages) for at most five minutes, or until
+  you answer or close the tab.
+- **The limit:** like any password manager, this is no wall against malware
+  that already runs as you: it can read what the app or the browser shows.
 
 ## New in 5.1.4: the list is there at once, and a faster sync
 
@@ -978,6 +1061,12 @@ SecretSpace-Client-Windows/
     │                    cli_clipboard.py: its clipboard)
     ├── mcp_server.py    AI agents: the MCP server (ai_access.py: what the app
     │                    answers and its log, ai_ui.py: its windows)
+    ├── browser_access.py  browser autofill: what the app answers, the pairing
+    │                    and the log (browser_ui.py: its windows,
+    │                    browser_host.py: the helper a browser starts,
+    │                    browser_register.py: Connect browsers,
+    │                    site_match.py: which entries a site gets)
+    ├── local_door.py    the local pipe the AI and browser doors share
     ├── hello.py         unlock again with Windows Hello (hello_ui.py: its
     │                    row in Settings)
     ├── account_lock.py  one program at a time in an account

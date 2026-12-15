@@ -27,6 +27,7 @@ import account_lock
 import account_sync
 import accounts
 import appconfig
+import browser_host
 import changelog
 import cli_agent
 import cli_clipboard
@@ -901,6 +902,9 @@ def build_parser():
 
 def main(argv=None, term=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if browser_host.launched_by_browser(argv):
+        # A browser started it as browser autofill's helper.
+        return browser_host.main(argv)
     if argv == [cli_agent.AGENT_ARGUMENT]:
         cli_agent.serve()
         return 0

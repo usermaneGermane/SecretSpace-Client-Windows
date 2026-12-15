@@ -44,6 +44,10 @@ REQUIRED_FILES = (
     os.path.join("installer", "SecretSpace.iss"),
     os.path.join("installer", "installed"),
     os.path.join("installer", "licence-notice.txt"),
+    os.path.join("installer", "browser",
+                 "io.github.usermanegermane.secretspace.json"),
+    os.path.join("installer", "browser",
+                 "io.github.usermanegermane.secretspace.firefox.json"),
     "LICENSE",
 ) + tuple(os.path.join("installer", f"wizard-{kind}-{percent}.bmp")
           for kind in ("large", "small") for percent in (100, 150, 200))
