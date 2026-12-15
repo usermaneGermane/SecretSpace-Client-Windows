@@ -9,9 +9,10 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.1.4): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.2.0): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
-[server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page).
+[server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page); in 5.2
+[browser autofill](#new-in-520-browser-autofill) (Chrome, Edge, Brave, Firefox).
 It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
@@ -148,12 +149,16 @@ messaging*), and passwords never leave the PC.
    browsers fill* (asks your master password) and press *Connect browsers*.
    The installer already tells Chrome, Edge, Brave, Chromium and Firefox where SecretSpace's helper is (registry keys under HKEY_CURRENT_USER, removed again by the uninstaller); *Connect browsers* does the same for a copy that is not installed, or repairs it. Restart a browser that was open.
 2. Add the extension. Until it is in the browsers' stores, load it by hand
-   from the SecretSpace-Browser project (its `python build.py` makes
-   `dist/`): Chrome, Edge, Brave:
-   chrome://extensions (Edge: edge://extensions, Brave: brave://extensions) → *Developer mode* → *Load unpacked* → `dist/chromium`.
-   Firefox: about:debugging → *This Firefox* → *Load Temporary Add-on* →
-   `dist/firefox/manifest.json` (gone when Firefox closes), then allow it on
-   all websites in the add-on's permissions.
+   from the [SecretSpace-Browser releases](https://github.com/usermaneGermane/SecretSpace-Browser/releases/latest)
+   (or build it from that project with `python build.py`):
+   - Chrome, Edge, Brave: download `SecretSpace-Browser-<version>-chromium.zip`
+     and unzip it to a folder you keep, then chrome://extensions (Edge:
+     edge://extensions, Brave: brave://extensions) → *Developer mode* →
+     *Load unpacked* → that folder.
+   - Firefox: download `SecretSpace-Browser-<version>-firefox.zip`, then
+     about:debugging → *This Firefox* → *Load Temporary Add-on* → the zip
+     (gone when Firefox closes, until the extension is signed for Firefox),
+     then allow it on all websites in the add-on's permissions.
 3. Pair: press the SecretSpace button in the browser's toolbar, then *Pair*.
    The app shows "*Chrome wants to fill from SecretSpace*" with a four-digit
    code; press *Allow* only if the extension shows the same code. Each
