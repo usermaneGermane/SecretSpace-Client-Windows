@@ -22,6 +22,7 @@ import vault
 gui = pytest.importorskip("gui", reason="needs tkinter (bundled with Python)")
 import entry_list  # noqa: E402
 import theme  # noqa: E402
+import widgets as widgets_module  # noqa: E402
 
 from test_account_sync import PW, cheap_argon2  # noqa: E402,F401
 
@@ -142,7 +143,7 @@ def check_rows_match(app):
         assert row.name.cget("text") == gui._clip(site_of(app, eid), 30)
         assert row.selected == (eid == app._selected_id)
         assert row.cget("fg_color") == (theme.SELECTED if row.selected
-                                        else theme.CARD)
+                                        else widgets_module.ROW_BG)
         y = int(row.place_info()["y"])
         assert y == index * slot_h + lst._slot_h[2] - lst.offset
     # ... and every place on screen has its row.
@@ -157,7 +158,7 @@ def count_changes(app):
     a row's change of colour passes on to its parts (bg_color) aside."""
     changed = []
     for row in rows(app):
-        for part in (row, row.tile, row.name, row.line, row.stamp,
+        for part in (row, row.dot, row.name, row.line, row.stamp,
                      row.where_label):
             real = part.configure
 
@@ -250,7 +251,7 @@ def test_the_wheel_scrolls_as_the_scrolled_frame_did(app):
     seq = "<MouseWheel>" if entry_list.WINDOWS else "<Button-4>"
     row = rows(app)[0]
     for part in (lst.view, lst.view._canvas, row._canvas, row.name._label,
-                 row.tile._canvas, row.where_label._label):
+                 row.dot._canvas, row.where_label._label):
         assert gui.tk.Misc.bind(part, seq), part
 
 
@@ -384,8 +385,7 @@ def test_a_save_changes_only_the_changed_row(app):
     assert refresh(app) == [] and rows(app) == before
     row = next(r for _, eid, r in on_screen(app) if eid == target["id"])
     assert row.name.cget("text") == "Personal 0 renamed"
-    assert {id(p) for p in changed} <= {id(row), id(row.tile), id(row.name),
-                                        id(row.stamp)}
+    assert {id(p) for p in changed} <= {id(row), id(row.name), id(row.stamp)}
     check_rows_match(app)
 
 
@@ -566,7 +566,8 @@ def test_a_theme_switch_recolours_the_kept_rows(app):
             ctk.set_appearance_mode(name)
             pump(app)
             for row in rows(app):
-                want = (theme.SELECTED if row.selected else theme.CARD)[n]
+                want = (theme.SELECTED if row.selected
+                        else widgets_module.ROW_BG)[n]
                 assert fill_of(row).lower() == want.lower()
                 assert row.name._label.cget("fg") .lower() == theme.TEXT[n].lower()
             # Rows that show other entries later are filled in that mode.

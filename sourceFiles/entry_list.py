@@ -9,9 +9,10 @@ each the entry that is now at its place (:func:`widgets.fill_entry_row`
 changes only what differs). The scrollbar is driven by the number of
 entries, so 2000 entries cost what 20 do.
 
-The rows look and behave as the rows of the scrolled frame before: the same
-widgets at the same places (a gap of ``SP.xs`` above and below each row),
-the same scroll steps for the mouse wheel, the same scrollbar.
+The rows behave as the rows of the scrolled frame before: the same scroll
+steps for the mouse wheel, the same scrollbar. Since 5.3.0 they are a dense
+list, edge to edge, a hairline under each (widgets.entry_row), with no gap
+between them.
 """
 
 import math
@@ -20,8 +21,8 @@ import tkinter as tk
 
 import customtkinter as ctk
 
-from theme import SP, SELECTED, CARD
-from widgets import entry_row, fill_entry_row
+from theme import SP, SELECTED
+from widgets import entry_row, fill_entry_row, set_where_shown, ROW_BG
 
 #: How far one step of the mouse wheel goes, as CTkScrollableFrame scrolls:
 #: on Windows the wheel's delta / 6 pixels (20 a notch), elsewhere 30 pixels
@@ -35,6 +36,20 @@ BAR_EDGE = 1
 #: Rows kept beyond those the list's height holds (a row cut at the top and
 #: one cut at the bottom are both on show).
 SPARE_ROWS = 1
+
+#: The space above and below each row, and at its sides (points): none,
+#: since the rows are a list (5.3.0).
+ROW_GAP = 0
+ROW_INSET = 0
+
+
+def _described(describe, acc):
+    """What a row shows, as (site, subtitle, when, where, show_where, dot):
+    ``describe`` may leave the dot out."""
+    if acc is None:
+        return "", "", "", "", False, None
+    site, subtitle, when, where, show_where, *rest = describe(acc)
+    return site, subtitle, when, where, show_where, (rest[0] if rest else None)
 
 
 class _Slot:
@@ -52,7 +67,8 @@ class _Slot:
 class EntryList:
     """
     ``frame`` is what the caller grids. ``describe(acc)`` gives what a row
-    shows: (site, subtitle, when, where, show_where), texts ready to show;
+    shows: (site, subtitle, when, where, show_where, dot), texts ready to
+    show and the vault's colour;
     it is called for the entries on screen only. ``on_select(eid)`` is
     called when a row is clicked or the keyboard moves the selection.
     ``on_type(char)`` (optional) gets a letter typed while the list has the
@@ -260,12 +276,12 @@ class EntryList:
             label = row.where_label
             shown = bool(label.winfo_manager())
             if not shown:
-                label.pack(anchor="e")
+                set_where_shown(row, True)
             row.update_idletasks()
             height = row.winfo_reqheight()
             if not shown:
-                label.pack_forget()
-            self._slot_h = (scaling, height, self._scaled(SP.xs))
+                set_where_shown(row, False)
+            self._slot_h = (scaling, height, self._scaled(ROW_GAP))
         _, height, gap = self._slot_h
         return height + 2 * gap
 
@@ -277,13 +293,13 @@ class EntryList:
     def _build(self, slot, acc=None):
         """Make the row of a slot, showing ``acc`` from the start (filling
         an empty row afterwards would draw it twice)."""
-        site, subtitle, when, where, show_where = (
-            self.describe(acc) if acc is not None else ("", "", "", "", False))
+        site, subtitle, when, where, show_where, dot = _described(
+            self.describe, acc)
         slot.row = entry_row(self.view, site, subtitle, when, where,
                              selected=acc is not None
                              and acc["id"] == self.selected,
                              on_click=lambda s=slot: self._clicked(s),
-                             show_where=show_where)
+                             show_where=show_where, dot=dot)
         stack = [slot.row]
         while stack:
             w = stack.pop()
@@ -314,7 +330,7 @@ class EntryList:
         first = self.offset // slot_h
         last = min(len(self.items), (self.offset + view_h - 1) // slot_h + 1)
         _, row_h, gap = self._slot_h
-        hair = self._scaled(SP.hair)
+        hair = self._scaled(ROW_INSET)
         used = set()
         for index in range(first, last):
             slot = self.slots[index % pool]
@@ -324,9 +340,11 @@ class EntryList:
                 self._build(slot, acc)
             if slot.acc is not acc or slot.index != index:
                 slot.index, slot.acc, slot.eid = index, acc, acc["id"]
-                site, subtitle, when, where, show_where = self.describe(acc)
+                site, subtitle, when, where, show_where, dot = _described(
+                    self.describe, acc)
                 fill_entry_row(slot.row, site, subtitle, when, where,
-                               show_where, selected=slot.eid == self.selected)
+                               show_where, selected=slot.eid == self.selected,
+                               dot=dot)
             else:
                 self._paint(slot)
             y = index * slot_h + gap - self.offset
@@ -345,7 +363,7 @@ class EntryList:
         row = slot.row
         selected = slot.eid == self.selected
         if row is not None and slot.eid is not None and row.selected != selected:
-            row.configure(fg_color=SELECTED if selected else CARD)
+            row.configure(fg_color=SELECTED if selected else ROW_BG)
             row.selected = selected
 
     def _screen_y(self, eid):

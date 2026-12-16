@@ -13,6 +13,7 @@ body, and the buttons in a footer bar.
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import customtkinter as ctk
 from tkinter import filedialog
@@ -34,21 +35,16 @@ import totp
 import update_check
 import vault
 from theme import (T, SP, R, F, TEXT, MUTED, GREEN, GREEN_HOVER, INPUT_BG, BORDER,
-                   CARD, CARD_HOVER, ON_ACCENT, MONO, DANGER, tile_colors,
-                   apply_appearance)
+                   CARD, CARD_HOVER, MONO, DANGER, apply_appearance)
 from vault import (add_account, validate_username, export_csv, export_json,
                    update_entry, find_duplicate)
 from widgets import (Tooltip, dialog_shell, section, setting_row, option_menu, note,
-                     error_label, check, field_label, entry, danger_button)
+                     error_label, check, field_label, entry, field,
+                     danger_button, page_card)
 from crypto_utils import password_matches
 from password_generator import generate_password
 from sync_ui import _in_background
 from version import long_version_string
-
-
-def _site_tile(site):
-    bg, ink, _ = tile_colors(site)
-    return (site[:1].upper() or "?"), bg, ink
 
 
 #: The words typed back after the phrase is shown, to prove it was written down.
@@ -505,6 +501,49 @@ def _move_question(app, site, home, into) -> str:
     return text
 
 
+#: Under the Address field: what it takes (5.2.1: ssh://, sftp:// and rdp://).
+ADDRESS_HINT = "A web address, or ssh://, sftp:// or rdp://"
+#: Under the 2FA secret (5.3.0): hidden like the password, and a saved one
+#: is shown only after the master password (owner, 2026-12-17: "Ask the
+#: password", the rule of the details pane's 2FA code).
+TOTP_HINT = "Hidden like the password. Show asks for your master password."
+#: Under a 2FA secret being typed (a new entry, or none saved yet).
+TOTP_HINT_NEW = "Hidden like the password."
+
+
+def secret_field(parent, font=None, may_show=None):
+    """
+    A field that hides what is in it, with Show beside it -- the password's,
+    and since 5.3.0 the 2FA secret's (it was in clear text while editing).
+    Returns (row, entry, show button); Show toggles to Hide and back.
+    ``may_show()``, when given, is asked before Show shows anything: False
+    keeps the field hidden. Hide never asks.
+    """
+    row = ctk.CTkFrame(parent, fg_color="transparent")
+    row.grid_columnconfigure(0, weight=1)
+    box = entry(row, show="•", font=font)
+    box.grid(row=0, column=0, sticky="ew")
+    show = ctk.CTkButton(
+        row, text="Show", width=64, height=44, corner_radius=R.inner,
+        fg_color="transparent", border_width=1, border_color=BORDER,
+        hover_color=CARD_HOVER, text_color=TEXT, font=F(T.label))
+    show.grid(row=0, column=1, padx=(SP.s, 0))
+
+    def toggle():
+        # By the button's word, not the field's "show": an empty field
+        # shows its placeholder in clear, whatever it hides.
+        if show.cget("text") == "Show":
+            if may_show is not None and not may_show():
+                return
+            if not box.winfo_exists():
+                return                  # the window closed meanwhile
+            box.configure(show=""); show.configure(text="Hide")
+        else:
+            box.configure(show="•"); show.configure(text="Show")
+    show.configure(command=toggle)
+    return row, box, show
+
+
 def account_dialog(app, acc):
     editing = acc is not None
     if editing and not app.entry_writable(acc["id"]):
@@ -514,67 +553,108 @@ def account_dialog(app, acc):
         return app.toast(app.read_only_reason(vault_id=app.active_vault_id),
                          "warn")
     title = "Edit entry" if editing else "Add an entry"
-    subtitle = ("Update this login; the version it replaces is kept in its "
-                "history." if editing else "Store a new login in your vault.")
+    subtitle = ("The version it replaces is kept in its history." if editing
+                else "Store a new login in your vault.")
 
-    top = app._modal(title, 500, 900)
+    top = app._modal(title, 600, 780)
     # The body scrolls: with the address the form is taller than a
     # 1280x800 screen (or 1080p at 125 %), and Save must stay reachable.
-    shell = dialog_shell(top, acc["site"] if editing else title,
-                         subtitle, tile=_site_tile(acc["site"] if editing
-                                                   else ""), scroll=True)
+    shell = dialog_shell(top, f"Edit {acc['site']}" if editing else title,
+                         subtitle, scroll=True)
     wrap = shell.body
 
     # A new entry goes to the vault picked in the main window; with several
     # vaults it can be changed here. For an entry being edited, picking
-    # another vault moves it there.
-    # (The picker sits in the button bar, so the form is no taller.)
+    # another vault moves it there. It sits beside the Name (5.3.0; it was
+    # between Cancel and Save).
     started_in = app._vault_id_of(acc["id"]) if editing else None
     target = {"id": started_in or app.active_vault_id}
+    # (Only vaults this account may change can take a new entry.)
+    names = {app.vault_name(v): v for v in app.vaults
+             if app.account.can_write(v)}
+    # A single one is shown too when it is not the personal vault (that one
+    # needs a newer SecretSpace): where the entry goes must not be a surprise.
+    with_picker = len(names) > 1 or not editing and \
+        names and target["id"] != app.account.personal_id
 
-    site_entry = app._field(wrap, "Name", placeholder="e.g. GitHub")
-    url_entry = app._field(wrap, "Address (optional)",
-                           placeholder="e.g. github.com/login or "
-                                       "ssh://192.168.1.10")
-    user_entry = app._field(wrap, "Username / Email",
-                            placeholder="e.g. you@example.com")
+    head = ctk.CTkFrame(wrap, fg_color="transparent")
+    head.pack(fill="x", pady=(SP.s, 0))
+    head.grid_columnconfigure(0, weight=1)
+    field_label(head, "Name", pack=False).grid(row=0, column=0, sticky="w",
+                                               pady=(0, SP.s))
+    site_entry = entry(head, placeholder="e.g. GitHub",
+                       font=F(T.lead, "semibold"))
+    site_entry.grid(row=1, column=0, sticky="ew")
+    picker = None
+    if with_picker:
+        field_label(head, "Vault", pack=False).grid(
+            row=0, column=1, sticky="w", padx=(SP.m, 0), pady=(0, SP.s))
+        picker = option_menu(
+            head, list(names), lambda label: target.update(id=names[label]),
+            width=170)
+        # Like the fields beside it, not a darker button.
+        picker.configure(height=44, font=F(T.body, "semibold"), fg_color=CARD,
+                         button_color=CARD, button_hover_color=CARD_HOVER)
+        picker.grid(row=1, column=1, padx=(SP.m, 0))
+        picker.set(app.vault_name(target["id"]))
+        Tooltip(picker, "The vault this entry is in: pick another to move it"
+                if editing else "The vault this entry is saved in")
+
+    url_entry = field(wrap, "Address", optional=True,
+                      placeholder="e.g. github.com/login or "
+                                  "ssh://192.168.1.10")
+    note(wrap, ADDRESS_HINT, shell.text_width, pady=(SP.xs, 0))
+    user_entry = field(wrap, "Username or email",
+                       placeholder="e.g. you@example.com")
 
     field_label(wrap, "Password")
-    pw_row = ctk.CTkFrame(wrap, fg_color="transparent")
+    pw_row, pw_entry, show_btn = secret_field(
+        wrap, font=ctk.CTkFont(family=MONO, size=T.body))
     pw_row.pack(fill="x")
-    pw_row.grid_columnconfigure(0, weight=1)
-    pw_entry = entry(pw_row, show="•",
-                     font=ctk.CTkFont(family=MONO, size=T.body))
-    pw_entry.grid(row=0, column=0, sticky="ew")
-    show_btn = ctk.CTkButton(
-        pw_row, text="Show", width=64, height=44, corner_radius=R.inner,
-        fg_color="transparent", border_width=1, border_color=BORDER,
-        hover_color=CARD_HOVER, text_color=TEXT, font=F(T.small, "bold"))
-    show_btn.grid(row=0, column=1, padx=(SP.s, SP.s))
     gen_btn = ctk.CTkButton(
         pw_row, text="Generate", width=96, height=44, corner_radius=R.inner,
-        fg_color=GREEN, hover_color=GREEN_HOVER, text_color=ON_ACCENT,
-        font=F(T.small, "bold"))
-    gen_btn.grid(row=0, column=2)
+        fg_color="transparent", border_width=1, border_color=BORDER,
+        hover_color=CARD_HOVER, text_color=TEXT, font=F(T.label))
+    gen_btn.grid(row=0, column=2, padx=(SP.s, 0))
 
     bar, label, update_strength = app._strength_widget(wrap)
 
-    totp_entry = app._field(
-        wrap, "2FA secret (optional)",
-        placeholder="the secret or otpauth:// link the site shows")
+    field_label(wrap, "2FA secret", optional=True)
+    saved_secret = (acc.get("totp", "") if editing else "").strip()
+    # A saved secret is shown only after the master password, as the
+    # details pane's 2FA code: SecretSpace asks every time, and Windows
+    # Hello does not count. One being typed -- a new entry, or the field
+    # emptied first -- is the user's own and shows at once.
+    typed = {"fresh": not saved_secret}
 
-    field_label(wrap, "Notes (optional)")
+    def may_show_secret():
+        if typed["fresh"] or not totp_entry.get().strip():
+            return True
+        return ask_master_password(
+            app, "Show 2FA secret",
+            f"Enter your master password to see the 2FA secret of "
+            f"“{acc['site'][:40]}”. SecretSpace asks every time.",
+            action="Show secret")
+
+    totp_row, totp_entry, totp_show = secret_field(wrap,
+                                                   may_show=may_show_secret)
+    totp_row.pack(fill="x")
+    totp_entry.configure(
+        placeholder_text="the secret or otpauth:// link the site shows")
+    totp_note = note(wrap, TOTP_HINT if saved_secret else TOTP_HINT_NEW,
+                     shell.text_width, pady=(SP.xs, 0))
+
+    def emptied(_=None):
+        # Emptied: what is typed from now on is new, not the saved one.
+        if not totp_entry.get():
+            typed["fresh"] = True
+    totp_entry.bind("<KeyRelease>", emptied, add="+")
+
+    field_label(wrap, "Notes", optional=True)
     notes_box = ctk.CTkTextbox(wrap, height=76, corner_radius=R.inner,
                                fg_color=INPUT_BG, border_color=BORDER,
                                border_width=1, font=F(T.label))
     notes_box.pack(fill="x")
-
-    def toggle():
-        if pw_entry.cget("show"):
-            pw_entry.configure(show=""); show_btn.configure(text="Hide")
-        else:
-            pw_entry.configure(show="•"); show_btn.configure(text="Show")
-    show_btn.configure(command=toggle)
 
     def gen():
         pw = generate_password(20)
@@ -585,12 +665,10 @@ def account_dialog(app, acc):
     pw_entry.bind("<KeyRelease>", lambda e: update_strength(pw_entry.get()))
 
     def retitle(_=None):
-        # The header follows the site as it is typed, tile and all, so the
-        # dialog looks like the details card the entry will get.
+        # The header follows the name as it is typed.
         site = site_entry.get().strip()
-        letter, bg, ink = _site_tile(site)
-        shell.tile.configure(text=letter, fg_color=bg, text_color=ink)
-        shell.heading.configure(text=site or title)
+        shell.heading.configure(text=(f"Edit {site}" if editing else site)
+                                if site else title)
     site_entry.bind("<KeyRelease>", retitle, add="+")
 
     if editing:
@@ -679,29 +757,23 @@ def account_dialog(app, acc):
         app.toast(f"Moved to “{app.vault_name(into)}”" if moving else
                   "Account updated" if editing else "Account added")
 
-    app._ghost_button(shell.buttons, "Cancel", top.destroy,
-                      width=120).pack(side="left")
+    # Cancel and Save together at the right, Save last (5.3.0).
     app._accent_button(shell.buttons,
                        "Save changes" if editing else "Save entry",
                        save, width=150).pack(side="right")
-    # (Only vaults this account may change can take a new entry.)
-    names = {app.vault_name(v): v for v in app.vaults
-             if app.account.can_write(v)}
-    # A single one is shown too when it is not the personal vault (that one
-    # needs a newer SecretSpace): where the entry goes must not be a surprise.
-    if len(names) > 1 or not editing and \
-            names and target["id"] != app.account.personal_id:
-        picker = option_menu(
-            shell.buttons, list(names),
-            lambda label: target.update(id=names[label]), width=140)
-        picker.configure(height=40)
-        picker.pack(side="right", padx=(0, SP.m))
-        picker.set(app.vault_name(target["id"]))
-        Tooltip(picker, "The vault this entry is in: pick another to move it"
-                if editing else "The vault this entry is saved in")
+    app._ghost_button(shell.buttons, "Cancel", top.destroy,
+                      width=110).pack(side="right", padx=(0, SP.s))
     for e in (site_entry, url_entry, user_entry, pw_entry, totp_entry):
         e.bind("<Return>", lambda ev: save())
     site_entry.focus()
+    # For the tests: the form's parts, by name.
+    top.form = SimpleNamespace(site=site_entry, vault=picker, url=url_entry,
+                               user=user_entry, password=pw_entry,
+                               password_show=show_btn, totp=totp_entry,
+                               totp_show=totp_show, totp_note=totp_note,
+                               totp_emptied=emptied,
+                               head=head, buttons=shell.buttons)
+    return top
 
 
 def generator_dialog(app):
@@ -781,14 +853,15 @@ def pq_hint(account) -> str:
     return "Always on. Your post-quantum keys are published at the next sync."
 
 
-def pq_setting(app, top, card, hint_width):
-    """Settings -> Post-quantum: a status line (5.0; the 4.15 - 4.17 switch
-    is gone)."""
+def pq_setting(app, top, card, hint_width, first=True):
+    """Settings -> Security -> Post-quantum: a status line (5.0; the 4.15 -
+    4.17 switch is gone)."""
     account = app.account
     holder = setting_row(card, "Post-quantum protection", pq_hint(account),
-                         hint_width, first=True)
+                         hint_width, first=first)
     ok = account_crypto.pq_available()
-    ctk.CTkLabel(holder, text="On" if ok else "Unavailable", font=F(T.small, "bold"),
+    ctk.CTkLabel(holder, text="On" if ok else "Unavailable",
+                 font=F(T.body, "semibold"),
                  text_color=GREEN if ok else DANGER).pack()
 
 
@@ -826,53 +899,80 @@ def open_server_admin_page(app, opener=None, ask=None) -> bool:
     return False
 
 
-def settings_dialog(app):
-    # The sections scroll and the header and Close row stay put: together
-    # they are taller than many screens (display scaling, Linux font
-    # metrics), and growing the window to fit pushed Close off the screen.
-    top = app._modal("Settings", 540, 660)
-    shell = dialog_shell(top, "Settings",
-                         f"For the account “{app.current_user}” on this PC.",
-                         scroll=True)
-    wrap = shell.body
-    hint = shell.text_width - 210
+#: The Settings page's sections, in order (5.3.0: a page in the main
+#: window with these down its left side, not a long window over the app).
+SETTINGS_SECTIONS = ("Security", "Sync and server", "AI agents (MCP)",
+                     "Browser autofill", "Look", "Backup and export", "About")
+#: The width of a control at the right of a Settings row (points).
+CONTROL_WIDTH = 160
 
-    # ---- security ----
-    sec = section(wrap, "Security", first=True)
-    app._ghost_button(
+
+def settings_dialog(app):
+    """Settings: since 5.3.0 a page in the main window (gui.show_settings)."""
+    app.show_settings()
+
+
+def settings_sections(app):
+    """The sections the page lists: Browser autofill only where this app
+    answers browsers (it does from the first unlock on)."""
+    return [name for name in SETTINGS_SECTIONS
+            if name != "Browser autofill"
+            or getattr(app, "browser_guard", None) is not None]
+
+
+def settings_section(app, page, name, body, hint):
+    """
+    Build the section ``name`` of the Settings page into ``body``: its
+    settings as rows (title in bold, help under it, the control at the
+    right). ``hint``: the width the help wraps at. ``page`` is the page:
+    ``page.after_dialog(open)`` opens one of the setting's own windows and
+    shows the section again once it is closed (it may have changed what
+    the section says); ``page.close()`` goes back to the entries.
+    """
+    return _SECTION_BUILDERS[name](app, page, body, hint)
+
+
+def _page_button(parent, text, command, danger=False):
+    from widgets import ghost_button
+    button = ghost_button(parent, text, command, CONTROL_WIDTH, danger)
+    button.configure(font=F(T.body), height=38)
+    return button
+
+
+def _security_section(app, page, body, hint):
+    sec = page_card(body)
+    sec.pack(fill="x")
+    _page_button(
         setting_row(sec, "Master password",
                     "Your Secret Key and recovery phrase stay the same.",
                     hint, first=True),
-        "Change…", lambda: _change_master_dialog(app, top),
-        width=150).pack()
-    app._ghost_button(
+        "Change…", lambda: _change_master_dialog(app, None)).pack()
+    _page_button(
         setting_row(sec, "Emergency Kit",
                     "Your Secret Key again — needed to open this account on "
                     "another PC.", hint),
-        "Save kit…", lambda: _save_kit_again(app), width=150).pack()
+        "Save kit…", lambda: _save_kit_again(app)).pack()
 
     def new_phrase():
         import recovery_ui              # late: it imports this module
-        top.destroy()
         recovery_ui.new_phrase_dialog(app)
 
-    app._ghost_button(
+    _page_button(
         setting_row(sec, "Recovery phrase",
                     "Make a new one if it was lost or seen. The old one stops "
                     "working.", hint),
-        "New phrase…", new_phrase, width=150).pack()
+        "New phrase…", lambda: page.after_dialog(new_phrase)).pack()
 
     if app.account is not None and not app.account.recovery_converted:
         def convert_copy():
             import conversion_ui        # late: it imports this module's users
-            top.destroy()
             conversion_ui.offer_recovery_conversion(app, asked=True)
 
-        app._ghost_button(
+        _page_button(
             setting_row(sec, "Recovery copy",
                         "Still in the format of SecretSpace 3. Type your 12 "
                         "words once to convert it; they stay the same.", hint),
-            "Convert…", convert_copy, width=150).pack()
+            "Convert…", lambda: page.after_dialog(convert_copy)).pack()
 
     def label_for(m):
         return "Never" if m == 0 else f"{m} minute{'s' if m != 1 else ''}"
@@ -888,15 +988,106 @@ def settings_dialog(app):
         setting_row(sec, "Lock after inactivity",
                     "Locking keeps a copied password until it clears.", hint),
         [label_for(m) for m in appconfig.AUTOLOCK_CHOICES], set_autolock,
-        width=150)
+        width=CONTROL_WIDTH)
+    lock_menu.configure(height=38, font=F(T.body))
     lock_menu.pack()
     lock_menu.set(label_for(appconfig.autolock_minutes()))
     # Only the Windows app has it (Windows Hello).
     if hasattr(app, "hello_setting"):
         app.hello_setting(sec, hint)
+    # Post-quantum (DESIGN-PQC.md, owner decision D1): a status, always on.
+    pq_setting(app, None, sec, hint, first=False)
 
-    # ---- look ----
-    look = section(wrap, "Appearance")
+
+def _sync_section(app, page, body, hint):
+    syn = page_card(body)
+    syn.pack(fill="x")
+    server = app.account.server
+    if server:
+        where = server["url"]
+        if server.get("ca_file"):
+            where += "\nCertificate: " + os.path.basename(server["ca_file"])
+        if app.account.server_version:      # known once a sync has asked
+            where += f"\nSecretSpace Server {app.account.server_version}"
+        _page_button(
+            setting_row(syn, "Synced with", where, hint, first=True),
+            "Sync now", app.sync_now).pack()
+        at_unlock = ctk.CTkSwitch(
+            setting_row(syn, "Sync when I unlock",
+                        "On this PC. Questions wait until you press Sync.",
+                        hint),
+            text="", width=46, progress_color=GREEN,
+            command=lambda: account_sync.set_sync_on_unlock(
+                app.account, bool(at_unlock.get())))
+        at_unlock.pack()
+        if account_sync.sync_on_unlock(app.account):
+            at_unlock.select()
+        _page_button(
+            setting_row(syn, "Server address or certificate",
+                        "Change one or both - no token needed; your vaults "
+                        "stay in step.", hint),
+            "Edit…", lambda: page.after_dialog(
+                lambda: account_sync_ui.server_dialog(app))).pack()
+        # Only for a server with an admin page ("admin-web"); before the
+        # first ask since the unlock the button asks when pressed.
+        admin_state, _ = account_sync.admin_page(app.account)
+        if admin_state == account_sync.ADMIN_PAGE_OFF:
+            _page_button(
+                setting_row(syn, "Server admin",
+                            ADMIN_PAGE_OFF_TEXT + ". Its admin turns it on "
+                            "in the server's setup.", hint),
+                "Admin page is off", lambda: open_server_admin_page(app)).pack()
+        elif admin_state != account_sync.ADMIN_PAGE_NONE:
+            _page_button(
+                setting_row(syn, "Server admin",
+                            "Accounts, vaults, sign-up and the log are managed "
+                            "on the server's own web page, with its admin "
+                            "password.", hint),
+                "Open server admin page",
+                lambda: open_server_admin_page(app)).pack()
+        _page_button(
+            setting_row(syn, "Stop syncing on this PC",
+                        "The server keeps its copy; connect again any time.",
+                        hint),
+            "Disconnect", lambda: page.after_dialog(
+                lambda: account_sync_ui.forget_server(app))).pack()
+    else:
+        _page_button(
+            setting_row(syn, "Not on a server yet",
+                        "Keep this account in step across your devices "
+                        "through your own SecretSpace Server (2.1 or newer).",
+                        hint, first=True),
+            "Set up…", lambda: page.after_dialog(
+                lambda: account_sync_ui.server_dialog(app))).pack()
+
+
+def _agents_section(app, page, body, hint):
+    agents = page_card(body)
+    agents.pack(fill="x")
+    _page_button(
+        setting_row(agents, "On" if ai_access.is_enabled(app.account)
+                    else "Off",
+                    "Let an AI agent use logins of the vaults you choose, "
+                    "without seeing the secrets.", hint, first=True),
+        "Configure…", lambda: page.after_dialog(
+            lambda: ai_ui.settings_dialog(app))).pack()
+
+
+def _browsers_section(app, page, body, hint):
+    browsers = page_card(body)
+    browsers.pack(fill="x")
+    _page_button(
+        setting_row(browsers, "On" if browser_access.is_enabled(app.account)
+                    else "Off",
+                    "Fill logins in Chrome, Edge, Brave and Firefox from "
+                    "this app, when you click.", hint, first=True),
+        "Configure…", lambda: page.after_dialog(
+            lambda: browser_ui.settings_dialog(app))).pack()
+
+
+def _look_section(app, page, body, hint):
+    look = page_card(body)
+    look.pack(fill="x")
     looks = {"system": "Same as the system", "light": "Light", "dark": "Dark"}
 
     def set_look(choice):
@@ -908,117 +1099,24 @@ def settings_dialog(app):
         setting_row(look, "Light or dark",
                     "Follows your system unless you choose one here.", hint,
                     first=True),
-        list(looks.values()), set_look, width=180)
+        list(looks.values()), set_look, width=CONTROL_WIDTH + 20)
+    look_menu.configure(height=38, font=F(T.body))
     look_menu.pack()
     look_menu.set(looks[appconfig.appearance()])
 
-    # ---- updates ----
-    upd = section(wrap, "Updates")
-    app._ghost_button(
-        setting_row(upd, "Check for a new version",
-                    "Asks github.com for the newest release. Nothing about you "
-                    "or your vaults is sent.", hint, first=True),
-        "Check now", lambda: update_check.check_now(app), width=150).pack()
-    at_start = ctk.CTkSwitch(
-        setting_row(upd, "Check when SecretSpace starts",
-                    "Off until you turn it on. A new version is only "
-                    "mentioned — nothing is installed.", hint),
-        text="", width=46, progress_color=GREEN,
-        command=lambda: appconfig.save_config(check_updates=bool(at_start.get())))
-    at_start.pack()
-    if appconfig.check_updates():
-        at_start.select()
 
-    # ---- sync ----
-    syn = section(wrap, "Sync")
-    server = app.account.server
-    if server:
-        where = server["url"]
-        if server.get("ca_file"):
-            where += "\nCertificate: " + os.path.basename(server["ca_file"])
-        if app.account.server_version:      # known once a sync has asked
-            where += f"\nSecretSpace Server {app.account.server_version}"
-        app._ghost_button(
-            setting_row(syn, "Synced with", where, hint, first=True),
-            "Sync now", lambda: (top.destroy(), app.sync_now()), width=150).pack()
-        at_unlock = ctk.CTkSwitch(
-            setting_row(syn, "Sync when I unlock",
-                        "On this PC. Questions wait until you press Sync.",
-                        hint),
-            text="", width=46, progress_color=GREEN,
-            command=lambda: account_sync.set_sync_on_unlock(
-                app.account, bool(at_unlock.get())))
-        at_unlock.pack()
-        if account_sync.sync_on_unlock(app.account):
-            at_unlock.select()
-        app._ghost_button(
-            setting_row(syn, "Server address or certificate",
-                        "Change one or both - no token needed; your vaults "
-                        "stay in step.", hint),
-            "Edit…", lambda: (top.destroy(),
-                              account_sync_ui.server_dialog(app)),
-            width=150).pack()
-        # Only for a server with an admin page ("admin-web"); before the
-        # first ask since the unlock the button asks when pressed.
-        admin_state, _ = account_sync.admin_page(app.account)
-        if admin_state == account_sync.ADMIN_PAGE_OFF:
-            app._ghost_button(
-                setting_row(syn, "Server admin",
-                            ADMIN_PAGE_OFF_TEXT + ". Its admin turns it on "
-                            "in the server's setup.", hint),
-                "Admin page is off", lambda: open_server_admin_page(app),
-                width=150).pack()
-        elif admin_state != account_sync.ADMIN_PAGE_NONE:
-            app._ghost_button(
-                setting_row(syn, "Server admin",
-                            "Accounts, vaults, sign-up and the log are managed "
-                            "on the server's own web page, with its admin "
-                            "password.", hint),
-                "Open server admin page", lambda: open_server_admin_page(app),
-                width=150).pack()
-        app._ghost_button(
-            setting_row(syn, "Stop syncing on this PC",
-                        "The server keeps its copy; connect again any time.",
-                        hint),
-            "Disconnect", lambda: (account_sync_ui.forget_server(app),
-                                   top.destroy()), width=150).pack()
-    else:
-        app._ghost_button(
-            setting_row(syn, "Not on a server yet",
-                        "Keep this account in step across your devices "
-                        "through your own SecretSpace Server (2.1 or newer).",
-                        hint, first=True),
-            "Set up…", lambda: (top.destroy(),
-                               account_sync_ui.server_dialog(app)),
-            width=150).pack()
-
-    # ---- post-quantum (DESIGN-PQC.md, owner decision D1) ----
-    pq_setting(app, top, section(wrap, "Post-quantum"), hint)
-
-    # ---- AI agents ----
-    agents = section(wrap, "AI agents (MCP)")
-    app._ghost_button(
-        setting_row(agents, "On" if ai_access.is_enabled(app.account)
-                    else "Off",
-                    "Let an AI agent use logins of the vaults you choose, "
-                    "without seeing the secrets.", hint, first=True),
-        "Configure…", lambda: (top.destroy(), ai_ui.settings_dialog(app)),
-        width=150).pack()
-
-    # ---- browser autofill ----
-    if getattr(app, "browser_guard", None) is not None:
-        browsers = section(wrap, "Browser autofill")
-        app._ghost_button(
-            setting_row(browsers, "On" if browser_access.is_enabled(app.account)
-                        else "Off",
-                        "Fill logins in Chrome, Edge, Brave and Firefox from "
-                        "this app, when you click.", hint, first=True),
-            "Configure…",
-            lambda: (top.destroy(), browser_ui.settings_dialog(app)),
-            width=150).pack()
-
-    # ---- archive ----
-    arc = section(wrap, "Archive")
+def _backup_section(app, page, body, hint):
+    exp = page_card(body)
+    exp.pack(fill="x")
+    _page_button(
+        setting_row(exp, "Backup",
+                    "Copy this account's folder. The copy opens only with "
+                    "your master password and Secret Key.", hint, first=True),
+        "Open folder", lambda: _open_account_folder(app)).pack()
+    _page_button(
+        setting_row(exp, "Plain export",
+                    "Readable by anyone who opens the file.", hint),
+        "Export…", lambda: _export_plaintext(app), danger=True).pack()
 
     def days_label(d):
         return "Never" if d == 0 else f"After {d} days"
@@ -1050,44 +1148,97 @@ def settings_dialog(app):
                           f"entr{'y' if purged == 1 else 'ies'}", "warn")
 
     purge_menu = option_menu(
-        setting_row(arc, "Delete archived entries",
+        setting_row(exp, "Delete archived entries",
                     "Counted from when an entry was archived, and applied "
                     "each time you unlock. Deleted entries are gone for good, "
-                    "from your other PC too after its next sync.", hint,
-                    first=True),
+                    "from your other PC too after its next sync.", hint),
         [days_label(d) for d in vault.ARCHIVE_PURGE_CHOICES], set_purge,
-        width=150)
+        width=CONTROL_WIDTH)
+    purge_menu.configure(height=38, font=F(T.body))
     purge_menu.pack()
     purge_menu.set(days_label(vault.archive_purge_days(app.vault)))
 
-    # ---- backup & export ----
-    exp = section(wrap, "Backup & export")
-    app._ghost_button(
-        setting_row(exp, "Backup",
-                    "Copy this account's folder. The copy opens only with "
-                    "your master password and Secret Key.", hint, first=True),
-        "Open folder", lambda: _open_account_folder(app), width=150).pack()
-    app._ghost_button(
-        setting_row(exp, "Plain export",
-                    "Readable by anyone who opens the file.", hint),
-        "Export…", lambda: _export_plaintext(app), width=150,
-        danger=True).pack()
-
     # ---- danger zone ----
-    danger = section(wrap, "Danger zone", danger=True)
-    danger_button(
-        setting_row(danger, "Delete this account",
-                    f"Permanently deletes “{app.current_user}” and its vault "
-                    "on this PC. 2.x vaults are not touched.", hint,
-                    first=True),
-        "Delete…", lambda: _delete_user_flow(app, top), width=150).pack()
-    ctk.CTkFrame(wrap, height=8, fg_color="transparent").pack()
+    ctk.CTkLabel(body, text="Danger zone", font=F(T.body, "bold"),
+                 text_color=DANGER, anchor="w").pack(anchor="w",
+                                                     pady=(SP.xxl, SP.s))
+    danger = page_card(body)
+    danger.configure(border_color=DANGER)
+    danger.pack(fill="x")
+    holder = setting_row(danger, "Delete this account",
+                         f"Permanently deletes “{app.current_user}” and its "
+                         "vault on this PC. 2.x vaults are not touched.", hint,
+                         first=True)
+    button = danger_button(holder, "Delete…",
+                           lambda: _delete_user_flow(app, None),
+                           width=CONTROL_WIDTH)
+    button.configure(height=38, font=F(T.body, "bold"))
+    button.pack()
 
-    ctk.CTkLabel(shell.buttons, text=long_version_string(), font=F(T.caption),
-                 text_color=MUTED).pack(side="left")
-    app._ghost_button(shell.buttons, "Close", top.destroy,
-                      width=120).pack(side="right")
+
+def _about_section(app, page, body, hint):
+    about = page_card(body)
+    about.pack(fill="x")
+    setting_row(about, "Version", long_version_string(), hint, first=True)
+    _page_button(
+        setting_row(about, "Check for a new version",
+                    "Asks github.com for the newest release. Nothing about you "
+                    "or your vaults is sent.", hint),
+        "Check now", lambda: update_check.check_now(app)).pack()
+    at_start = ctk.CTkSwitch(
+        setting_row(about, "Check when SecretSpace starts",
+                    "Off until you turn it on. A new version is only "
+                    "mentioned — nothing is installed.", hint),
+        text="", width=46, progress_color=GREEN,
+        command=lambda: appconfig.save_config(check_updates=bool(at_start.get())))
+    at_start.pack()
+    if appconfig.check_updates():
+        at_start.select()
+
+
+_SECTION_BUILDERS = {
+    "Security": _security_section,
+    "Sync and server": _sync_section,
+    "AI agents (MCP)": _agents_section,
+    "Browser autofill": _browsers_section,
+    "Look": _look_section,
+    "Backup and export": _backup_section,
+    "About": _about_section,
+}
+
+
+def add_account_choice(app):
+    """
+    The unlock screen's Add account card (5.3.0): a new account on this PC,
+    or one used on another device, from its server -- what were two links
+    under the Unlock button.
+    """
+    top = app._modal("Add an account", 480, 320)
+    shell = dialog_shell(top, "Add an account",
+                         "A new one, or one you already use on another "
+                         "device.")
+    card = ctk.CTkFrame(shell.body, fg_color=CARD, corner_radius=R.card)
+    card.pack(fill="x", pady=(SP.m, 0))
+    hint = shell.text_width - 180
+
+    def go(open_it):
+        top.destroy()
+        open_it()
+
+    ghost = app._ghost_button
+    ghost(setting_row(card, "Create an account",
+                      "A new account on this PC. It can go on a server "
+                      "later.", hint, first=True),
+          "Create…", lambda: go(app.create_user_dialog), width=130).pack()
+    ghost(setting_row(card, "Sign in from a server",
+                      "An account you use on another device, through its "
+                      "SecretSpace Server.", hint),
+          "Sign in…", lambda: go(lambda: account_sync_ui.sign_in_dialog(app)),
+          width=130).pack()
+    app._ghost_button(shell.buttons, "Cancel", top.destroy,
+                      width=110).pack(side="right")
     top.bind("<Escape>", lambda e: top.destroy())
+    return top
 
 
 def _save_kit_again(app):
@@ -1168,7 +1319,8 @@ def _change_master_dialog(app, parent_top):
         def done(_):
             app.master_password = new
             top.destroy()
-            parent_top.destroy()
+            if parent_top is not None and parent_top.winfo_exists():
+                parent_top.destroy()
             app.toast("Master password changed")
 
         def failed(e):
@@ -1255,7 +1407,9 @@ def _delete_user_flow(app, parent_top):
             accounts.delete_account(app.current_user)
         except Exception as e:
             err.configure(text=str(e)); return
-        top.destroy(); parent_top.destroy()
+        top.destroy()
+        if parent_top is not None and parent_top.winfo_exists():
+            parent_top.destroy()
         if getattr(app, "browser_guard", None) is not None:
             app.browser_guard.forget(app.current_user)
         app.vault = app.master_password = app.current_user = None

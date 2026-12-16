@@ -10,7 +10,11 @@ CI runs it on windows-latest:
 It writes login.png, main.png, settings.png and entry.png to OUT_DIR, and
 list-*.png: the list of ~60 entries in two vaults, dark and light (All
 vaults with each row's vault name, one vault without, a selected row, the
-list scrolled to the middle, the last entry picked with the keyboard). It
+list scrolled to the middle, the last entry picked with the keyboard). Since
+5.3.0 also, dark and light: unlock-*.png (the unlock screen), detail-*.png
+(an entry with an address and a 2FA code), narrow-*.png (the window 1000 px
+wide: the entry's header wraps), settings-*.png and settings-sync-*.png
+(Settings as a page) and edit-*.png (the edit window). It
 exits non-zero if a step failed or the app did not close by itself. It never
 touches a real vault: the data folder, config.json and %APPDATA% all point
 into a temporary folder. Screenshots are taken only with ``--screenshots`` (CI): they grab the
@@ -53,12 +57,15 @@ import appconfig                                               # noqa: E402
 import vault                                                   # noqa: E402
 from gui import PasswordManagerGUI                             # noqa: E402
 from theme import apply_appearance                             # noqa: E402
+from gui import ALL_VAULTS as ALL_VAULTS_NAME                  # noqa: E402
 
 # config.json would otherwise land in the checkout (a source run keeps its
 # data beside the program).
 appconfig.config_file = lambda: os.path.join(TMP, "config.json")
 
 USER, PASSWORD = "demo", "correct horse battery staple"
+#: The window for the pictures, and the narrow one (the header wraps).
+WIDE, NARROW = (1280, 800), (1000, 760)
 UNLOCK_WAIT_S = 30
 failures = []
 
@@ -92,9 +99,15 @@ def main(out_dir):
     account = accounts.prepare_account(USER, PASSWORD).save()
     data = account.load_vault()
     for site, user in (("github.com", "alice"),
-                       ("mail.example.org", "alice@example.org"),
-                       ("bank.example", "a.smith")):
+                       ("mail.example.org", "alice@example.org")):
         vault.add_account(data, site, user, "hunter2-" + site)
+    vault.add_account(data, "ssh://192.168.222.133", "user", "hunter2-ssh",
+                      url="ssh://192.168.222.133")
+    # The entry the detail and edit pictures show: an address, a 2FA secret.
+    vault.add_account(data, "bank.example", "a.smith", "Tq7!vM2#pR9zLw4@kXe8",
+                      url="https://bank.example/login",
+                      totp="JBSWY3DPEHPK3PXP",
+                      notes="PIN reminder is in the paper folder.")
     # A list long enough to scroll: ~60 entries in two vaults, some with a
     # note or a 2FA code (the marks under the name).
     for n in range(32):
@@ -112,6 +125,8 @@ def main(out_dir):
     apply_appearance(appconfig.appearance())
     root = ctk.CTk()
     app = PasswordManagerGUI(root)
+    # The mockups' size, at the top left (a runner's screen may be small).
+    root.geometry(f"{WIDE[0]}x{WIDE[1]}+0+0")
     closed = []
     root.bind("<Destroy>", lambda e: e.widget is root and closed.append(True))
     check("the window is up", root.winfo_exists())
@@ -124,9 +139,32 @@ def main(out_dir):
         check("login screenshot",
               screenshot(root, os.path.join(out_dir, "login.png")))
         app._pick_login_user(USER)
+        shoot_modes("unlock", step_unlock)
+
+    def step_unlock():
         app.password_entry.insert(0, PASSWORD)
         app.unlock_vault()
         wait_unlocked()
+
+    def shoot_modes(name, then, before=None):
+        """``name``-dark.png and ``name``-light.png, then ``then()``; the
+        mode in use is put back."""
+        def one(modes):
+            if not modes:
+                apply_appearance(appconfig.appearance())
+                root.after(300, guarded(then))
+                return
+            mode = modes[0]
+            ctk.set_appearance_mode(mode)
+            if before:
+                before()
+
+            def take():
+                check(f"{name}-{mode}.png", screenshot(
+                    root, os.path.join(out_dir, f"{name}-{mode}.png")))
+                one(modes[1:])
+            root.after(700, guarded(take))
+        one(["dark", "light"])
 
     def wait_unlocked():
         if app.current_user == USER or \
@@ -150,7 +188,7 @@ def main(out_dir):
         from gui import ALL_VAULTS
         lst = app.entry_list
         rows = lambda: [s.row for s in lst.slots if s.row is not None]
-        check("the list has all 61 entries", len(lst.items) == 61)
+        check("the list has all 62 entries", len(lst.items) == 62)
         check("only the rows on screen are built",
               0 < len(rows()) < 40 and len(rows()) <= len(lst.rows_on_screen())
               + entry_list.SPARE_ROWS)
@@ -202,8 +240,7 @@ def main(out_dir):
 
         def run(i=0):
             if i == len(shots):
-                app.settings_dialog()
-                root.after(1500, step_settings)
+                root.after(300, step_detail)
                 return
             act, name = shots[i]
             act()
@@ -220,16 +257,84 @@ def main(out_dir):
             if isinstance(w, ctk.CTkToplevel):
                 w.destroy()
 
+    def bank():
+        return next(a for a in app.entry_list.items
+                    if a["site"] == "bank.example")
+
+    def step_detail():
+        """The open entry, wide and narrow (5.3.0: the header wraps)."""
+        app._on_vault_pick(ALL_VAULTS_NAME)
+        app._select(bank()["id"])
+        app.entry_list.see(bank()["id"])
+        check("the entry has its four field rows",
+              all(t in [w.cget("text") for w in labels(app.detail)]
+                  for t in ("Username", "Password", "Address", "2FA code")))
+        shoot_modes("detail", step_narrow)
+
+    def step_narrow():
+        root.geometry(f"{NARROW[0]}x{NARROW[1]}+0+0")
+        root.update()
+
+        def after():
+            info = app._header_actions.grid_info()
+            check("narrow: the header's buttons went under the name",
+                  info.get("row") == 2)
+            root.geometry(f"{WIDE[0]}x{WIDE[1]}+0+0")
+            root.update()
+            app.settings_dialog()
+            root.after(1000, step_settings)
+        shoot_modes("narrow", after)
+
     def step_settings():
+        check("settings is a page in the main window",
+              app.settings_page is not None and not any(
+                  isinstance(w, ctk.CTkToplevel)
+                  for w in root.winfo_children()))
         check("settings screenshot",
               screenshot(root, os.path.join(out_dir, "settings.png")))
-        close_dialogs()
-        app.account_dialog(app._selected_entry())
-        root.after(1500, step_entry)
+
+        def sync_section():
+            app.show_settings("Sync and server")
+            shoot_modes("settings-sync", leave_settings)
+
+        def leave_settings():
+            app.close_settings()
+            check("back to the entries", app.settings_page is None)
+            app.account_dialog(bank())
+            root.after(1500, step_entry)
+        shoot_modes("settings", sync_section,
+                    before=lambda: app.show_settings("Security"))
 
     def step_entry():
         check("entry dialog screenshot",
               screenshot(root, os.path.join(out_dir, "entry.png")))
+        form = next((w.form for w in root.winfo_children()
+                     if isinstance(w, ctk.CTkToplevel) and hasattr(w, "form")),
+                    None)
+        check("the edit window hides the 2FA secret",
+              form is not None and form.totp.cget("show") == "•")
+        close_dialogs()
+        root.after(300, guarded(lambda: edit_shots(["dark", "light"])))
+
+    def edit_shots(modes):
+        """The edit window in each mode: opened after the switch (on
+        Windows a switch hides an open window to recolour its title bar)."""
+        if not modes:
+            apply_appearance(appconfig.appearance())
+            return root.after(300, guarded(step_entry_done))
+        ctk.set_appearance_mode(modes[0])
+
+        def take():
+            top = next((w for w in root.winfo_children()
+                        if isinstance(w, ctk.CTkToplevel)), None)
+            check(f"edit-{modes[0]}.png", top is not None and screenshot(
+                top, os.path.join(out_dir, f"edit-{modes[0]}.png")))
+            close_dialogs()
+            root.after(300, guarded(lambda: edit_shots(modes[1:])))
+        root.after(400, guarded(lambda: (app.account_dialog(bank()),
+                                         root.after(1500, guarded(take)))))
+
+    def step_entry_done():
         close_dialogs()
         if not ARGS.no_clipboard:
             import pyperclip
@@ -253,13 +358,24 @@ def main(out_dir):
                 root.destroy()
         return run
 
+    def labels(widget):
+        out = []
+        for child in widget.winfo_children():
+            if isinstance(child, ctk.CTkLabel):
+                out.append(child)
+            out += labels(child)
+        return out
+
     step_main = guarded(step_main)
     step_list = guarded(step_list)
     step_settings = guarded(step_settings)
     step_entry = guarded(step_entry)
+    step_detail = guarded(step_detail)
+    step_narrow = guarded(step_narrow)
+    step_unlock = guarded(step_unlock)
     step_close = guarded(step_close)
     root.after(2000, guarded(step_login))
-    watchdog = root.after(90000, lambda: (failures.append("timed out"),
+    watchdog = root.after(180000, lambda: (failures.append("timed out"),
                                           root.destroy()))   # never hang CI
     root.mainloop()
     try:

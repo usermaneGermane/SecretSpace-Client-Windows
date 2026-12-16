@@ -15,7 +15,8 @@ import hashlib
 import json
 import os
 import time
-import tkinter as tk
+import tkinter as tk  # noqa: F401  (the tests reach Tk through it)
+from types import SimpleNamespace
 
 import customtkinter as ctk
 import pyperclip
@@ -31,7 +32,6 @@ import dialogs
 import hello
 import hello_ui
 import history_ui
-from icons import icon
 import lockout
 import moves
 import sync_client
@@ -44,12 +44,10 @@ import recovery_ui
 import totp
 import update_check
 import weblink
-from theme import (T, SP, R, F, FONT, BG, CARD, CARD_HOVER, SELECTED, INPUT_BG,
+from theme import (T, SP, R, F, BG, CARD, CARD_HOVER, SELECTED, INPUT_BG,
                    BORDER, TEXT, MUTED, GREEN, GREEN_HOVER, DANGER,
-                   ON_ACCENT, WARN, MONO, DECOR_DISC_A, DECOR_DISC_B,
-                   DECOR_DOT, DECOR_INK, pick, apply_appearance,
-                   strength_color,
-                   tile_colors, asset_candidates)
+                   ON_ACCENT, WARN, MONO, CARD_LINE, apply_appearance,
+                   strength_color, vault_dot, asset_candidates)
 from widgets import (toast_pill, TOAST_GAP, Tooltip, ghost_button, accent_button, field,
                      collect_on_main_thread,
                      strength_widget, modal, fit_modal, safe_grab, confirm,
@@ -69,83 +67,31 @@ REVEAL_MS = 10_000              # a shown password hides itself again
 SEARCH_DEBOUNCE_MS = 150        # wait for a pause in typing before filtering
 
 LOGIN_TILES_PER_ROW = 3
+#: The unlock screen's column, and the height of an account's card.
+LOGIN_WIDTH = 520
+LOGIN_TILE_HEIGHT = 132
 
 HELLO_TEXT = "Unlock with Windows Hello"
-BACKDROP_REDRAW_MS = 60         # the login backdrop waits for a resize to settle
-BACKDROP_MODE_MS = 1000         # how often the login screen looks for a mode change
-BACKDROP_OVERSAMPLE = 3         # painted this many times larger, then scaled down
+
+#: The main window's columns (points): the side bar, and the narrowest the
+#: list and the open entry get. Extra width goes 1 : 3 to the two.
+SIDE_WIDTH = 232
+#: The Settings page's section list, and the widest a setting's help gets.
+SETTINGS_NAV_WIDTH = 260
+SETTINGS_HINT_MAX = 680
+LIST_MIN_WIDTH = 300
+DETAIL_MIN_WIDTH = 380
 
 #: The vault filter's entry that shows every vault of the account.
 ALL_VAULTS = "All vaults"
 
 #: What the Sort menu shows for each of vault.SORT_ORDERS.
 SORT_LABELS = {
-    "modified_desc": "Recently modified",
-    "modified_asc": "Oldest modified",
+    "modified_desc": "Recently changed",
+    "modified_asc": "Oldest changed",
     "name_asc": "Name A → Z",
     "name_desc": "Name Z → A",
 }
-
-
-def backdrop_picture(w, h):
-    """
-    The login backdrop: two soft discs, a padlock, a key and a few dots,
-    with smooth edges. None when the window has no size yet.
-    """
-    from PIL import Image, ImageDraw
-    if w < 2 or h < 2:
-        return None
-    k = BACKDROP_OVERSAMPLE
-    img = Image.new("RGB", (w * k, h * k), pick(BG))
-    green = pick(GREEN)
-    d = ImageDraw.Draw(img)
-
-    def box(x0, y0, x1, y1):
-        return [round(x0 * k), round(y0 * k), round(x1 * k), round(y1 * k)]
-
-    def dot(x, y, r, fill):
-        d.ellipse(box(x - r, y - r, x + r, y + r), fill=fill)
-
-    def stroke(points, fill, width=4):
-        """A line with round ends and joints."""
-        d.line([(round(x * k), round(y * k)) for x, y in points], fill=fill,
-               width=width * k, joint="curve")
-        for x, y in (points[0], points[-1]):
-            dot(x, y, width / 2, fill)
-
-    r1, r2 = max(w, h) * 0.17, max(w, h) * 0.21
-    dot(w * 0.1, h * 0.16, r1, pick(DECOR_DISC_A))
-    dot(w * 0.93, h * 0.9, r2, pick(DECOR_DISC_B))
-
-    # A padlock, top right: a rounded body, a shackle, a keyhole.
-    x, y = w * 0.86, h * 0.2
-    d.arc(box(x - 17, y - 32, x + 17, y + 2), start=180, end=360, fill=green,
-          width=4 * k)
-    stroke([(x - 15, y - 15), (x - 15, y - 4)], green)
-    stroke([(x + 15, y - 15), (x + 15, y - 4)], green)
-    d.rounded_rectangle(box(x - 26, y - 6, x + 26, y + 34), radius=9 * k,
-                        outline=green, width=4 * k)
-    dot(x, y + 11, 4.5, green)
-    stroke([(x, y + 13), (x, y + 21)], green)
-
-    # A key, bottom left: a ring, a shaft, two teeth.
-    x, y = w * 0.15, h * 0.8
-    ink = pick(DECOR_INK)
-    d.ellipse(box(x - 40, y - 18, x - 4, y + 18), outline=ink, width=4 * k)
-    stroke([(x - 5, y), (x + 44, y)], ink)
-    stroke([(x + 30, y), (x + 30, y + 15)], ink)
-    stroke([(x + 42, y), (x + 42, y + 11)], ink)
-
-    for fx, fy in ((0.3, 0.1), (0.7, 0.92), (0.96, 0.48), (0.05, 0.55)):
-        dot(w * fx, h * fy, 4, pick(DECOR_DOT))
-    return img.resize((w, h), Image.LANCZOS)
-
-
-def backdrop_image(w, h):
-    """:func:`backdrop_picture` as an image a Tk canvas can show."""
-    from PIL import ImageTk
-    picture = backdrop_picture(w, h)
-    return None if picture is None else ImageTk.PhotoImage(picture)
 
 
 def _clip(text, limit):
@@ -170,19 +116,114 @@ COPY_ONLY_TIP = ("Copy it into your SSH, SFTP or remote-desktop app; "
                  "SecretSpace never opens these addresses")
 
 
+#: The narrowest the open entry's name may get beside its buttons before
+#: they go under it (points): the mockup's min-width of the title.
+HEADER_MIN_TITLE = 240
+
+
+def header_layout(width, title_width, actions_width, gap,
+                  min_title=HEADER_MIN_TITLE):
+    """
+    Where the open entry's buttons go, and how wide its name may be (all in
+    pixels): ``("beside", room)`` when the name keeps at least
+    ``min_title`` (or all it needs) at the left of the buttons, else
+    ``("below", width)``: the buttons go under the name, and the name wraps
+    at the full width. Nothing is cut off at any width (5.3.0).
+    """
+    room = width - actions_width - gap
+    if room >= min(title_width, min_title):
+        return "beside", max(1, room)
+    return "below", max(1, width)
+
+
+def synced_text(stamp, now=None):
+    """The account's line in the side bar: "Synced 07:31" today, "Synced
+    12 Dec" before, "Not synced yet" without a time (seconds since the
+    epoch, local time)."""
+    if not stamp:
+        return "Not synced yet"
+    moment = time.localtime(stamp)
+    today = time.localtime(now if now is not None else time.time())
+    if moment[:3] == today[:3]:
+        return "Synced " + time.strftime("%H:%M", moment)
+    if moment.tm_year == today.tm_year:
+        return f"Synced {moment.tm_mday} {time.strftime('%b', moment)}"
+    return "Synced " + time.strftime("%b %Y", moment)
+
+
+def last_synced(username):
+    """When this account's vaults were last brought in step with its server
+    on this PC: the newest of their sync bases (written by every sync that
+    changed something), in seconds since the epoch. None if there is none.
+    Only file times are read, before or after the unlock alike."""
+    folder = os.path.join(accounts.account_dir(username), accounts.VAULTS_DIR)
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    times = []
+    for name in names:
+        if name.endswith(vault.BASE_SUFFIX):
+            try:
+                times.append(os.path.getmtime(os.path.join(folder, name)))
+            except OSError:
+                pass
+    return max(times) if times else None
+
+
+#: The width of a label in the open entry's field panel (points).
+FIELD_LABEL_WIDTH = 96
+
+
+def _fit_value(row, value):
+    """
+    Let a value in a field row wrap at the room it has: the row's width
+    less everything else in it, so a long username or address shows whole
+    rather than running under the buttons.
+    """
+    if not hasattr(row, "grid_slaves"):          # (a test's stand-in)
+        return
+
+    def fit(event):
+        try:
+            scale = value._get_widget_scaling()
+            others = sum(w.winfo_reqwidth() for w in row.grid_slaves()
+                         if w is not value)
+            room = max(60, int((event.width - others) / scale) - 2 * SP.l)
+            if value.cget("wraplength") != room:
+                value.configure(wraplength=room)
+        except Exception:
+            pass                          # gone meanwhile
+    row.bind("<Configure>", fit, add="+")
+
+
+def _fit_text(card, label, inset):
+    """A paragraph in a card wraps at the card's width less ``inset``."""
+    def fit(event):
+        try:
+            room = max(80, int(event.width / label._get_widget_scaling())
+                       - inset - SP.xs)
+            if label.cget("wraplength") != room:
+                label.configure(wraplength=room)
+        except Exception:
+            pass
+    card.bind("<Configure>", fit, add="+")
+
+
 class VaultNav:
     """
     The vaults down the left side of the main window: one row each, with its
-    tile, its name and how many entries it has. It answers to the few calls
-    an option menu takes (``configure(values=)``, ``cget("values")``,
-    ``get``, ``set``), which is what the rest of the window speaks.
+    colour's dot, its name and how many entries it has. It answers to the
+    few calls an option menu takes (``configure(values=)``,
+    ``cget("values")``, ``get``, ``set``), which is what the rest of the
+    window speaks.
     """
 
     def __init__(self, parent, command):
         self.frame = ctk.CTkFrame(parent, fg_color="transparent")
         self.frame.grid_columnconfigure(0, weight=1)
         self._command = command
-        self._values, self._notes, self._current = [], {}, None
+        self._values, self._notes, self._dots, self._current = [], {}, {}, None
         self._rows = {}
 
     def winfo_exists(self):
@@ -196,13 +237,16 @@ class VaultNav:
     def get(self):
         return self._current
 
-    def configure(self, values=None, notes=None):
-        """``notes``: what stands at the right of each row (a count)."""
+    def configure(self, values=None, notes=None, dots=None):
+        """``notes``: what stands at the right of each row (a count);
+        ``dots``: each vault's colour (the "All vaults" row has none)."""
         values = self._values if values is None else list(values)
         notes = self._notes if notes is None else dict(notes)
-        if values == self._values and notes == self._notes and self._rows:
+        dots = self._dots if dots is None else dict(dots)
+        if values == self._values and notes == self._notes and \
+                dots == self._dots and self._rows:
             return
-        self._values, self._notes = values, notes
+        self._values, self._notes, self._dots = values, notes, dots
         for child in self.frame.winfo_children():
             child.destroy()
         self._rows = {}
@@ -219,31 +263,43 @@ class VaultNav:
         self._command(label)
 
     def _paint(self):
+        """The picked row: the selected colour, its name bold and green.
+        Only a row whose state changes is drawn again."""
         for label, row in self._rows.items():
-            row.configure(fg_color=CARD if label == self._current
-                          else "transparent")
+            picked = label == self._current
+            if row.picked == picked:
+                continue
+            row.picked = picked
+            row.configure(fg_color=SELECTED if picked else "transparent")
+            row.name.configure(text_color=GREEN if picked else TEXT,
+                               font=F(T.body, "bold" if picked else "semibold"))
+            row.note.configure(text_color=GREEN if picked else MUTED)
 
     def _row(self, index, label):
         row = ctk.CTkFrame(self.frame, fg_color="transparent",
-                           corner_radius=R.inner, height=44)
+                           corner_radius=R.small, height=36)
         row.grid(row=index, column=0, sticky="ew", pady=SP.hair)
         row.grid_columnconfigure(1, weight=1)
-        if label == ALL_VAULTS:
-            bg, ink, letter = GREEN, ON_ACCENT, "≡"
-        else:
-            bg, ink, _ = tile_colors(label)
-            letter = label[:1].upper() or "?"
-        tile = ctk.CTkLabel(row, text=letter, width=28, height=28,
-                            corner_radius=R.small, fg_color=bg, text_color=ink,
-                            font=F(T.small, "bold"))
-        tile.grid(row=0, column=0, padx=(SP.m, SP.m), pady=SP.s)
-        name = ctk.CTkLabel(row, text=_clip(label, 16), anchor="w",
-                            font=F(T.label, "bold"), text_color=TEXT)
-        name.grid(row=0, column=1, sticky="w")
-        note = ctk.CTkLabel(row, text=self._notes.get(label, ""), font=F(T.caption),
-                            text_color=MUTED)
-        note.grid(row=0, column=2, padx=(SP.s, SP.m))
-        for w in (row, tile, name, note):
+        row.picked = None
+        parts = [row]
+        dot = self._dots.get(label)
+        if dot is not None:
+            mark = ctk.CTkFrame(row, width=8, height=8, corner_radius=R.dot,
+                                fg_color=dot)
+            mark.grid(row=0, column=0, padx=(SP.m, 0))
+            parts.append(mark)
+        row.name = ctk.CTkLabel(row, text=_clip(label, 18), anchor="w",
+                                height=20, font=F(T.body, "semibold"),
+                                text_color=TEXT)
+        row.name.grid(row=0, column=1, sticky="w",
+                      padx=(SP.s if dot is not None else SP.m, 0), pady=SP.s)
+        row.note = ctk.CTkLabel(row, text=self._notes.get(label, ""),
+                                height=20, font=F(T.label), text_color=MUTED)
+        row.note.grid(row=0, column=2, padx=(SP.s, SP.m))
+        parts += [row.name, row.note]
+        if len(label) > 18:
+            Tooltip(row.name, label)
+        for w in parts:
             w.bind("<Button-1>",
                    lambda e, label=label: self._dropdown_callback(label))
         return row
@@ -257,7 +313,9 @@ class PasswordManagerGUI:
         collect_on_main_thread(root)
         self.root.title(window_title())
         self.root.geometry("1320x800")
-        self.root.minsize(1120, 640)
+        # Narrow enough for a 1024 px screen: the open entry's header wraps
+        # rather than cutting its name off (5.3.0).
+        self.root.minsize(960, 600)
         self.root.configure(fg_color=BG)
 
         # Every vault of the open account, by id, as account.vault_ids()
@@ -288,8 +346,14 @@ class PasswordManagerGUI:
         self._clip_text = None
         self._idle_job = None
         self._lockout_job = None
-        self._backdrop_job = None
-        self._mode_job = None
+        # When the open account last synced in this session (the side bar's
+        # "Synced 07:31"), and that line itself.
+        self._synced_at = None
+        self.sync_status = None
+        # The main window's columns, hidden (not destroyed) while Settings
+        # shows as a page in their place; the page itself.
+        self.main_shell = None
+        self.settings_page = None
         self._last_activity = time.monotonic()
         self._autolock_seconds = appconfig.DEFAULT_AUTOLOCK_MINUTES * 60
         self._syncing = False
@@ -478,7 +542,7 @@ class PasswordManagerGUI:
                     self.logo_image = ctk.CTkImage(light_image=img,
                                                    dark_image=img, size=(60, 60))
                     self.logo_small = ctk.CTkImage(light_image=img,
-                                                   dark_image=img, size=(32, 32))
+                                                   dark_image=img, size=(24, 24))
                     break
                 except Exception:
                     pass
@@ -488,7 +552,7 @@ class PasswordManagerGUI:
         image = self.logo_small if small else self.logo_image
         if image is not None:
             return ctk.CTkLabel(parent, image=image, text="")
-        size = 32 if small else 60
+        size = 24 if small else 60
         return ctk.CTkLabel(parent, text="P", width=size, height=size,
                             corner_radius=size // 3, fg_color=GREEN,
                             text_color=ON_ACCENT,
@@ -517,18 +581,14 @@ class PasswordManagerGUI:
         if self._search_job:
             self.root.after_cancel(self._search_job)
             self._search_job = None
-        if self._backdrop_job:
-            self.root.after_cancel(self._backdrop_job)
-            self._backdrop_job = None
-        if self._mode_job:
-            self.root.after_cancel(self._mode_job)
-            self._mode_job = None
         for w in self.root.winfo_children():
             w.destroy()
         self._toast = None
         self.entry_list = None
         self.search_entry = None
         self.vault_menu = None
+        self.sync_status = None
+        self.main_shell = self.settings_page = None
 
     # ------------------------------------------------------------------
     # Thin wrappers over widgets.py, so dialog code reads the same as before
@@ -554,12 +614,13 @@ class PasswordManagerGUI:
             self._toast.destroy()
         if self._toast_job:
             self.root.after_cancel(self._toast_job)
-        # Over the open entry's card when there is one, so it never sits
-        # across the card's edge; else at the bottom of the window.
+        # Over the open entry when one shows, else at the bottom of the
+        # window. Both are the window's colour (5.3.0: no card behind the
+        # entry), so its corners are drawn on that.
         host = getattr(self, "detail", None)
         on_card = host is not None and host.winfo_exists() and host.winfo_ismapped()
         room = (host if on_card else self.root).winfo_width() - 2 * TOAST_GAP
-        self._toast = toast_pill(self.root, message, kind, on_card, room)
+        self._toast = toast_pill(self.root, message, kind, False, room)
         self._toast.place(in_=host if on_card else self.root,
                           relx=0.5, rely=1.0, anchor="s", y=-TOAST_GAP)
         # A long message stays long enough to be read.
@@ -716,49 +777,48 @@ class PasswordManagerGUI:
         self._cancel_lockout_timer()
         self._clear()
 
-        # A drawn backdrop behind the card: shapes only, redrawn to the
-        # window's size.
-        backdrop = tk.Canvas(self.root, bg=pick(BG), highlightthickness=0,
-                             bd=0)
-        backdrop.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self._watch_backdrop_mode(backdrop)
-        backdrop.bind("<Configure>",
-                      lambda e: self._backdrop_resized(backdrop, e.width,
-                                                       e.height))
+        # 5.3.0: the plain window, with the accounts as its one picture --
+        # no drawn circles, key or padlock, no card around the form.
+        page = ctk.CTkFrame(self.root, fg_color=BG, corner_radius=0)
+        page.place(relx=0, rely=0, relwidth=1, relheight=1)
+        pad = ctk.CTkFrame(page, fg_color="transparent")
+        pad.place(relx=0.5, rely=0.5, anchor="center")
+        # The column's width: everything below fills it.
+        ctk.CTkFrame(pad, width=LOGIN_WIDTH, height=1,
+                     fg_color="transparent").pack()
 
-        card = ctk.CTkFrame(backdrop, fg_color=CARD, corner_radius=R.dialog,
-                            bg_color=BG)
-        card.place(relx=0.5, rely=0.5, anchor="center")
-        pad = ctk.CTkFrame(card, fg_color="transparent")
-        pad.pack(padx=SP.page, pady=SP.page)
-
-        self._logo(pad).pack()
-        ctk.CTkLabel(pad, text="Welcome back", font=F(T.title, "bold"),
-                     text_color=TEXT).pack(pady=(SP.m, 0))
-        ctk.CTkLabel(pad, text="Pick your account and enter its master "
-                              "password.",
-                     font=F(T.label), text_color=MUTED).pack(pady=(SP.xs, SP.xl))
+        brand = ctk.CTkFrame(pad, fg_color="transparent")
+        brand.pack(fill="x")
+        self._logo(brand, small=True).pack(side="left")
+        ctk.CTkLabel(brand, text="SecretSpace", font=F(T.lead, "bold"),
+                     text_color=TEXT).pack(side="left", padx=(SP.s, 0))
+        ctk.CTkLabel(pad, text="Unlock SecretSpace", font=F(T.display, "bold"),
+                     text_color=TEXT, anchor="w").pack(fill="x",
+                                                       pady=(SP.xxl, 0))
 
         users = accounts.list_accounts()
         last = appconfig.load_config().get("last_username", "")
         self._login_user = last if last in users else (users[0] if users else "")
         self._login_tiles = ctk.CTkFrame(pad, fg_color="transparent")
-        self._login_tiles.pack(fill="x")
+        self._login_tiles.pack(fill="x", pady=(SP.xxl, 0))
         self._draw_login_tiles(users)
 
-        ctk.CTkLabel(pad, text="Master password", font=F(T.small, "bold"),
-                     text_color=MUTED, anchor="w").pack(fill="x", pady=(SP.xl, SP.s))
+        self._pw_label = ctk.CTkLabel(
+            pad, text=self._password_label(), font=F(T.label, "semibold"),
+            text_color=MUTED, anchor="w")
+        self._pw_label.pack(fill="x", pady=(SP.xxl, SP.s))
         pw_row = ctk.CTkFrame(pad, fg_color="transparent")
         pw_row.pack(fill="x")
         pw_row.grid_columnconfigure(0, weight=1)
         self.password_entry = ctk.CTkEntry(
-            pw_row, height=50, corner_radius=R.row, fg_color=INPUT_BG, show="•",
-            border_color=BORDER, font=F(T.lead), placeholder_text="Master password")
+            pw_row, height=48, corner_radius=R.inner, fg_color=INPUT_BG,
+            show="•", border_color=BORDER, font=F(T.lead),
+            placeholder_text="Master password")
         self.password_entry.grid(row=0, column=0, sticky="ew")
         reveal_btn = ctk.CTkButton(
-            pw_row, text="Show", width=64, height=50, corner_radius=R.row,
+            pw_row, text="Show", width=72, height=48, corner_radius=R.inner,
             fg_color="transparent", border_width=1, border_color=BORDER,
-            hover_color=CARD_HOVER, text_color=MUTED, font=F(T.small, "bold"))
+            hover_color=CARD_HOVER, text_color=TEXT, font=F(T.label))
         reveal_btn.grid(row=0, column=1, padx=(SP.s, 0))
 
         def toggle_pw():
@@ -771,40 +831,30 @@ class PasswordManagerGUI:
         reveal_btn.configure(command=toggle_pw)
 
         self.login_error = ctk.CTkLabel(pad, text="", font=F(T.small),
-                                        text_color=DANGER, wraplength=360)
-        self.login_error.pack(pady=(SP.s, SP.hair))
+                                        text_color=DANGER, height=20,
+                                        wraplength=LOGIN_WIDTH)
+        self.login_error.pack(fill="x", pady=(SP.s, SP.s))
 
         self.unlock_button = self._accent_button(
-            pad, self._unlock_text(), self.unlock_vault, width=360)
-        self.unlock_button.configure(height=52, corner_radius=R.row,
+            pad, self._unlock_text(), self.unlock_vault, width=LOGIN_WIDTH)
+        self.unlock_button.configure(height=52, corner_radius=R.inner,
                                      font=F(T.lead, "bold"))
-        self.unlock_button.pack(fill="x", pady=(SP.xs, SP.l))
+        self.unlock_button.pack(fill="x", pady=(0, SP.l))
         self.hello_button = self._ghost_button(
-            pad, HELLO_TEXT, self.unlock_with_hello, width=360)
+            pad, HELLO_TEXT, self.unlock_with_hello, width=LOGIN_WIDTH)
         self.hello_button.configure(height=44)
         self._show_hello()
 
-        links = ctk.CTkFrame(pad, fg_color="transparent")
-        links.pack(fill="x")
-        # 2.x vaults come in through Import once an account is open; an
-        # account used on another device comes in through its server.
-        ctk.CTkButton(links, text="Create an account",
-                      command=self.create_user_dialog, width=10, height=32,
-                      fg_color="transparent", hover_color=CARD_HOVER,
-                      text_color=GREEN, font=F(T.label, "bold")).pack(side="left")
-        ctk.CTkButton(links, text="Sign in from a server",
-                      command=lambda: account_sync_ui.sign_in_dialog(self),
-                      width=10, height=32, fg_color="transparent",
-                      hover_color=CARD_HOVER, text_color=GREEN,
-                      font=F(T.label, "bold")).pack(side="right")
-        ctk.CTkButton(pad, text="Forgot your master password?",
+        foot = ctk.CTkFrame(pad, fg_color="transparent")
+        foot.pack(fill="x")
+        ctk.CTkButton(foot, text="Forgot your master password?",
                       command=lambda: recovery_ui.recover_dialog(
                           self, self._login_user or ""),
                       width=10, height=28, fg_color="transparent",
-                      hover_color=CARD_HOVER, text_color=MUTED,
-                      font=F(T.small)).pack(pady=(SP.s, 0))
-        ctk.CTkLabel(pad, text=version_string(), font=F(T.caption),
-                     text_color=MUTED).pack(pady=(SP.s, 0))
+                      hover_color=CARD_HOVER, text_color=GREEN,
+                      font=F(T.body)).pack(side="left")
+        ctk.CTkLabel(foot, text=version_string(), font=F(T.body),
+                     text_color=MUTED).pack(side="right")
 
         self.password_entry.bind("<Return>", lambda e: self.unlock_vault())
         self.password_entry.focus()
@@ -813,131 +863,104 @@ class PasswordManagerGUI:
             self._begin_lockout(self._login_user,
                                 lockout.remaining(self._login_user))
 
-    def _backdrop_resized(self, canvas, w, h):
-        """Redraw once the window stops changing size, not on every step."""
-        if self._backdrop_job:
-            self.root.after_cancel(self._backdrop_job)
-            self._backdrop_job = None
-        if not canvas.find_all():
-            self._draw_backdrop(canvas, w, h)
-            return
-
-        def draw():
-            self._backdrop_job = None
-            if canvas.winfo_exists():
-                self._draw_backdrop(canvas, w, h)
-        self._backdrop_job = self.root.after(BACKDROP_REDRAW_MS, draw)
-
-    def _watch_backdrop_mode(self, canvas, seen=None):
-        """
-        The backdrop is a painting, not a widget, so it does not turn light
-        or dark by itself: look once a second while the login screen shows,
-        and paint it again when the mode has changed.
-        """
-        self._mode_job = None
-        if not canvas.winfo_exists():
-            return
-        now = ctk.get_appearance_mode()
-        if seen is not None and now != seen:
-            canvas.configure(bg=pick(BG))
-            self._draw_backdrop(canvas, canvas.winfo_width(),
-                                canvas.winfo_height())
-        self._mode_job = self.root.after(
-            BACKDROP_MODE_MS, lambda: self._watch_backdrop_mode(canvas, now))
-
-    def _draw_backdrop(self, canvas, w, h):
-        """
-        The shapes behind the login card. A Tk canvas draws without
-        smoothing, so they are painted larger with Pillow and scaled down;
-        without Pillow the plain canvas shapes still do.
-        """
-        canvas.delete("all")
-        try:
-            image = backdrop_image(w, h)
-        except Exception:
-            image = None
-        if image is None:
-            self._draw_backdrop_plain(canvas, w, h)
-            return
-        canvas.image = image          # Tk keeps no reference of its own
-        canvas.create_image(0, 0, anchor="nw", image=image)
-
-    @staticmethod
-    def _draw_backdrop_plain(canvas, w, h):
-        green, ink = pick(GREEN), pick(DECOR_INK)
-        r1, r2 = max(w, h) * 0.17, max(w, h) * 0.21
-        canvas.create_oval(w * 0.1 - r1, h * 0.16 - r1, w * 0.1 + r1,
-                           h * 0.16 + r1, fill=pick(DECOR_DISC_A), outline="")
-        canvas.create_oval(w * 0.93 - r2, h * 0.9 - r2, w * 0.93 + r2,
-                           h * 0.9 + r2, fill=pick(DECOR_DISC_B), outline="")
-        # A lock, top right.
-        x, y = w * 0.86, h * 0.2
-        canvas.create_rectangle(x - 26, y - 6, x + 26, y + 34, outline=green,
-                                width=4)
-        canvas.create_arc(x - 17, y - 32, x + 17, y + 2, start=0, extent=180,
-                          style="arc", outline=green, width=4)
-        # A key, bottom left.
-        x, y = w * 0.15, h * 0.8
-        canvas.create_oval(x - 40, y - 18, x - 4, y + 18, outline=ink,
-                           width=4)
-        canvas.create_line(x - 4, y, x + 44, y, fill=ink, width=4)
-        canvas.create_line(x + 30, y, x + 30, y + 16, fill=ink, width=4)
-        canvas.create_line(x + 42, y, x + 42, y + 12, fill=ink, width=4)
-        for fx, fy in ((0.3, 0.1), (0.7, 0.92), (0.96, 0.48), (0.05, 0.55)):
-            canvas.create_oval(w * fx - 4, h * fy - 4, w * fx + 4, h * fy + 4,
-                               fill=pick(DECOR_DOT), outline="")
+    def _password_label(self):
+        return ("Master password for " + _clip(self._login_user, 28)
+                if self._login_user else "Master password")
 
     def _draw_login_tiles(self, users):
-        """One tile per account on this PC, plus one to create another."""
+        """One card per account on this PC, plus one to add another."""
         for w in self._login_tiles.winfo_children():
             w.destroy()
         for c in range(LOGIN_TILES_PER_ROW):
             self._login_tiles.grid_columnconfigure(c, weight=1, uniform="tile")
+        names = list(users) + [None]
         if not users:
             ctk.CTkLabel(self._login_tiles,
-                         text="There is no SecretSpace 3 account on this PC yet. "
-                              "Create one, then import your 2.x vaults into "
-                              "it.",
-                         font=F(T.label), text_color=MUTED, wraplength=360).grid(
-                row=0, column=0, columnspan=LOGIN_TILES_PER_ROW)
-            return
-        for i, name in enumerate(users + [None]):
+                         text="There is no SecretSpace account on this PC "
+                              "yet. Add one: a new account, or one you use "
+                              "on another device. 2.x vaults come in "
+                              "through Import once it is open.",
+                         font=F(T.label), text_color=MUTED, anchor="w",
+                         justify="left", wraplength=LOGIN_WIDTH).grid(
+                row=0, column=0, columnspan=LOGIN_TILES_PER_ROW, sticky="w",
+                pady=(0, SP.m))
+        first = 1 if not users else 0
+        for i, name in enumerate(names):
             tile = self._login_tile(name)
-            tile.grid(row=i // LOGIN_TILES_PER_ROW,
-                      column=i % LOGIN_TILES_PER_ROW, padx=SP.s, pady=SP.s,
-                      sticky="ew")
+            tile.grid(row=first + i // LOGIN_TILES_PER_ROW,
+                      column=i % LOGIN_TILES_PER_ROW, sticky="ew",
+                      padx=(0 if i % LOGIN_TILES_PER_ROW == 0 else SP.s, 0),
+                      pady=(0 if i < LOGIN_TILES_PER_ROW else SP.m, 0))
+
+    @staticmethod
+    def account_status(username):
+        """The line under an account on the unlock screen: "Synced 07:31"
+        (or "On a server" before its first sync here), or "This PC only".
+        From account.json and file times: nothing is decrypted."""
+        try:
+            server = accounts._read_any_info(username).get("server")
+        except Exception:
+            return ""
+        if not (isinstance(server, dict) and server.get("url")):
+            return "This PC only"
+        stamp = last_synced(username)
+        return synced_text(stamp) if stamp else "On a server"
 
     def _login_tile(self, name):
         picked = name is not None and name == self._login_user
-        tile = ctk.CTkFrame(self._login_tiles, width=112, height=108,
-                            corner_radius=R.band, border_width=2,
-                            border_color=GREEN if picked else BORDER,
-                            fg_color=SELECTED if picked else CARD)
-        tile.pack_propagate(False)
         if name is None:
-            avatar, letters = self._circle(tile, "+", 50, INPUT_BG, MUTED,
-                                           F(T.glyph_m, "bold"))
-            label = "Add account"
-            command = self.create_user_dialog
+            tile = ctk.CTkFrame(self._login_tiles, width=150,
+                                height=LOGIN_TILE_HEIGHT,
+                                corner_radius=R.row, border_width=1,
+                                border_color=BORDER, fg_color="transparent")
+            tile.pack_propagate(False)
+            top = None                  # its words at the bottom, as the others'
+            caption = ctk.CTkLabel(tile, text="Add account", height=22,
+                                   font=F(T.lead, "bold"), text_color=TEXT,
+                                   anchor="w")
+            line = ctk.CTkLabel(tile, text="New, or from a server", height=18,
+                                font=F(T.label), text_color=MUTED, anchor="w")
+            command = self.add_account_choice
         else:
-            bg, ink, _ = tile_colors(name)
-            avatar, letters = self._circle(tile, _initials(name), 50, bg, ink,
-                                           F(T.glyph_s, "bold"))
-            label = _clip(name, 14)
+            tile = ctk.CTkFrame(self._login_tiles, width=150,
+                                height=LOGIN_TILE_HEIGHT,
+                                corner_radius=R.row,
+                                border_width=2 if picked else 1,
+                                border_color=GREEN if picked else BORDER,
+                                fg_color=SELECTED if picked else CARD)
+            tile.pack_propagate(False)
+            top = ctk.CTkLabel(tile, text=_initials(name), width=40, height=40,
+                               corner_radius=R.button,
+                               fg_color=GREEN if picked else CARD_HOVER,
+                               text_color=ON_ACCENT if picked else TEXT,
+                               font=F(T.label, "bold"))
+            caption = ctk.CTkLabel(tile, text=_clip(name, 14), height=22,
+                                   font=F(T.lead, "bold"), text_color=TEXT,
+                                   anchor="w")
+            line = ctk.CTkLabel(tile, text=self.account_status(name),
+                                height=18, font=F(T.label), text_color=MUTED,
+                                anchor="w")
             command = lambda: self._pick_login_user(name)
-        avatar.pack(pady=(SP.l, SP.s))
-        caption = ctk.CTkLabel(tile, text=label, font=F(T.small, "bold"),
-                               text_color=TEXT)
-        caption.pack()
-        for w in (tile, avatar, letters, caption):
-            w.bind("<Button-1>", lambda e: command())
+        if top is not None:
+            top.pack(anchor="nw", padx=SP.l, pady=(SP.l, 0))
+        line.pack(side="bottom", fill="x", padx=SP.l, pady=(0, SP.l))
+        caption.pack(side="bottom", fill="x", padx=SP.l)
+        tile.caption = caption
+        for w in (tile, top, caption, line):
+            if w is not None:
+                w.bind("<Button-1>", lambda e: command())
         if name is not None and len(name) > 14:
             Tooltip(tile, name)
         return tile
 
+    def add_account_choice(self):
+        """The Add account card: a new account, or one from a server."""
+        dialogs.add_account_choice(self)
+
     def _pick_login_user(self, name):
         self._login_user = name
         self._draw_login_tiles(accounts.list_accounts())
+        self._pw_label.configure(text=self._password_label())
         self._show_hello()
         self._cancel_lockout_timer()
         wait = lockout.remaining(name)
@@ -960,8 +983,8 @@ class PasswordManagerGUI:
         hello_ui.setting(self, parent, hint)
 
     def _unlock_text(self):
-        return (f"Unlock {_clip(self._login_user, 24)}" if self._login_user
-                else "Unlock")
+        # The account is named above the field ("Master password for ...").
+        return "Unlock"
 
     def _begin_lockout(self, username, seconds):
         """Disable unlocking and tick down the remaining wait."""
@@ -1181,6 +1204,7 @@ class PasswordManagerGUI:
         hello.forget(account.username)
         self._session += 1
         self.account = account
+        self._synced_at = None
         self.vaults, self._saved, self.vault_filter = {}, {}, None
         self.vault = loaded                         # the personal vault
         self._saved[account.personal_id] = self._content_mark(loaded)
@@ -1251,138 +1275,168 @@ class PasswordManagerGUI:
     # ==================================================================
     # Main window
     # ==================================================================
-    def _nav_button(self, parent, text, command, picture):
-        """A quiet row of the side bar: an icon and a name."""
+    def _nav_button(self, parent, text, command):
+        """A quiet item of the side bar: its name only."""
         return ctk.CTkButton(
-            parent, text=text, command=command, height=38, corner_radius=R.inner,
+            parent, text=text, command=command, height=34, corner_radius=R.small,
             fg_color="transparent", hover_color=CARD_HOVER, anchor="w",
-            text_color=MUTED, font=F(T.label, "bold"),
-            image=icon(picture, 18, MUTED), compound="left")
+            text_color=MUTED, font=F(T.body))
+
+    @staticmethod
+    def _rule(parent):
+        """A one-pixel line between the main window's columns."""
+        return ctk.CTkFrame(parent, width=1, height=1, corner_radius=0,
+                            fg_color=BORDER)
 
     def show_main_window(self):
         self._clear()
         self.root.grid_columnconfigure(0, weight=1)
         self.root.grid_rowconfigure(1, weight=1)
 
-        # Three columns: the vaults, the entries of the one picked, and the
-        # selected entry.
-        shell = ctk.CTkFrame(self.root, fg_color="transparent")
-        shell.grid(row=1, column=0, sticky="nsew", padx=SP.l, pady=SP.l)
+        # Three columns, edge to edge, a line between them: the vaults, the
+        # entries of the one picked, and the selected entry (5.3.0).
+        shell = ctk.CTkFrame(self.root, fg_color=BG, corner_radius=0)
+        shell.grid(row=1, column=0, sticky="nsew")
+        self.main_shell = shell
         shell.grid_rowconfigure(0, weight=1)
-        shell.grid_columnconfigure(1, weight=1, minsize=320)
-        shell.grid_columnconfigure(2, weight=2, minsize=520)
+        shell.grid_columnconfigure(2, weight=1, minsize=LIST_MIN_WIDTH)
+        shell.grid_columnconfigure(4, weight=3, minsize=DETAIL_MIN_WIDTH)
+        self._rule(shell).grid(row=0, column=1, sticky="ns")
+        self._rule(shell).grid(row=0, column=3, sticky="ns")
 
         # ---- side bar ----
-        side = ctk.CTkFrame(shell, fg_color="transparent", width=204)
-        side.grid(row=0, column=0, sticky="ns", padx=(0, SP.l))
+        side = ctk.CTkFrame(shell, fg_color="transparent", width=SIDE_WIDTH,
+                            corner_radius=0)
+        side.grid(row=0, column=0, sticky="ns")
         side.pack_propagate(False)
 
         brand = ctk.CTkFrame(side, fg_color="transparent")
-        brand.pack(fill="x", padx=SP.s, pady=(SP.s, SP.xl))
+        brand.pack(fill="x", padx=SP.xl, pady=(SP.xl, SP.l))
         self._logo(brand, small=True).pack(side="left")
         ctk.CTkLabel(brand, text="SecretSpace", font=F(T.heading, "bold"),
-                     text_color=TEXT).pack(side="left", padx=(SP.m, 0))
+                     text_color=TEXT).pack(side="left", padx=(SP.s, 0))
 
         # Which vault the list shows. New entries go to the one picked.
         self.vault_menu = VaultNav(side, self._on_vault_pick)
-        self.vault_menu.frame.pack(fill="x")
-        manage = self._nav_button(side, "Manage vaults…", self.vaults_dialog,
-                                  "vaults")
-        manage.pack(fill="x", pady=(SP.s, 0))
+        self.vault_menu.frame.pack(fill="x", padx=SP.m)
+        manage = self._nav_button(side, "Manage vaults…", self.vaults_dialog)
+        manage.pack(fill="x", padx=SP.m, pady=(SP.xs, 0))
         Tooltip(manage, "Add, rename, share or delete vaults")
 
-        # Bottom up: the account, then the places you go occasionally.
-        ctk.CTkLabel(side, text=version_string(), font=F(T.caption),
-                     text_color=MUTED).pack(side="bottom", pady=(SP.s, 0))
-        me = ctk.CTkFrame(side, fg_color=CARD, corner_radius=R.row)
-        me.pack(side="bottom", fill="x")
-        bg, ink, _ = tile_colors(self.current_user)
-        who = ctk.CTkFrame(me, fg_color="transparent")
-        who.pack(fill="x", padx=SP.m, pady=(SP.m, SP.s))
-        self._circle(who, _initials(self.current_user), 34, bg, ink,
-                     F(T.small, "bold"))[0].pack(side="left")
-        ctk.CTkLabel(who, text=_clip(self.current_user, 16),
-                     font=F(T.label, "bold"), text_color=TEXT).pack(
-            side="left", padx=(SP.m, 0))
-        Tooltip(who, "The account you unlocked. Lock to switch to another.")
-        pair = ctk.CTkFrame(me, fg_color="transparent")
-        pair.pack(fill="x", padx=SP.m, pady=(0, SP.m))
-        pair.grid_columnconfigure((0, 1), weight=1, uniform="pair")
-        syn = self._small_button(pair, "Sync", self.sync_now)
-        syn.configure(image=icon("sync", 16), compound="left")
-        syn.grid(row=0, column=0, sticky="ew", padx=(0, SP.xs))
-        Tooltip(syn, "Sync this account with its server (Settings → Sync)")
-        lock = self._small_button(pair, "Lock", self.lock_vault)
-        lock.configure(image=icon("lock", 16), compound="left")
-        lock.grid(row=0, column=1, sticky="ew", padx=(SP.xs, 0))
+        # Bottom up: the account and Lock, then the places you go
+        # occasionally, as quiet words.
+        lock = ctk.CTkButton(
+            side, text="Lock", command=self.lock_vault, height=36,
+            corner_radius=R.small, fg_color="transparent", border_width=1,
+            border_color=BORDER, hover_color=CARD_HOVER, text_color=TEXT,
+            font=F(T.label))
+        lock.pack(side="bottom", fill="x", padx=SP.xl, pady=(SP.xs, SP.xl))
         Tooltip(lock, "Lock the account and sign out")
+        me = ctk.CTkFrame(side, fg_color="transparent")
+        me.pack(side="bottom", fill="x", padx=SP.m)
+        me.grid_columnconfigure(0, weight=1)
+        name = ctk.CTkLabel(me, text=_clip(self.current_user, 14), height=24,
+                            font=F(T.body, "bold"), text_color=TEXT, anchor="w")
+        name.grid(row=0, column=0, sticky="w", padx=(SP.s, 0), pady=SP.s)
+        Tooltip(name, "The account you unlocked. Lock to switch to another.")
+        self.sync_status = ctk.CTkButton(
+            me, text=self._sync_status_text(), command=self.sync_now, width=10,
+            height=28, corner_radius=R.small, fg_color="transparent",
+            hover_color=CARD_HOVER, text_color=MUTED, font=F(T.label))
+        self.sync_status.grid(row=0, column=1, sticky="e")
+        Tooltip(self.sync_status, "Sync this account with its server now "
+                                  "(Settings → Sync and server)")
+        self._rule(side).pack(side="bottom", fill="x", padx=SP.m,
+                              pady=(SP.s, 0))
 
-        gear = self._nav_button(side, "Settings", self.settings_dialog,
-                                "settings")
-        gear.pack(side="bottom", fill="x", pady=(0, SP.m))
-        imp = self._nav_button(side, "Import", self.import_dialog, "import")
-        imp.pack(side="bottom", fill="x")
+        gear = self._nav_button(side, "Settings", self.settings_dialog)
+        gear.pack(side="bottom", fill="x", padx=SP.m)
+        imp = self._nav_button(side, "Import", self.import_dialog)
+        imp.pack(side="bottom", fill="x", padx=SP.m)
         Tooltip(imp, "Import a 2.x vault, or a CSV or JSON file")
         gen = self._nav_button(side, "Password generator",
-                               self.generator_dialog, "key")
-        gen.pack(side="bottom", fill="x")
+                               self.generator_dialog)
+        gen.pack(side="bottom", fill="x", padx=SP.m)
         Tooltip(gen, "Make a strong password")
         # The archive: somewhere you go occasionally; its count tells you
         # there is something in it.
         self.archive_btn = self._nav_button(side, "Archive",
-                                            self.archive_dialog, "archive")
-        self.archive_btn.pack(side="bottom", fill="x")
+                                            self.archive_dialog)
+        self.archive_btn.pack(side="bottom", fill="x", padx=SP.m)
         Tooltip(self.archive_btn, "Entries you removed, kept so they can be "
                                   "restored")
 
         # ---- the entries ----
-        left = ctk.CTkFrame(shell, fg_color="transparent")
-        left.grid(row=0, column=1, sticky="nsew", padx=(0, SP.l))
+        left = ctk.CTkFrame(shell, fg_color="transparent", corner_radius=0,
+                            width=LIST_MIN_WIDTH)
+        left.grid(row=0, column=2, sticky="nsew")
         left.grid_rowconfigure(2, weight=1)
         left.grid_columnconfigure(0, weight=1)
 
         top = ctk.CTkFrame(left, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="ew")
+        top.grid(row=0, column=0, sticky="ew", padx=SP.l, pady=(SP.xl, SP.m))
         top.grid_columnconfigure(0, weight=1)
         self.search_entry = ctk.CTkEntry(
-            top, height=46, corner_radius=R.inner, fg_color=CARD,
-            border_color=CARD, font=F(T.body),
+            top, height=40, corner_radius=R.button, fg_color=INPUT_BG,
+            border_width=1, border_color=BORDER, font=F(T.body),
             placeholder_text="Search   (Ctrl+F)")
         self.search_entry.grid(row=0, column=0, sticky="ew")
         self.search_entry.bind("<KeyRelease>", self._on_search)
         add = ctk.CTkButton(
-            top, text="+", command=self.add_account_dialog, width=46,
-            height=46, corner_radius=R.inner, fg_color=GREEN,
-            hover_color=GREEN_HOVER, text_color=ON_ACCENT, font=F(T.glyph_m, "bold"))
-        add.grid(row=0, column=1, padx=(SP.m, 0))
+            top, text="Add", command=self.add_account_dialog, width=64,
+            height=40, corner_radius=R.button, fg_color=GREEN,
+            hover_color=GREEN_HOVER, text_color=ON_ACCENT,
+            font=F(T.body, "bold"))
+        add.grid(row=0, column=1, padx=(SP.s, 0))
         Tooltip(add, "Add an entry")
 
         info = ctk.CTkFrame(left, fg_color="transparent")
-        info.grid(row=1, column=0, sticky="ew", pady=(SP.m, SP.s))
-        self.all_chip = ctk.CTkLabel(info, text="", font=F(T.small, "bold"),
-                                     text_color=MUTED)
-        self.all_chip.pack(side="left", padx=(SP.s, 0))
+        info.grid(row=1, column=0, sticky="ew", padx=SP.l, pady=(0, SP.xs))
+        self.all_chip = ctk.CTkLabel(info, text="", font=F(T.label),
+                                     text_color=MUTED, height=24)
+        self.all_chip.pack(side="left")
         sort_menu = ctk.CTkOptionMenu(
-            info, width=160, height=32, corner_radius=R.button,
+            info, width=150, height=26, corner_radius=R.small,
             values=[SORT_LABELS[o] for o in SORT_ORDERS],
-            fg_color=CARD, button_color=CARD,
-            button_hover_color=CARD_HOVER, text_color=TEXT, font=F(T.small),
+            fg_color=BG, button_color=BG,
+            button_hover_color=CARD_HOVER, text_color=MUTED, font=F(T.label),
             dropdown_fg_color=CARD, dropdown_hover_color=CARD_HOVER,
-            dropdown_text_color=TEXT, command=self._on_sort)
+            dropdown_text_color=TEXT, anchor="e", command=self._on_sort)
         sort_menu.set(SORT_LABELS[self.sort_order])
         sort_menu.pack(side="right")
 
-        # Rows are cards of their own, straight on the window colour. Only
+        # A dense list: rows edge to edge with a hairline under each. Only
         # the rows on screen are built (entry_list).
         self.entry_list = EntryList(left, self._row_view, self._select,
                                     on_type=self._type_to_search)
         self.entry_list.frame.grid(row=2, column=0, sticky="nsew")
 
-        self.detail = ctk.CTkFrame(shell, fg_color=CARD, corner_radius=R.panel)
-        self.detail.grid(row=0, column=2, sticky="nsew")
+        # The open entry, straight on the window colour. It asks for no
+        # width of its own: its column decides, and its header wraps.
+        self.detail = ctk.CTkFrame(shell, fg_color=BG, corner_radius=0,
+                                   width=DETAIL_MIN_WIDTH)
+        self.detail.grid(row=0, column=4, sticky="nsew")
+        self.detail.pack_propagate(False)
 
         self.refresh_account_list()
         self._start_idle_timer()
+
+    # ------------------------------------------------------------------
+    # The account's sync line in the side bar
+    # ------------------------------------------------------------------
+    def _sync_status_text(self):
+        account = getattr(self, "account", None)
+        if account is None or not account.server:
+            return "This PC only"
+        return synced_text(self._synced_at or last_synced(account.username))
+
+    def sync_finished(self, kind):
+        """Called by every sync at its end (sync_ui._finish): one that went
+        through moves the side bar's "Synced" time on."""
+        if kind == "info":
+            self._synced_at = time.time()
+        if self.sync_status is not None and self.sync_status.winfo_exists():
+            self.sync_status.configure(text=self._sync_status_text())
 
     def _type_to_search(self, char):
         """A letter typed in the list goes on in the search box."""
@@ -1438,13 +1492,19 @@ class PasswordManagerGUI:
             notes[name] = (f"shared · {count}"
                            if self.account.is_shared(vault_id) else str(count))
         notes[ALL_VAULTS] = str(everything)
+        dots = {name: self.vault_colour(v) for v, name in zip(self.vaults, names)}
         # One vault needs no "all of them".
         self.vault_menu.configure(
             values=names if len(names) < 2 else [ALL_VAULTS] + names,
-            notes=notes)
+            notes=notes, dots=dots)
         self.vault_menu.set(self.vault_name(self.vault_filter)
                             if self.vault_filter in self.vaults
                             else (ALL_VAULTS if len(names) > 1 else names[0]))
+
+    def vault_colour(self, vault_id):
+        """The vault's dot colour (theme.vault_dot)."""
+        personal = vault_id == getattr(self.account, "personal_id", None)
+        return vault_dot(vault_id, personal=personal)
 
     def _row_label(self, acc):
         """The vault's name on a row -- only where rows of several vaults
@@ -1524,7 +1584,8 @@ class PasswordManagerGUI:
 
     def _row_view(self, acc):
         """What an entry's row shows: (site, the line under it, when it
-        changed, its vault's name, whether that name is shown)."""
+        changed, its vault's name, whether that name is shown, the vault's
+        dot colour)."""
         subtitle = acc["username"] or "—"
         extras = [name for name, key in (("2FA", "totp"), ("note", "notes"))
                   if acc.get(key)]
@@ -1536,7 +1597,8 @@ class PasswordManagerGUI:
         where = self._row_where(acc)
         return (_clip(acc["site"], 30), subtitle,
                 history_ui.short_when(acc.get("updated_at", "")),
-                _clip(where, 16) if where else "", bool(self._row_label(acc)))
+                _clip(where, 16) if where else "", bool(self._row_label(acc)),
+                self.vault_colour(self._entry_vault.get(acc["id"])))
 
     def _select(self, eid):
         self._selected_id = eid
@@ -1578,6 +1640,7 @@ class PasswordManagerGUI:
 
     def _show_detail(self):
         self._cancel_reveal()
+        self._header_relayout = None
         for w in self.detail.winfo_children():
             w.destroy()
         acc = self._selected_entry()
@@ -1590,164 +1653,266 @@ class PasswordManagerGUI:
                          font=F(T.label), text_color=MUTED).pack(pady=(SP.xs, 0))
             return
 
-        bg, ink, band_color = tile_colors(acc["site"])
-        band = ctk.CTkFrame(self.detail, fg_color=band_color, corner_radius=R.band,
-                            height=112)
-        band.pack(fill="x", padx=SP.s, pady=(SP.s, 0))
-        band.grid_propagate(False)
-        band.grid_columnconfigure(1, weight=1)
-        band.grid_rowconfigure(0, weight=1)
-        ctk.CTkLabel(band, text=(acc["site"][:1].upper() or "?"), width=72,
-                     height=72, corner_radius=R.panel, fg_color=bg, text_color=ink,
-                     bg_color=band_color, font=F(T.glyph_l, "bold")).grid(
-            row=0, column=0, padx=(SP.xxl, SP.xl))
-        names = ctk.CTkFrame(band, fg_color="transparent")
-        names.grid(row=0, column=1, sticky="w")
-        ctk.CTkLabel(names, text=_clip(acc["site"], 34), font=F(T.title, "bold"),
-                     text_color=TEXT, anchor="w").pack(anchor="w")
-        changed = acc.get("updated_at")
-        line = ("Last changed " + history_ui.local_time(changed)) if changed else ""
-        home = self._entry_vault.get(acc["id"])
-        writable = self.entry_writable(acc["id"])
-        # In a vault other people are in, a change has a name.
-        if line and acc.get("updated_by") and self.account.is_shared(home):
-            line += " by " + _clip(acc["updated_by"], 24)
-        # The vault's name on a line of its own: beside the date it ran
-        # under the buttons.
-        if len(self.vaults) > 1:
-            line += ("\n" if line else "") + "In " + _clip(self.vault_name(
-                self._entry_vault.get(acc["id"])), 28)
-        if self.account.is_shared(home):
-            line += " · shared" if line else "Shared"
-        ctk.CTkLabel(names, text=line, font=F(T.small), text_color=MUTED,
-                     anchor="w", justify="left").pack(anchor="w")
-        actions = ctk.CTkFrame(band, fg_color="transparent")
-        actions.grid(row=0, column=2, padx=(SP.s, SP.xxl))
-        if writable:
-            edit = self._ghost_button(actions, "Edit",
-                                      lambda: self.account_dialog(acc),
-                                      width=92)
-            edit.configure(image=icon("edit", 16), compound="left")
-            edit.pack(side="left", padx=(0, SP.s))
-            arch = self._ghost_button(actions, "Archive",
-                                      lambda: self._archive_account(acc),
-                                      width=112)
-            arch.configure(image=icon("archive", 16), compound="left")
-            arch.pack(side="left")
-            Tooltip(arch, "Move to archive — restorable, and it still syncs "
-                          "the removal to your other PCs")
-        else:
-            only = ctk.CTkLabel(actions, text="Read only", font=F(T.small, "bold"),
-                                text_color=MUTED, fg_color=CARD,
-                                corner_radius=R.small, width=92, height=32)
-            only.pack(side="left")
-            Tooltip(only, self.read_only_reason(acc["id"]) +
-                    ": you can see and copy")
+        self._detail_header(acc)
 
-        scroll = ctk.CTkScrollableFrame(self.detail, fg_color=CARD,
-                                        corner_radius=0)
-        scroll.pack(fill="both", expand=True, padx=SP.l, pady=(SP.l, SP.l))
+        body = ctk.CTkScrollableFrame(self.detail, fg_color=BG,
+                                      corner_radius=0)
+        body.pack(fill="both", expand=True, padx=(SP.l, SP.xs),
+                  pady=(0, SP.l))
 
+        # The fields in one panel, a row each: label, value, its buttons.
+        panel = ctk.CTkFrame(body, fg_color=CARD, corner_radius=R.row,
+                             border_width=1, border_color=BORDER)
+        panel.pack(fill="x", padx=(SP.m, SP.m), pady=(SP.xs, 0))
+        panel.rows = 0
+        self._username_box(panel, acc)
+        self._password_box(panel, acc)
         if acc.get("url"):
-            self._web_box(scroll, acc).pack(fill="x", padx=SP.s,
-                                            pady=(0, SP.l))
-
-        fields = ctk.CTkFrame(scroll, fg_color="transparent")
-        fields.pack(fill="x", padx=SP.s)
-        fields.grid_columnconfigure((0, 1), weight=1, uniform="field")
-        self._username_box(fields, acc).grid(row=0, column=0, sticky="nsew",
-                                             padx=(0, SP.s))
-        self._password_box(fields, acc).grid(row=0, column=1, sticky="nsew",
-                                             padx=(SP.s, 0))
-
-        self._strength_row(scroll, acc.get("password", ""))
-
+            self._web_box(panel, acc)
         if acc.get("totp"):
-            self._totp_box(scroll, acc).pack(fill="x", padx=SP.s, pady=(SP.l, 0))
+            self._totp_box(panel, acc)
+        self._strength_row(panel, acc.get("password", ""))
 
-        self._section_title(scroll, "Notes")
-        ctk.CTkLabel(scroll, text=acc.get("notes") or "No notes.",
-                     font=F(T.label), text_color=TEXT if acc.get("notes") else MUTED,
-                     wraplength=520, justify="left", anchor="w").pack(
-            anchor="w", fill="x", padx=SP.s)
+        # Notes and History, side by side; an unfolded history takes the
+        # whole width under them.
+        lower = ctk.CTkFrame(body, fg_color="transparent")
+        lower.pack(fill="x", padx=(SP.m, SP.m), pady=(SP.l, SP.l))
+        lower.grid_columnconfigure((0, 1), weight=1, uniform="lower")
+        notes = self._card(lower, "Notes")
+        notes.grid(row=0, column=0, sticky="nsew", padx=(0, SP.s))
+        text = ctk.CTkLabel(notes, text=acc.get("notes") or "No notes.",
+                            font=F(T.body),
+                            text_color=TEXT if acc.get("notes") else MUTED,
+                            wraplength=240, justify="left", anchor="w")
+        text.pack(anchor="w", fill="x", padx=SP.l, pady=(0, SP.l))
+        _fit_text(notes, text, 2 * SP.l)
 
         count = len(acc.get("history") or [])
-        self._section_title(
-            scroll, f"History  ·  {count} earlier version"
-                    f"{'s' if count != 1 else ''}")
-        self._history_section(scroll, acc, count)
+        history = self._card(lower, "History")
+        history.grid(row=0, column=1, sticky="nsew", padx=(SP.s, 0))
+        self._history_section(history, acc, count, lower, notes)
 
-    def _history_section(self, scroll, acc, count):
-        """
-        The earlier versions, folded: each is a row of labels and buttons
-        (~25 widgets), so ten of them made opening an entry slow. They are
-        built when asked for, and stay open for this entry until another is
-        picked (a Revert or a Clear rebuilds the pane with them open).
-        """
-        def show():
-            self._history_open = acc["id"] if count else None
-            if button is not None:
-                button.destroy()
-            history_ui.panel(self, scroll, acc).pack(fill="x", padx=SP.s,
-                                                     pady=(0, SP.s))
+    def _card(self, parent, title):
+        """A panel of the open entry with its heading in bold."""
+        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=R.row,
+                            border_width=1, border_color=BORDER)
+        ctk.CTkLabel(card, text=title, font=F(T.body, "bold"), height=22,
+                     text_color=TEXT, anchor="w").pack(
+            anchor="w", fill="x", padx=SP.l, pady=(SP.l, SP.xs))
+        return card
 
-        button = None
-        if not count or self._history_open == acc["id"]:
-            return show()               # none yet says how it fills: cheap
-        self._history_open = None
-        button = self._ghost_button(scroll, f"Show history ({count})", show,
-                                    width=170)
-        button.pack(anchor="w", padx=SP.s, pady=(0, SP.s))
-
-    def _section_title(self, parent, text):
-        ctk.CTkLabel(parent, text=text, font=F(T.small, "bold"), text_color=MUTED,
-                     anchor="w").pack(anchor="w", padx=SP.s, pady=(SP.xl, SP.s))
-
-    def _field_box(self, parent, label):
-        box = ctk.CTkFrame(parent, fg_color=INPUT_BG, corner_radius=R.card)
-        box.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(box, text=label, font=F(T.small, "bold"), text_color=MUTED,
-                     anchor="w").grid(row=0, column=0, sticky="w",
-                                      padx=SP.l, pady=(SP.m, 0))
-        return box
-
-    def _small_button(self, parent, text, command, accent=False, width=60):
+    def _header_button(self, parent, text, command, accent=False):
         return ctk.CTkButton(
-            parent, text=text, command=command, width=width, height=36,
+            parent, text=text, command=command, width=10, height=38,
             corner_radius=R.button,
             fg_color=GREEN if accent else "transparent",
             hover_color=GREEN_HOVER if accent else CARD_HOVER,
             border_width=0 if accent else 1, border_color=BORDER,
-            text_color=ON_ACCENT if accent else TEXT, font=F(T.small, "bold"))
+            text_color=ON_ACCENT if accent else TEXT,
+            font=F(T.body, "bold" if accent else "normal"))
+
+    def _meta_line(self, acc):
+        """The one quiet line under the name: "Personal · changed today
+        07:29" (the vault only when there are several)."""
+        home = self._entry_vault.get(acc["id"])
+        parts = []
+        if len(self.vaults) > 1:
+            parts.append(_clip(self.vault_name(home), 28))
+        changed = acc.get("updated_at")
+        if changed:
+            when = "changed " + history_ui.changed_when(changed)
+            # In a vault other people are in, a change has a name.
+            if acc.get("updated_by") and self.account.is_shared(home):
+                when += " by " + _clip(acc["updated_by"], 24)
+            parts.append(when)
+        if self.account.is_shared(home):
+            parts.append("shared")
+        line = " · ".join(parts)
+        return line[:1].upper() + line[1:]
+
+    def _detail_header(self, acc):
+        """
+        The name in bold, one quiet line under it, and the buttons: Edit and
+        Archive quiet, Copy password the one green action. At the right of
+        the name while it has room, else under it -- the name wraps and is
+        never cut off (5.3.0).
+        """
+        head = ctk.CTkFrame(self.detail, fg_color="transparent")
+        head.pack(fill="x", padx=SP.dialog, pady=(SP.dialog, SP.xl))
+        head.grid_columnconfigure(0, weight=1)
+        title_font = F(T.title, "bold")
+        title = ctk.CTkLabel(head, text=acc["site"], font=title_font,
+                             text_color=TEXT, anchor="w", justify="left")
+        title.grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(head, text=self._meta_line(acc), font=F(T.body),
+                     text_color=MUTED, anchor="w", justify="left",
+                     height=22).grid(row=1, column=0, sticky="w",
+                                     pady=(SP.xs, 0))
+        actions = ctk.CTkFrame(head, fg_color="transparent")
+        if self.entry_writable(acc["id"]):
+            self._header_button(actions, "Edit",
+                                lambda: self.account_dialog(acc)).pack(
+                side="left", padx=(0, SP.s))
+            arch = self._header_button(actions, "Archive",
+                                       lambda: self._archive_account(acc))
+            arch.pack(side="left", padx=(0, SP.s))
+            Tooltip(arch, "Move to archive — restorable, and it still syncs "
+                          "the removal to your other PCs")
+        else:
+            only = ctk.CTkLabel(actions, text="Read only", font=F(T.label),
+                                text_color=MUTED, fg_color=CARD,
+                                corner_radius=R.small, width=92, height=38)
+            only.pack(side="left", padx=(0, SP.s))
+            Tooltip(only, self.read_only_reason(acc["id"]) +
+                    ": you can see and copy")
+        copy_pw = self._header_button(
+            actions, "Copy password",
+            lambda: self._copy(acc["password"], "Password copied",
+                               sensitive=True), accent=True)
+        copy_pw.pack(side="left")
+        Tooltip(copy_pw, "Copy password — cleared after "
+                         f"{CLIPBOARD_CLEAR_MS // 1000}s, but Windows "
+                         "clipboard history (Win+V) may keep its own copy")
+        # The name's width on one line, in pixels (the font is unscaled).
+        natural = title_font.measure(acc["site"])
+        state = {"where": None, "wrap": None}
+
+        def relayout(width=None):
+            """Lay the header out for ``width`` pixels (its own, by default)."""
+            if not title.winfo_exists():
+                return
+            width = width or head.winfo_width()
+            if width <= 1:
+                return
+            scale = title._get_widget_scaling()
+            where, room = header_layout(
+                width, natural * scale, actions.winfo_reqwidth(),
+                round(SP.l * scale), round(HEADER_MIN_TITLE * scale))
+            if where != state["where"]:
+                state["where"] = where
+                actions.grid_forget()
+                if where == "beside":
+                    actions.grid(row=0, column=1, rowspan=2, sticky="ne",
+                                 padx=(SP.l, 0))
+                else:
+                    actions.grid(row=2, column=0, columnspan=2, sticky="w",
+                                 pady=(SP.m, 0))
+            wrap = max(40, int(room / scale))
+            if wrap != state["wrap"]:
+                state["wrap"] = wrap
+                title.configure(wraplength=wrap)
+
+        actions.grid(row=0, column=1, rowspan=2, sticky="ne", padx=(SP.l, 0))
+        state["where"] = "beside"
+        head.bind("<Configure>", lambda e: relayout(e.width), add="+")
+        # For the tests: a withdrawn window is never given a width.
+        self._header_relayout = relayout
+        self._header_actions = actions
+        self._header_title = title
+
+    def _history_section(self, card, acc, count, lower, notes):
+        """
+        The earlier versions, folded: each is a row of labels and buttons
+        (~25 widgets), so ten of them made opening an entry slow. They are
+        built when asked for, and stay open for this entry until another is
+        picked (a Revert or a Clear rebuilds the pane with them open). Open,
+        the History card takes the whole width under Notes.
+        """
+        if not count:
+            self._history_open = None
+            text = ctk.CTkLabel(card, text="No earlier versions yet. Each edit "
+                                           "keeps the one it replaces.",
+                                font=F(T.body), text_color=MUTED,
+                                wraplength=240, justify="left", anchor="w")
+            text.pack(anchor="w", fill="x", padx=SP.l, pady=(0, SP.l))
+            _fit_text(card, text, 2 * SP.l)
+            return
+
+        def show():
+            self._history_open = acc["id"]
+            for w in folded:
+                w.destroy()
+            notes.grid_configure(columnspan=2, padx=0)
+            card.grid_configure(row=1, column=0, columnspan=2, padx=0,
+                                pady=(SP.l, 0))
+            history_ui.panel(self, card, acc, bare=True).pack(
+                fill="x", padx=SP.s, pady=(0, SP.m))
+
+        folded = []
+        if self._history_open == acc["id"]:
+            return show()
+        self._history_open = None
+        line = ctk.CTkLabel(
+            card, text=f"{count} earlier version{'s' if count != 1 else ''}, "
+                       f"newest first. The last {vault.HISTORY_LIMIT} are kept.",
+            font=F(T.body), text_color=MUTED, wraplength=240, justify="left",
+            anchor="w")
+        line.pack(anchor="w", fill="x", padx=SP.l)
+        _fit_text(card, line, 2 * SP.l)
+        button = self._small_button(card, f"Show history ({count})", show,
+                                    width=150)
+        button.pack(anchor="w", padx=SP.l, pady=(SP.m, SP.l))
+        folded += [line, button]
+
+    def _field_box(self, panel, label):
+        """
+        One row of the open entry's field panel, under a line when it is
+        not the first: its label (quiet) in column 0. The value goes in
+        column 1, a note in 2, the buttons from 3 on.
+        """
+        if panel.rows:
+            ctk.CTkFrame(panel, height=1, corner_radius=0,
+                         fg_color=CARD_LINE).pack(fill="x", padx=SP.hair)
+        panel.rows += 1
+        row = ctk.CTkFrame(panel, fg_color="transparent")
+        row.pack(fill="x", padx=SP.l, pady=SP.m)
+        row.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(row, text=label, width=FIELD_LABEL_WIDTH, height=32,
+                     anchor="w", font=F(T.label), text_color=MUTED).grid(
+            row=0, column=0, sticky="w")
+        return row
+
+    def _small_button(self, parent, text, command, accent=False, width=60):
+        return ctk.CTkButton(
+            parent, text=text, command=command, width=width, height=32,
+            corner_radius=R.small,
+            fg_color=GREEN if accent else "transparent",
+            hover_color=GREEN_HOVER if accent else CARD_HOVER,
+            border_width=0 if accent else 1, border_color=BORDER,
+            text_color=ON_ACCENT if accent else TEXT,
+            font=F(T.label, "bold" if accent else "normal"))
 
     def _web_box(self, parent, acc):
-        """The address as a link: a left click opens it in the default
-        browser. Only http/https ever opens (weblink.py); an ssh://,
-        sftp:// or rdp:// address is shown in full, with Copy only."""
+        """The address: an http/https one opens in the default browser
+        (Open, or a click on it); only those ever open (weblink.py). An
+        ssh://, sftp:// or rdp:// address is shown in full, with Copy
+        only."""
         box = self._field_box(parent, "Address")
         address = acc.get("url", "")
         link = weblink.openable(address)
-        text = _clip(weblink.display(address), 52)
+        text = _clip(weblink.display(address), 60)
+        shown = ctk.CTkLabel(box, text=text, text_color=TEXT, anchor="w",
+                             justify="left", font=F(T.lead, "semibold"),
+                             **({"cursor": "hand2"} if link else {}))
         if link:
-            shown = ctk.CTkLabel(
-                box, text=text, text_color=GREEN, anchor="w", cursor="hand2",
-                font=ctk.CTkFont(family=FONT, size=T.lead, weight="bold",
-                                 underline=True))
             shown.bind("<Button-1>", lambda e: self._open_link(address))
             Tooltip(shown, "Open " + _clip(link, 60) + " in your browser")
         else:
             # ssh://, sftp:// or rdp://, or written by an older or another
             # program: shown, never opened.
-            shown = ctk.CTkLabel(box, text=text, text_color=TEXT, anchor="w",
-                                 font=F(T.lead, "bold"))
             Tooltip(shown, COPY_ONLY_TIP if weblink.copy_only(address)
                     else "Not a web link (only http:// and https:// open)")
-        shown.grid(row=1, column=0, sticky="w", padx=SP.l,
-                   pady=(SP.hair, SP.m))
+        shown.grid(row=0, column=1, sticky="w", padx=(SP.l, SP.s))
+        _fit_value(box, shown)
         copy_url = self._small_button(
             box, "Copy", lambda: self._copy(address, ADDRESS_COPIED))
-        copy_url.grid(row=0, column=1, rowspan=2, padx=(SP.xs, SP.m))
+        copy_url.grid(row=0, column=3, padx=(SP.xs, 0))
         Tooltip(copy_url, "Copy address")
+        if link:
+            go = self._small_button(box, "Open",
+                                    lambda: self._open_link(address))
+            go.grid(row=0, column=4, padx=(SP.xs, 0))
+            Tooltip(go, "Open " + _clip(link, 60) + " in your browser")
         return box
 
     def _open_link(self, address):
@@ -1756,23 +1921,26 @@ class PasswordManagerGUI:
 
     def _username_box(self, parent, acc):
         box = self._field_box(parent, "Username")
-        ctk.CTkLabel(box, text=_clip(acc["username"] or "—", 26),
-                     font=F(T.lead, "bold"), text_color=TEXT, anchor="w").grid(
-            row=1, column=0, sticky="w", padx=SP.l, pady=(SP.hair, SP.m))
+        value = ctk.CTkLabel(box, text=_clip(acc["username"] or "—", 60),
+                             font=F(T.lead, "semibold"), text_color=TEXT,
+                             anchor="w", justify="left")
+        value.grid(row=0, column=1, sticky="w", padx=(SP.l, SP.s))
+        _fit_value(box, value)
         copy_user = self._small_button(
             box, "Copy", lambda: self._copy(acc["username"], "Username copied"))
-        copy_user.grid(row=0, column=1, rowspan=2, padx=(SP.xs, SP.m))
+        copy_user.grid(row=0, column=3, padx=(SP.xs, 0))
         Tooltip(copy_user, "Copy username")
         return box
 
     def _password_box(self, parent, acc):
+        """The password, hidden; Show shows it for a while. Copying it is
+        the header's green button."""
         box = self._field_box(parent, "Password")
-        pwd = ctk.CTkLabel(box, text="•" * 12, anchor="w",
+        pwd = ctk.CTkLabel(box, text="•" * 12, anchor="w", justify="left",
                            font=ctk.CTkFont(family=MONO, size=T.lead),
                            text_color=TEXT)
-        pwd.grid(row=1, column=0, sticky="w", padx=SP.l, pady=(SP.hair, SP.m))
-        buttons = ctk.CTkFrame(box, fg_color="transparent")
-        buttons.grid(row=0, column=1, rowspan=2, padx=(SP.xs, SP.m))
+        pwd.grid(row=0, column=1, sticky="w", padx=(SP.l, SP.s))
+        _fit_value(box, pwd)
 
         def toggle():
             self._cancel_reveal()
@@ -1780,21 +1948,13 @@ class PasswordManagerGUI:
                 pwd.configure(text="•" * 12)
                 show.configure(text="Show")
             else:
-                pwd.configure(text=_clip(acc["password"], 24) or "—")
+                pwd.configure(text=_clip(acc["password"], 64) or "—")
                 show.configure(text="Hide")
                 self._reveal_job = self.root.after(REVEAL_MS, toggle)
 
-        show = self._small_button(buttons, "Show", toggle)
-        show.pack(side="left", padx=(0, SP.s))
+        show = self._small_button(box, "Show", toggle)
+        show.grid(row=0, column=3, padx=(SP.xs, 0))
         Tooltip(show, "Show / hide password")
-        copy_pw = self._small_button(
-            buttons, "Copy",
-            lambda: self._copy(acc["password"], "Password copied",
-                               sensitive=True), accent=True)
-        copy_pw.pack(side="left")
-        Tooltip(copy_pw, "Copy password — cleared after "
-                         f"{CLIPBOARD_CLEAR_MS // 1000}s, but Windows "
-                         "clipboard history (Win+V) may keep its own copy")
         return box
 
     def _totp_box(self, parent, acc):
@@ -1806,33 +1966,31 @@ class PasswordManagerGUI:
         box = self._field_box(parent, "2FA code")
         problem = totp.check(acc.get("totp", ""))
         if problem:
-            ctk.CTkLabel(box, text="No codes from this secret: " + problem,
-                         font=F(T.small), text_color=WARN, wraplength=440,
-                         justify="left", anchor="w").grid(
-                row=1, column=0, columnspan=2, sticky="w", padx=SP.l,
-                pady=(SP.hair, SP.m))
+            note = ctk.CTkLabel(box, text="No codes from this secret: " + problem,
+                                font=F(T.label), text_color=WARN,
+                                wraplength=300, justify="left", anchor="w")
+            note.grid(row=0, column=1, columnspan=3, sticky="w",
+                      padx=(SP.l, 0))
+            _fit_value(box, note)
             return box
 
         params = totp.parse(acc["totp"])
         masked = totp.spaced("•" * params.digits)
-        hint = "Hidden — Show asks for your master password"
         shown = ctk.CTkLabel(box, text=masked, anchor="w",
-                             font=ctk.CTkFont(family=MONO, size=T.code,
+                             font=ctk.CTkFont(family=MONO, size=T.lead,
                                               weight="bold"),
                              text_color=TEXT)
-        shown.grid(row=1, column=0, sticky="w", padx=SP.l, pady=(SP.hair, 0))
-        status = ctk.CTkLabel(box, text=hint, font=F(T.caption), text_color=MUTED,
-                              anchor="w")
-        status.grid(row=2, column=0, sticky="w", padx=SP.l, pady=(0, SP.m))
-        buttons = ctk.CTkFrame(box, fg_color="transparent")
-        buttons.grid(row=0, column=1, rowspan=3, padx=(SP.xs, SP.m))
+        shown.grid(row=0, column=1, sticky="w", padx=(SP.l, SP.s))
+        status = ctk.CTkLabel(box, text="", font=F(T.small), text_color=MUTED,
+                              width=36)
+        status.grid(row=0, column=2, padx=(0, SP.s))
 
         def tick():
             now = time.time()
             left = totp.seconds_left(params, now)
             shown.configure(text=totp.spaced(totp.code(params, now)))
-            status.configure(text=f"Changes in {left} s",
-                             text_color=GREEN if left > 5 else WARN)
+            status.configure(text=f"{left} s",
+                             text_color=MUTED if left > 5 else WARN)
             # Wake just after the next whole second, so the count is exact.
             self._totp_job = self.root.after(
                 max(1, 1000 - int((now % 1) * 1000)), tick)
@@ -1840,9 +1998,9 @@ class PasswordManagerGUI:
         def hide():
             self._cancel_totp()
             shown.configure(text=masked)
-            status.configure(text=hint, text_color=MUTED)
+            status.configure(text="", text_color=MUTED)
             show.configure(text="Show")
-            copy.pack_forget()
+            copy.grid_forget()
 
         def toggle():
             if show.cget("text") == "Hide":
@@ -1856,7 +2014,7 @@ class PasswordManagerGUI:
             if not shown.winfo_exists():
                 return                      # the entry changed meanwhile
             show.configure(text="Hide")
-            copy.pack(side="left", padx=(SP.s, 0))
+            copy.grid(row=0, column=4, padx=(SP.xs, 0))
             tick()
 
         def copy_code():
@@ -1864,27 +2022,28 @@ class PasswordManagerGUI:
                 self._copy(totp.code(params), "2FA code copied",
                            sensitive=True)
 
-        show = self._small_button(buttons, "Show", toggle)
-        show.pack(side="left")
+        show = self._small_button(box, "Show", toggle)
+        show.grid(row=0, column=3, padx=(SP.xs, 0))
         Tooltip(show, "Asks for your master password each time")
-        copy = self._small_button(buttons, "Copy", copy_code, accent=True)
+        copy = self._small_button(box, "Copy", copy_code)
         return box
 
     def _strength_row(self, parent, password):
         name, frac = estimate_strength(password)
         color = strength_color(name)
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=SP.s, pady=(SP.l, 0))
-        ctk.CTkLabel(row, text="Strength", font=F(T.small, "bold"),
-                     text_color=MUTED).pack(side="left", padx=(0, SP.l))
+        row = self._field_box(parent, "Strength")
+        meter = ctk.CTkFrame(row, fg_color="transparent", height=6)
+        meter.grid(row=0, column=1, columnspan=2, sticky="ew",
+                   padx=(SP.l, SP.m))
         lit = round(frac * STRENGTH_SEGMENTS) if password else 0
         lit = max(lit, 1) if password else 0
         for n in range(STRENGTH_SEGMENTS):
-            ctk.CTkFrame(row, width=38, height=6, corner_radius=R.meter,
+            gap = 0 if n == STRENGTH_SEGMENTS - 1 else SP.xs
+            ctk.CTkFrame(meter, width=10, height=6, corner_radius=R.meter,
                          fg_color=color if n < lit else BORDER).pack(
-                side="left", padx=(0, SP.xs))
-        ctk.CTkLabel(row, text=name, font=F(T.small, "bold"),
-                     text_color=color).pack(side="left", padx=(SP.m, 0))
+                side="left", fill="x", expand=True, padx=(0, gap))
+        ctk.CTkLabel(row, text=name, font=F(T.label, "semibold"), height=32,
+                     text_color=color).grid(row=0, column=3, sticky="e")
 
     def _archive_account(self, acc):
         """
@@ -1939,6 +2098,127 @@ class PasswordManagerGUI:
 
     def settings_dialog(self):
         dialogs.settings_dialog(self)
+
+    # ------------------------------------------------------------------
+    # Settings, as a page in place of the main window's columns (5.3.0)
+    # ------------------------------------------------------------------
+    def show_settings(self, section=None):
+        """Settings as a page: its sections down the left, "← Back to
+        entries" above them. The main window's columns are hidden while it
+        shows, not rebuilt: the list comes back as it was."""
+        if self.account is None or self.main_shell is None or \
+                not self.main_shell.winfo_exists():
+            return
+        names = dialogs.settings_sections(self)
+        if self.settings_page is None or not self.settings_page.winfo_exists():
+            self._build_settings_page(names)
+        self._show_settings_section(section if section in names else names[0])
+
+    def _build_settings_page(self, names):
+        self.main_shell.grid_remove()
+        page = ctk.CTkFrame(self.root, fg_color=BG, corner_radius=0)
+        page.grid(row=1, column=0, sticky="nsew")
+        page.grid_rowconfigure(0, weight=1)
+        page.grid_columnconfigure(2, weight=1)
+        self.settings_page = page
+        nav = ctk.CTkFrame(page, fg_color="transparent", width=SETTINGS_NAV_WIDTH,
+                           corner_radius=0)
+        nav.grid(row=0, column=0, sticky="ns")
+        nav.pack_propagate(False)
+        self._rule(page).grid(row=0, column=1, sticky="ns")
+        back = self._nav_button(nav, "←  Back to entries", self.close_settings)
+        back.pack(fill="x", padx=SP.l, pady=(SP.xxl, SP.l))
+        page.nav = {}
+        for name in names:
+            item = ctk.CTkButton(
+                nav, text=name, height=40, corner_radius=R.small, anchor="w",
+                fg_color="transparent", hover_color=CARD_HOVER,
+                text_color=TEXT, font=F(T.body, "semibold"),
+                command=lambda n=name: self._show_settings_section(n))
+            item.pack(fill="x", padx=SP.l, pady=SP.hair)
+            page.nav[name] = item
+        ctk.CTkLabel(nav, text=dialogs.long_version_string(), font=F(T.small),
+                     text_color=MUTED, anchor="w", justify="left",
+                     wraplength=SETTINGS_NAV_WIDTH - 2 * SP.xxl).pack(
+            side="bottom", fill="x", padx=SP.xxl, pady=(0, SP.xxl))
+        page.main = ctk.CTkScrollableFrame(page, fg_color=BG, corner_radius=0)
+        page.main.grid(row=0, column=2, sticky="nsew", padx=(SP.xxl, SP.s),
+                       pady=(SP.xs, SP.s))
+        page.section = None
+        page.ui = SimpleNamespace(after_dialog=self._settings_after_dialog,
+                                  reopen=self._settings_reopen,
+                                  close=self.close_settings)
+        self.root.bind("<Escape>", self._settings_escape)
+
+    def _show_settings_section(self, name):
+        page = self.settings_page
+        if page is None or not page.winfo_exists():
+            return
+        page.section = name
+        for label, item in page.nav.items():
+            picked = label == name
+            item.configure(fg_color=SELECTED if picked else "transparent",
+                           text_color=GREEN if picked else TEXT,
+                           font=F(T.body, "bold" if picked else "semibold"))
+        for w in page.main.winfo_children():
+            w.destroy()
+        inner = ctk.CTkFrame(page.main, fg_color="transparent")
+        inner.pack(fill="x", padx=(SP.xl, SP.xxl), pady=(SP.xxl, SP.xxl))
+        ctk.CTkLabel(inner, text=name, font=F(T.title, "bold"),
+                     text_color=TEXT, anchor="w").pack(anchor="w")
+        ctk.CTkLabel(inner, text=f"For the account “{_clip(self.current_user, 40)}” "
+                                 "on this PC.", font=F(T.body),
+                     text_color=MUTED, anchor="w").pack(
+            anchor="w", pady=(SP.xs, SP.xxl))
+        body = ctk.CTkFrame(inner, fg_color="transparent")
+        body.pack(fill="x")
+        dialogs.settings_section(self, page.ui, name, body, self._settings_hint())
+        try:
+            page.main._parent_canvas.yview_moveto(0)
+        except Exception:
+            pass
+
+    def _settings_hint(self):
+        """How wide a setting's help may be, in points: the page's width
+        less the section list, the margins and the control."""
+        root = self.root
+        scale = getattr(root, "_get_window_scaling", lambda: 1)()
+        width = root.winfo_width() / scale if root.winfo_width() > 1 else 1320
+        return int(max(240, min(SETTINGS_HINT_MAX, width - SETTINGS_NAV_WIDTH
+                                - dialogs.CONTROL_WIDTH - 180)))
+
+    def _settings_reopen(self):
+        """Show the section again (what it says may have changed)."""
+        page = self.settings_page
+        if page is not None and page.winfo_exists() and page.section:
+            self.root.after(10, lambda: self._show_settings_section(page.section)
+                            if page.winfo_exists() else None)
+
+    def _settings_after_dialog(self, open_it):
+        """Open one of a setting's own windows over the page; once it is
+        closed, show the section again."""
+        before = set(self.root.winfo_children())
+        open_it()
+        new = [w for w in self.root.winfo_children()
+               if w not in before and isinstance(w, ctk.CTkToplevel)]
+        if not new:
+            return self._settings_reopen()
+        for top in new:
+            top.bind("<Destroy>", lambda e, t=top: e.widget is t
+                     and self._settings_reopen(), add="+")
+
+    def _settings_escape(self, _=None):
+        if self.settings_page is not None and self.settings_page.winfo_exists():
+            self.close_settings()
+
+    def close_settings(self):
+        """Back to the entries, as they were."""
+        page, self.settings_page = self.settings_page, None
+        if page is not None and page.winfo_exists():
+            page.destroy()
+        if self.main_shell is not None and self.main_shell.winfo_exists():
+            self.main_shell.grid()
+            self.refresh_account_list()
 
     def archive_dialog(self):
         sync_ui.archive_dialog(self)

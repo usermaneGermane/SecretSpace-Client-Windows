@@ -188,6 +188,10 @@ def _sync_failed(app, error, attempt):
 def _finish(app, message, kind="info"):
     app._syncing = False
     app.toast(message, kind)
+    # The side bar's "Synced 07:31" (gui.sync_finished), where there is one.
+    finished = getattr(app, "sync_finished", None)
+    if finished is not None:
+        finished(kind)
 
 
 def _in_background(app, work, done, on_error):
