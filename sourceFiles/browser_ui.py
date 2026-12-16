@@ -279,7 +279,7 @@ def build_save(top, browser, site, proposal, done):
     user.insert(0, proposal.get("username", ""))
     note(shell.body, "Password: •••••••• (as typed on the page; shown in "
          "SecretSpace once saved)", width, pady=(SP.s, 0))
-    note(shell.body, "Web address: " + printable(site), width, pady=(SP.xs, 0))
+    note(shell.body, "Address: " + printable(site), width, pady=(SP.xs, 0))
     if proposal.get("twins"):
         note(shell.body, "You already have a login for this site with this "
              "username: “" + "”, “".join(printable(t) for t in

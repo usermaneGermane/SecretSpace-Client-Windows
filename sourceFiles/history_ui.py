@@ -18,7 +18,7 @@ from widgets import Tooltip
 #: How the fields are named to the user.
 FIELD_LABELS = {"site": "name", "username": "username",
                 "password": "password", "notes": "notes", "totp": "2FA",
-                "url": "web address"}
+                "url": "address"}
 
 #: Seconds a revealed earlier password stays visible, as on the row itself.
 REVEAL_SECONDS = 10

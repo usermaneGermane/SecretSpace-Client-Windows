@@ -12,6 +12,9 @@ What the PC adds, because a browser tells it more than Android's autofill:
 
 * the page's scheme: http:// only when the entry's own address is http://
   (an entry without a scheme counts as https);
+* only a web address counts: an entry whose address is ssh://, sftp://,
+  rdp:// or any other scheme but http(s) is never offered on a page, not
+  even one on the same host or IP address;
 * an IP address matches only itself, never as a "subdomain" of another one.
 
 The site always comes from the browser (the tab's or the frame's address),
@@ -66,6 +69,14 @@ def same_site(entry_host: str, domain: str) -> bool:
             or entry_host.endswith("." + d))
 
 
+def is_web_address(url) -> bool:
+    """Does an entry's address name a web page: http://, https:// or no
+    scheme at all? An ssh://, sftp:// or rdp:// address does not."""
+    text = (url or "").strip()
+    found = _SCHEME.match(text)
+    return not found or found.group(0)[:-3].lower() in ("http", "https")
+
+
 def scheme_of(url) -> str:
     """The scheme an entry's web address asks for: https unless it says
     http://."""
@@ -96,6 +107,8 @@ def matches(entry: dict, origin) -> bool:
     if page is None:
         return False
     scheme, domain = page
+    if not is_web_address(entry.get("url")):
+        return False
     host = host_of(entry.get("url"))
     if host is None:
         return False

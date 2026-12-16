@@ -419,7 +419,7 @@ def cmd_show(term, args):
         return
     for label, value in (
             ("Name", info["name"]), ("Username", info["username"]),
-            ("Web address", info["url"]), ("Vault", info["vault"]),
+            ("Address", info["url"]), ("Vault", info["vault"]),
             ("Password", "(get or copy it)"),
             ("2FA", "(get or copy otp)" if info["has_otp"] else ""),
             ("Notes", "(get notes)" if info["has_notes"] else ""),
@@ -523,7 +523,7 @@ def new_totp(term) -> str:
 def clean_url(text) -> str:
     url, problem = weblink.clean(text or "")
     if problem:
-        raise Problem("Web address: " + problem)
+        raise Problem("Address: " + problem)
     return url
 
 
@@ -862,7 +862,8 @@ def build_parser():
     p = command("add", cmd_add, "add an entry")
     p.add_argument("name", metavar="NAME")
     p.add_argument("--username", "-u", default="")
-    p.add_argument("--url", default="")
+    p.add_argument("--url", default="", metavar="ADDRESS",
+                   help="https://..., or ssh://, sftp://, rdp:// (copy only)")
     p.add_argument("--notes", default="")
     p.add_argument("--vault", "-v", metavar="VAULT",
                    help="(default: the personal one)")
@@ -872,7 +873,8 @@ def build_parser():
     entry(p)
     p.add_argument("--name")
     p.add_argument("--username", "-u")
-    p.add_argument("--url")
+    p.add_argument("--url", metavar="ADDRESS",
+                   help="https://..., or ssh://, sftp://, rdp:// (copy only)")
     p.add_argument("--notes")
     p.add_argument("--clear", action="append", choices=("url", "notes", "otp"))
     password(p).add_argument("--password", "-p", action="store_true",

@@ -1079,3 +1079,58 @@ def test_the_twins_are_shown_in_the_save_window(ext, ui):
     ext.ask({"type": "save", "origin": SITE, "username": "me",
              "password": NEW_PW})
     assert ui.asked[-1][3]["twins"] == ["Bank"]
+
+
+def test_an_ssh_sftp_or_rdp_entry_is_never_offered_filled_or_updated(
+        ext, ui, acc, vaults):
+    # The same IP has a web login (offered) and ssh/sftp/rdp logins (never).
+    page = "https://192.168.222.133/login"
+    mine = vaults[acc.personal_id]
+    vault.add_account(mine, "Box web", "root", "web-pass",
+                      url="https://192.168.222.133")
+    for scheme in ("ssh", "sftp", "rdp"):
+        vault.add_account(mine, f"Box {scheme}", "root", f"{scheme}-pass",
+                          url=f"{scheme}://192.168.222.133")
+    acc.vault_file(acc.personal_id).save(mine)
+    copy_only = [f"{acc.personal_id}:{eid(vaults, f'Box {s}')}"
+                 for s in ("ssh", "sftp", "rdp")]
+
+    listed = ext.ask({"type": "list", "origin": page})
+    assert [e["name"] for e in listed["entries"]] == ["Box web"]
+    known = ext.ask({"type": "known", "origin": page})
+    assert [e["name"] for e in known["entries"]] == ["Box web"]
+    for ref in copy_only:
+        reply = ext.ask({"type": "fill", "origin": page, "ref": ref})
+        assert reply["error"] == "refused"
+        assert "-pass" not in json.dumps(reply)
+
+    # An update offers only the web login; a copy-only ref is refused even
+    # when the window answers with it.
+    for ref in copy_only:
+        ui.update_answers = [lambda entries, preferred, ref=ref: ref]
+        reply = ext.ask({"type": "update", "origin": page, "ref": ref,
+                         "username": "root", "password": NEW_PW})
+        assert reply["error"] == "refused"
+        offered = [e["ref"] for e in ui.asked[-1][3]]
+        assert ref not in offered and len(offered) == 1
+    assert ui.writes == []
+    now = stored(acc, acc.personal_id)
+    for scheme in ("ssh", "sftp", "rdp"):
+        assert entry_named(now, f"Box {scheme}")["password"] == \
+            f"{scheme}-pass"
+
+
+def test_an_ssh_entry_alone_on_the_host_gets_no_update_window(ext, ui, acc,
+                                                             vaults):
+    mine = vaults[acc.personal_id]
+    vault.add_account(mine, "Box", "root", "box-pass",
+                      url="ssh://192.168.222.133")
+    acc.vault_file(acc.personal_id).save(mine)
+    ref = f"{acc.personal_id}:{eid(vaults, 'Box')}"
+    asked = len(ui.asked)
+    reply = ext.ask({"type": "update", "origin": "https://192.168.222.133/",
+                     "ref": ref, "username": "root", "password": NEW_PW})
+    assert reply["error"] == "refused" and len(ui.asked) == asked
+    assert ui.writes == []
+    assert entry_named(stored(acc, acc.personal_id), "Box")["password"] == \
+        "box-pass"

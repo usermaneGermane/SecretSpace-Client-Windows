@@ -9,10 +9,13 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.2.0): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.2.1): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
 [server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page); in 5.2
-[browser autofill](#new-in-520-browser-autofill) (Chrome, Edge, Brave, Firefox).
+[browser autofill](#new-in-520-browser-autofill) (Chrome, Edge, Brave, Firefox);
+from 5.2.1 the [Address field](#new-in-521-the-address-field-takes-ssh-sftp-and-rdp)
+also takes `ssh://`, `sftp://` and `rdp://` (copy only: never opened, never
+autofilled).
 It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
@@ -135,6 +138,32 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.2.1: the Address field takes ssh://, sftp:// and rdp://
+
+The entry's *Web address* field is now called **Address**, and besides a web
+address (`https://…`, `http://…`, or a bare `github.com/login`, which gets
+`https://` put in front) it takes the address of an SSH, SFTP or
+remote-desktop login: `ssh://192.168.222.133`, `ssh://user@host:2222`,
+`sftp://host/path`, `rdp://10.0.0.5`. Such an address is kept as you typed
+it and shown in full on the details card, with *Copy* only:
+
+- **copy only, never opened:** SecretSpace never hands an `ssh://`,
+  `sftp://` or `rdp://` address to the system (no browser, no other app is
+  started by a click); only `http://` and `https://` addresses open;
+- **never autofilled:** browser autofill never offers such an entry, and
+  never updates its password, on any web page — not even a page on the same
+  host or IP address;
+- **nothing else:** any other scheme (`ftp:`, `file:`, `mailto:`,
+  `javascript:` and the like) is refused, as before, and every address needs
+  a host.
+
+The stored field is unchanged (`url`, as in exports, imports, `--url` on the
+command line and the AI agents' `list_entries`), so a vault stays readable by
+every 5.x app. An older app shows such an address without opening it, but
+its edit form will not save the entry until the address is changed, and the
+browser autofill of 5.2.0 does not know the new rule: update every PC that
+uses autofill to 5.2.1.
+
 ## New in 5.2.0: browser autofill
 
 The SecretSpace extension for **Chrome, Edge, Brave and Firefox** fills your
@@ -172,10 +201,12 @@ messaging*), and passwords never leave the PC.
   Alt+Shift+L) and an entry there. A field you cannot see is never filled.
 - **The site comes from the browser** (the address of the tab, or of the
   frame the form is in), not from anything the page says. An entry is
-  offered when its web address is the page's host, or one is a subdomain of
+  offered when its address is the page's host, or one is a subdomain of
   the other (`www.` ignored): the Android app's rules. An `http://` page
-  only gets an entry whose address is `http://`. A login form in a frame of
-  another site is matched by that frame's own address.
+  only gets an entry whose address is `http://`. An entry whose address
+  is `ssh://`, `sftp://` or `rdp://` is never offered, on any page
+  *(5.2.1)*. A login form in a frame of another site is matched by that
+  frame's own address.
 - **Two steps:** the list has names and usernames only; the password of one
   entry goes to the page when you pick it, and only for that site. Archived
   entries are never offered.
@@ -561,7 +592,7 @@ vaults, and copy the configuration into the MCP settings of your AI tool.
   minute is a no.
 - **The secret goes to the command, not to the model:** as environment
   variables. The output goes back with the values replaced by `[hidden]`.
-- Agents can list names, usernames and web addresses of chosen vaults
+- Agents can list names, usernames and addresses of chosen vaults
   (`list_entries`) and ask to run a command (`run_with_secrets`). They cannot
   add or change anything. Both are noted in an encrypted log on this device.
 - **What it is not:** an allowed command can do anything with what it gets,
@@ -1264,9 +1295,10 @@ needs no update for this.
 - Its own line icons, drawn by the app in the colour of the text
 - Light and dark: follows Windows, or choose one in Settings → *Appearance*
   *(3.1)*
-- Each entry has a name and an optional web address, shown as a link that
-  opens in your browser *(4.5)*
-- Search with Ctrl+F (name, username or web address)
+- Each entry has a name and an optional address, shown as a link that
+  opens in your browser *(4.5)*; an `ssh://`, `sftp://` or `rdp://`
+  address is shown with Copy only, never opened *(5.2.1)*
+- Search with Ctrl+F (name, username or address)
 - Sort the list by date modified or by name (the *Sort* menu above the
   list); the choice is remembered
 - Archive with restore, so a deletion is recoverable

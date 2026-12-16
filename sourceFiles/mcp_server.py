@@ -35,12 +35,12 @@ INSTRUCTIONS = (
 TOOLS = [
     {"name": "list_entries",
      "description": "The credentials the user has made available to AI: id, "
-                    "name, username, web address, vault and which fields each "
-                    "has. Never their secrets.",
+                    "name, username, address (url), vault and which fields "
+                    "each has. Never their secrets.",
      "inputSchema": {"type": "object", "properties": {
          "search": {"type": "string",
                     "description": "only entries with this in their name, "
-                                   "username or web address"}},
+                                   "username or address"}},
          "additionalProperties": False}},
     {"name": "run_with_secrets",
      "description": "Run one command with credentials as environment "

@@ -38,6 +38,15 @@
     ["https://10.3", "https://10.10.10.3/", false, "an IP address is not a subdomain"],
     ["https://10.10.10.3", "https://110.10.10.3/", false, "another IP address"],
     ["https://bank.example", "https://bank.example@evil.test/", false, "user info is not the host"],
-    ["https://bank.example", "https://evil.test/?bank.example", false, "the query is not the host"]
+    ["https://bank.example", "https://evil.test/?bank.example", false, "the query is not the host"],
+    ["ssh://192.168.222.133", "https://192.168.222.133/", false, "an ssh address is not a web page, on the same IP neither"],
+    ["ssh://user@host.example:2222", "https://host.example/", false, "an ssh address is not a web page, on the same host neither"],
+    ["SSH://192.168.222.133", "http://192.168.222.133/", false, "the scheme in capitals is still ssh"],
+    ["sftp://files.example/home/me", "https://files.example/", false, "an sftp address is not a web page"],
+    ["sftp://files.example", "https://www.files.example/login", false, "nor on its www. or a subdomain"],
+    ["rdp://10.0.0.5", "https://10.0.0.5/", false, "an rdp address is not a web page"],
+    ["rdp://10.0.0.5", "http://10.0.0.5:8080/", false, "nor on another port, over http"],
+    ["ftp://files.example", "https://files.example/", false, "only http(s) or no scheme counts"],
+    ["192.168.222.133", "https://192.168.222.133/", true, "a bare IP is a web address"]
   ]
 }
