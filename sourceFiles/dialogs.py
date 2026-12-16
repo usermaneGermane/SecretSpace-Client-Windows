@@ -484,7 +484,7 @@ def _finish_import(app, parsed, path):
     for item in new_items:
         add_account(app.vault, item.site, item.username, item.password,
                     notes=item.notes, totp=item.totp,
-                    url=weblink.openable(item.url) or "")
+                    url=weblink.storable(item.url))
     app._save()
     app.refresh_account_list()
     app.toast(f"Imported {len(new_items)} account(s)")
@@ -518,7 +518,7 @@ def account_dialog(app, acc):
                 "history." if editing else "Store a new login in your vault.")
 
     top = app._modal(title, 500, 900)
-    # The body scrolls: with the web address the form is taller than a
+    # The body scrolls: with the address the form is taller than a
     # 1280x800 screen (or 1080p at 125 %), and Save must stay reachable.
     shell = dialog_shell(top, acc["site"] if editing else title,
                          subtitle, tile=_site_tile(acc["site"] if editing
@@ -533,8 +533,9 @@ def account_dialog(app, acc):
     target = {"id": started_in or app.active_vault_id}
 
     site_entry = app._field(wrap, "Name", placeholder="e.g. GitHub")
-    url_entry = app._field(wrap, "Web address (optional)",
-                           placeholder="e.g. github.com/login")
+    url_entry = app._field(wrap, "Address (optional)",
+                           placeholder="e.g. github.com/login or "
+                                       "ssh://192.168.1.10")
     user_entry = app._field(wrap, "Username / Email",
                             placeholder="e.g. you@example.com")
 
@@ -628,7 +629,7 @@ def account_dialog(app, acc):
             err.configure(text="Name is required."); return
         url, problem = weblink.clean(url_entry.get())
         if problem:
-            err.configure(text="Web address: " + problem); return
+            err.configure(text="Address: " + problem); return
         password = pw_entry.get()
         if not password:
             err.configure(text="Password is required."); return
@@ -798,7 +799,7 @@ ADMIN_PAGE_OFF_TEXT = "The server's admin page is off"
 def open_server_admin_page(app, opener=None, ask=None) -> bool:
     """Settings -> Sync -> Server admin: the server's admin web page
     (https://<server>[:port]/admin, DESIGN-ADMIN-WEB.md) in the default
-    browser, through the same http/https check as an entry's web address.
+    browser, through the same http/https check as an entry's address.
     The port is the one the server's /health gave; when it was not asked
     since the unlock, ``ask`` (account_sync.server_features) asks it now.
     Nothing is opened when the page is off or the server has none."""

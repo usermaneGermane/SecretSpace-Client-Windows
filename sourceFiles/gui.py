@@ -163,6 +163,13 @@ def _initials(name):
     return (name[:2] or "?").upper()
 
 
+#: The toast after the details card's address is copied.
+ADDRESS_COPIED = "Address copied"
+#: The tooltip of an ssh://, sftp:// or rdp:// address on the details card.
+COPY_ONLY_TIP = ("Copy it into your SSH, SFTP or remote-desktop app; "
+                 "SecretSpace never opens these addresses")
+
+
 class VaultNav:
     """
     The vaults down the left side of the main window: one row each, with its
@@ -1714,9 +1721,10 @@ class PasswordManagerGUI:
             text_color=ON_ACCENT if accent else TEXT, font=F(T.small, "bold"))
 
     def _web_box(self, parent, acc):
-        """The web address as a link: a left click opens it in the
-        default browser. Only http/https ever opens (weblink.py)."""
-        box = self._field_box(parent, "Web address")
+        """The address as a link: a left click opens it in the default
+        browser. Only http/https ever opens (weblink.py); an ssh://,
+        sftp:// or rdp:// address is shown in full, with Copy only."""
+        box = self._field_box(parent, "Address")
         address = acc.get("url", "")
         link = weblink.openable(address)
         text = _clip(weblink.display(address), 52)
@@ -1728,17 +1736,18 @@ class PasswordManagerGUI:
             shown.bind("<Button-1>", lambda e: self._open_link(address))
             Tooltip(shown, "Open " + _clip(link, 60) + " in your browser")
         else:
-            # Written by an older or another program: shown, never opened.
+            # ssh://, sftp:// or rdp://, or written by an older or another
+            # program: shown, never opened.
             shown = ctk.CTkLabel(box, text=text, text_color=TEXT, anchor="w",
                                  font=F(T.lead, "bold"))
-            Tooltip(shown, "Not a web link (only http:// and https:// "
-                           "open)")
+            Tooltip(shown, COPY_ONLY_TIP if weblink.copy_only(address)
+                    else "Not a web link (only http:// and https:// open)")
         shown.grid(row=1, column=0, sticky="w", padx=SP.l,
                    pady=(SP.hair, SP.m))
         copy_url = self._small_button(
-            box, "Copy", lambda: self._copy(address, "Web address copied"))
+            box, "Copy", lambda: self._copy(address, ADDRESS_COPIED))
         copy_url.grid(row=0, column=1, rowspan=2, padx=(SP.xs, SP.m))
-        Tooltip(copy_url, "Copy web address")
+        Tooltip(copy_url, "Copy address")
         return box
 
     def _open_link(self, address):

@@ -500,7 +500,7 @@ def seal_problems(lines, seals, vault_hex: str, key_for) -> list:
 # For the screen
 # ---------------------------------------------------------------------------
 _FIELD_LABELS = {"site": "name", "username": "username", "password": "password",
-                 "notes": "notes", "totp": "2FA", "url": "web address"}
+                 "notes": "notes", "totp": "2FA", "url": "address"}
 
 
 def describe(line: dict) -> str:

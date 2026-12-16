@@ -1,4 +1,4 @@
-"""An entry's name and its web address: two fields, and the address a link."""
+"""An entry's name and its address: two fields, and a web address a link."""
 
 import csv
 
@@ -48,6 +48,96 @@ def test_anything_that_is_not_a_web_link_is_refused(typed):
     value, problem = weblink.clean(typed)
     assert problem
     assert weblink.openable(typed) is None
+
+
+# --- ssh://, sftp:// and rdp:// (5.2.1): kept, copied, never opened ----------
+COPY_ONLY = ["ssh://192.168.222.133", "ssh://user@host:2222",
+             "sftp://host/path", "rdp://10.0.0.5", "ssh://[fe80::1]:22",
+             "sftp://me@files.example.com:2022/home/me"]
+
+
+@pytest.mark.parametrize("typed", COPY_ONLY)
+def test_ssh_sftp_and_rdp_addresses_are_stored_as_typed(typed):
+    assert weblink.clean(typed) == (typed, "")
+    assert weblink.clean("  " + typed + "\t") == (typed, "")
+    assert weblink.storable(typed) == typed
+    assert weblink.copy_only(typed)
+
+
+@pytest.mark.parametrize("typed,stored", [
+    ("SSH://192.168.222.133", "ssh://192.168.222.133"),
+    ("Sftp://Host/Path", "sftp://Host/Path"),
+    ("RDP://10.0.0.5", "rdp://10.0.0.5"),
+])
+def test_the_scheme_of_a_copy_only_address_is_lower_case(typed, stored):
+    assert weblink.clean(typed) == (stored, "")
+
+
+def test_a_bare_host_or_ip_is_still_a_web_address():
+    assert weblink.clean("192.168.222.133") == ("https://192.168.222.133", "")
+    assert weblink.clean("192.168.222.133:22") == \
+        ("https://192.168.222.133:22", "")
+    assert not weblink.copy_only("https://192.168.222.133")
+
+
+@pytest.mark.parametrize("typed", [
+    "ssh://", "sftp://", "rdp://", "ssh:///nohost", "rdp://:3389",
+    "ssh:192.168.222.133", "sftp:host", "rdp:10.0.0.5x",
+    "ssh://two words", "ssh://host:99999", "telnet://10.0.0.5", "vnc://10.0.0.5",
+    "smb://server/share", "ftp://example.com", "sftps://host",
+    "ssh+git://host", "x-ssh://host", "mailto:root@host",
+])
+def test_other_schemes_and_hostless_addresses_are_still_refused(typed):
+    value, problem = weblink.clean(typed)
+    assert problem
+    assert weblink.storable(typed) == ""
+    assert weblink.openable(typed) is None
+
+
+def test_the_refusal_names_every_scheme_the_field_takes():
+    _, problem = weblink.clean("javascript:alert(1)")
+    for scheme in ("http://", "https://", "ssh://", "sftp://", "rdp://"):
+        assert scheme in problem
+    assert weblink.clean("ftp://example.com")[1] == problem
+    assert "web address" not in weblink.clean("two words.com")[1]
+
+
+@pytest.mark.parametrize("address", COPY_ONLY + [
+    "SSH://192.168.222.133", " rdp://10.0.0.5 "])
+def test_a_copy_only_address_is_never_handed_to_any_opener(address,
+                                                           monkeypatch):
+    import os
+    import subprocess
+    calls = []
+
+    def spy(*a, **k):
+        calls.append(a)
+        return True
+    monkeypatch.setattr(weblink.webbrowser, "open", spy)
+    monkeypatch.setattr(weblink.webbrowser, "open_new", spy)
+    monkeypatch.setattr(weblink.webbrowser, "open_new_tab", spy)
+    if hasattr(os, "startfile"):
+        monkeypatch.setattr(os, "startfile", spy)
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    monkeypatch.setattr(subprocess, "run", spy)
+    monkeypatch.setattr(subprocess, "call", spy)
+    assert weblink.openable(address) is None
+    assert weblink.open_in_browser(address) is False
+    assert weblink.open_in_browser(address, opener=spy) is False
+    assert calls == []
+
+
+def test_http_and_https_still_open_through_the_opener():
+    opened = []
+    for address in ("https://192.168.222.133", "http://router.local"):
+        assert weblink.open_in_browser(address,
+                                       opener=lambda u: opened.append(u) or 1)
+    assert opened == ["https://192.168.222.133", "http://router.local"]
+
+
+def test_the_card_shows_a_copy_only_address_in_full():
+    for address in COPY_ONLY + ["ssh://host/"]:
+        assert weblink.display(address) == address
 
 
 # --- opening -------------------------------------------------------------
@@ -190,7 +280,8 @@ def test_an_export_without_addresses_has_none(tmp_path):
 
 # --- words on screen ------------------------------------------------------
 def test_history_and_change_log_name_the_new_field():
-    assert history_ui.FIELD_LABELS["url"] == "web address"
+    assert history_ui.FIELD_LABELS["url"] == "address"
     assert history_ui.FIELD_LABELS["site"] == "name"
     line = {"action": changelog.EDITED, "title": "GitHub", "fields": ["url"]}
-    assert "web address" in changelog.describe(line)
+    assert "address" in changelog.describe(line)
+    assert "web address" not in changelog.describe(line)

@@ -317,14 +317,14 @@ def settings_dialog(app):
         card = section(wrap, "Vaults agents may use")
         for i, vault_id in enumerate(account.vault_ids()):
             name = app.vault_name(vault_id)
-            text = "Allowed: names, usernames and web addresses are visible " \
+            text = "Allowed: names, usernames and addresses are visible " \
                 "to agents." if vault_id in marked else "Not visible to agents."
             if account.is_shared(vault_id):
                 text += " Shared: other members' logins are in it too."
 
             def flip(on, vault_id=vault_id, name=name):
                 change(on, f"Let AI agents use “{name}”",
-                       "Agents see the names, usernames and web addresses in "
+                       "Agents see the names, usernames and addresses in "
                        "it, and can ask to use its logins. Enter your master "
                        "password to confirm.",
                        lambda: ai_access.allow_vault(account, vault_id, on))

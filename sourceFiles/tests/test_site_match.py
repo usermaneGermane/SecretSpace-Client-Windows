@@ -54,3 +54,25 @@ def test_origin_of(url, origin):
                                  "javascript:1", "https://", 7])
 def test_no_origin(url):
     assert site_match.origin_of(url) is None
+
+
+@pytest.mark.parametrize("url", ["ssh://192.168.222.133", "SFTP://h.example",
+                                 "rdp://10.0.0.5", " ssh://host "])
+def test_a_copy_only_address_is_no_web_address(url):
+    assert not site_match.is_web_address(url)
+
+
+@pytest.mark.parametrize("url", ["", None, "https://a.example", "HTTP://a",
+                                 "a.example", "192.168.222.133"])
+def test_web_addresses_and_none(url):
+    assert site_match.is_web_address(url)
+
+
+def test_the_host_alone_would_match_so_the_scheme_decides():
+    # host_of reads the host of any scheme (the Android rules) and scheme_of
+    # says "https" for anything but http://: matches() itself must refuse.
+    assert site_match.host_of("ssh://192.168.222.133") == "192.168.222.133"
+    assert site_match.scheme_of("ssh://192.168.222.133") == "https"
+    for origin in ("https://192.168.222.133/", "https://192.168.222.133:22/",
+                   "http://192.168.222.133/"):
+        assert not site_match.matches(entry("ssh://192.168.222.133"), origin)

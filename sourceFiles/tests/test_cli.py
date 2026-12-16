@@ -184,6 +184,23 @@ def test_add(acc):
     assert log[-1]["action"] == changelog.ADDED
 
 
+def test_add_an_ssh_address(acc):
+    run("add", "Box", "-u", "root", "--url", " SSH://192.168.222.133 ",
+        hidden=["pw1", "pw1"])
+    assert live(acc)["Box"]["url"] == "ssh://192.168.222.133"
+    shown = run("show", "Box").text
+    assert "Address:" in shown and "ssh://192.168.222.133" in shown
+    assert "Web address" not in shown
+    assert json.loads(run("show", "Box", "--json").text)["url"] == \
+        "ssh://192.168.222.133"
+    for address in ("sftp://me@files.example/home", "rdp://10.0.0.5"):
+        run("edit", "Box", "--url", address)
+        assert live(acc)["Box"]["url"] == address
+    term = run("edit", "Box", "--url", "telnet://10.0.0.5", code=1)
+    assert term.trouble.startswith("Address: ") and "ssh://" in term.trouble
+    assert live(acc)["Box"]["url"] == "rdp://10.0.0.5"
+
+
 def test_add_generated_or_piped(acc):
     run("add", "A", "--generate", "30")
     assert len(live(acc)["A"]["password"]) == 30
