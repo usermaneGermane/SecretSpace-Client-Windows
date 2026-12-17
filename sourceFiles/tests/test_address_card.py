@@ -92,5 +92,9 @@ def test_a_web_address_is_still_a_link_that_opens(card):
     assert shown.kw["text"] == "github.com/login"
     shown.binds["<Button-1>"](None)
     assert card.opened == ["https://github.com/login"]
+    # 5.3.0: Copy, and Open as the row's own button too.
+    assert [text for text, _ in card.buttons] == ["Copy", "Open"]
     card.buttons[0][1]()
     assert card.copied == [("https://github.com/login", "Address copied")]
+    card.buttons[1][1]()
+    assert card.opened == ["https://github.com/login"] * 2

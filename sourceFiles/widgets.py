@@ -16,9 +16,10 @@ from types import SimpleNamespace
 
 import customtkinter as ctk
 
-from theme import (WARN, SELECTED, T, SP, R, ON_DANGER, TOOLTIP_BG, TOOLTIP_TEXT, tile_colors, strength_color, F, FONT, BG, HEADER_BG, CARD, TEXT, MUTED, GREEN,
-                   GREEN_HOVER, DANGER, DANGER_HOVER, INPUT_BG, BORDER,
-                   CARD_HOVER, ON_ACCENT)
+from theme import (WARN, SELECTED, T, SP, R, ON_DANGER, TOOLTIP_BG, TOOLTIP_TEXT,
+                   tile_colors, strength_color, F, FONT, BG, HEADER_BG, CARD,
+                   TEXT, MUTED, GREEN, GREEN_HOVER, DANGER, DANGER_HOVER,
+                   INPUT_BG, BORDER, CARD_HOVER, ON_ACCENT, HAIRLINE, CARD_LINE)
 from password_generator import estimate_strength
 
 
@@ -169,10 +170,24 @@ def small_button(parent, text, command, accent=False, danger=False, width=72):
 # ---------------------------------------------------------------------------
 # Form parts
 # ---------------------------------------------------------------------------
-def field_label(parent, text):
-    lbl = ctk.CTkLabel(parent, text=text, anchor="w", font=F(T.small, "bold"),
-                       text_color=MUTED)
-    lbl.pack(anchor="w", pady=(SP.l, SP.s))
+def field_label(parent, text, optional=False, pack=True):
+    """
+    A field's name, in bold (5.3.0), with a quiet "(optional)" after it.
+    Packed under what came before unless ``pack`` is False (the caller
+    places it). Returns the label, or the frame holding both words.
+    """
+    if not optional:
+        lbl = ctk.CTkLabel(parent, text=text, anchor="w", height=20,
+                           font=F(T.label, "bold"), text_color=TEXT)
+    else:
+        lbl = ctk.CTkFrame(parent, fg_color="transparent")
+        ctk.CTkLabel(lbl, text=text, anchor="w", height=20,
+                     font=F(T.label, "bold"), text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(lbl, text="(optional)", anchor="w", height=20,
+                     font=F(T.label), text_color=MUTED).pack(
+            side="left", padx=(SP.xs, 0))
+    if pack:
+        lbl.pack(anchor="w", pady=(SP.l, SP.s))
     return lbl
 
 
@@ -183,8 +198,8 @@ def entry(parent, show=None, placeholder="", height=44, font=None):
                         placeholder_text=placeholder)
 
 
-def field(parent, label, show=None, placeholder=""):
-    field_label(parent, label)
+def field(parent, label, show=None, placeholder="", optional=False):
+    field_label(parent, label, optional=optional)
     e = entry(parent, show=show, placeholder=placeholder)
     e.pack(fill="x")
     return e
@@ -364,26 +379,42 @@ def setting_row(card, title, hint="", hint_width=240, first=False):
     """
     One row of a section card: what it is on the left (with a hint under
     it), the control on the right. Returns the frame for the control.
+
+    On the Settings page (a card made by :func:`page_card`) the rows are
+    the page's: the title bold and larger, the hint at reading size, a
+    hairline between rows (5.3.0).
     """
+    page = getattr(card, "page_rows", False)
     if not first:
         ctk.CTkFrame(card, height=1, corner_radius=0,
-                     fg_color=BORDER).pack(fill="x", padx=SP.l)
+                     fg_color=CARD_LINE if page else BORDER).pack(
+            fill="x", padx=SP.hair if page else SP.l)
     row = ctk.CTkFrame(card, fg_color="transparent")
-    row.pack(fill="x", padx=SP.l, pady=SP.l)
+    row.pack(fill="x", padx=SP.xl if page else SP.l, pady=SP.l)
     row.grid_columnconfigure(0, weight=1)
     text = ctk.CTkFrame(row, fg_color="transparent")
     text.grid(row=0, column=0, sticky="w")
-    ctk.CTkLabel(text, text=title, font=F(T.label, "bold"), text_color=TEXT,
-                 anchor="w").pack(anchor="w")
+    ctk.CTkLabel(text, text=title, font=F(T.lead if page else T.label, "bold"),
+                 text_color=TEXT, anchor="w", justify="left",
+                 wraplength=hint_width).pack(anchor="w")
     if hint:
-        ctk.CTkLabel(text, text=hint, font=F(T.small), text_color=MUTED,
-                     wraplength=hint_width, justify="left",
-                     anchor="w").pack(anchor="w", pady=(SP.hair, 0))
+        ctk.CTkLabel(text, text=hint, font=F(T.label if page else T.small),
+                     text_color=MUTED, wraplength=hint_width, justify="left",
+                     anchor="w").pack(anchor="w", pady=(SP.xs if page else SP.hair, 0))
     # 1 x 1 until a control is put in it: an empty CTkFrame is 200 x 200,
     # which squeezed the hint (cutting off a long path) and made the row tall.
     right = ctk.CTkFrame(row, fg_color="transparent", width=1, height=1)
     right.grid(row=0, column=1, sticky="e", padx=(SP.m, 0))
     return right
+
+
+def page_card(parent):
+    """A card of rows on the Settings page: a line around it, a hairline
+    between its rows (setting_row)."""
+    card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=R.row,
+                        border_width=1, border_color=BORDER)
+    card.page_rows = True
+    return card
 
 
 def option_menu(parent, values, command, width=140):
@@ -542,57 +573,72 @@ def toast_pill(parent, message, kind="info", on_card=False, room=0):
     return pill
 
 
+#: An entry's row when it is not the selected one: the window's colour.
+#: Rows are a list with a hairline under each, not cards (5.3.0).
+ROW_BG = BG
+
+
+def set_where_shown(row, shown):
+    """Show or hide the vault's dot and name on a row of :func:`entry_row`."""
+    if shown:
+        row.dot.grid(row=1, column=0, sticky="e", padx=(0, SP.xs + SP.hair))
+        row.where_label.grid(row=1, column=1, sticky="e")
+    else:
+        row.dot.grid_remove()
+        row.where_label.grid_remove()
+
+
 def entry_row(parent, site, subtitle, when, where="", selected=False,
-              on_click=None, show_where=True):
+              on_click=None, show_where=True, dot=None):
     """
-    One entry in the main window's list: its tile, the site in bold, the
-    line under it, and on the right when it changed (and, with several
-    vaults showing, which vault). The texts come ready to show; the caller
-    places the row. A click anywhere on it calls on_click().
+    One entry in the main window's list: the site in bold, the line under
+    it, and on the right when it changed (and, with several vaults showing,
+    the vault's dot and name). A hairline closes it at the bottom. The
+    texts come ready to show; the caller places the row. A click anywhere
+    on it calls on_click().
 
     ``row.where_label`` is the vault's name, shown only with ``where`` and
-    ``show_where``. The list keeps a few rows and shows other entries in
-    them with :func:`fill_entry_row` instead of building new ones.
+    ``show_where``; ``row.dot`` its colour (``dot``). The list keeps a few
+    rows and shows other entries in them with :func:`fill_entry_row`
+    instead of building new ones.
     """
-    row = ctk.CTkFrame(parent, corner_radius=R.row,
-                       fg_color=SELECTED if selected else CARD)
-    row.grid_columnconfigure(1, weight=1)
+    row = ctk.CTkFrame(parent, corner_radius=0,
+                       fg_color=SELECTED if selected else ROW_BG)
+    row.grid_columnconfigure(0, weight=1)
     # A row given more height than it asks for keeps its parts centred.
     row.grid_rowconfigure(0, weight=1)
-    bg, ink, _ = tile_colors(site)
-    row.tile = ctk.CTkLabel(row, text=(site[:1].upper() or "?"), width=42,
-                            height=42, corner_radius=R.inner, fg_color=bg,
-                            text_color=ink, font=F(T.glyph_s, "bold"))
-    row.tile.grid(row=0, column=0, padx=(SP.m, SP.m), pady=SP.m)
     info = ctk.CTkFrame(row, fg_color="transparent")
-    info.grid(row=0, column=1, sticky="w")
-    row.name = ctk.CTkLabel(info, text=site, anchor="w",
-                            font=F(T.body, "bold"), text_color=TEXT)
-    row.name.pack(anchor="w")
-    row.line = ctk.CTkLabel(info, text=subtitle, anchor="w", font=F(T.small),
-                            text_color=MUTED)
-    row.line.pack(anchor="w")
+    info.grid(row=0, column=0, sticky="ew", padx=(SP.l, SP.s), pady=SP.s)
+    row.name = ctk.CTkLabel(info, text=site, anchor="w", height=20,
+                            font=F(T.lead, "bold"), text_color=TEXT)
+    row.name.pack(anchor="w", fill="x")
+    row.line = ctk.CTkLabel(info, text=subtitle, anchor="w", height=18,
+                            font=F(T.label), text_color=MUTED)
+    row.line.pack(anchor="w", fill="x")
     side = ctk.CTkFrame(row, fg_color="transparent")
-    side.grid(row=0, column=2, padx=(SP.s, SP.l))
-    row.stamp = ctk.CTkLabel(side, text=when, font=F(T.caption),
+    side.grid(row=0, column=1, sticky="e", padx=(SP.s, SP.l))
+    row.stamp = ctk.CTkLabel(side, text=when, font=F(T.small), height=18,
                              text_color=MUTED)
-    row.stamp.pack(anchor="e")
-    row.where_label = ctk.CTkLabel(side, text=where, font=F(T.caption, "bold"),
-                                   text_color=MUTED, height=16)
+    row.stamp.grid(row=0, column=0, columnspan=2, sticky="e")
+    row.dot = ctk.CTkFrame(side, width=8, height=8, corner_radius=R.dot,
+                           fg_color=dot or MUTED)
+    row.where_label = ctk.CTkLabel(side, text=where, font=F(T.small),
+                                   text_color=MUTED, height=18)
     show_where = bool(where and show_where)
-    if show_where:
-        row.where_label.pack(anchor="e")
+    set_where_shown(row, show_where)
+    row.rule = ctk.CTkFrame(row, height=1, corner_radius=0, fg_color=HAIRLINE)
+    row.rule.grid(row=1, column=0, columnspan=2, sticky="ew")
     row.selected = selected
-    row.shown = (site, subtitle, when, where, show_where)
+    row.shown = (site, subtitle, when, where, show_where, dot)
     if on_click:
-        for w in (row, row.tile, info, row.name, row.line, side, row.stamp,
-                  row.where_label):
+        for w in (row, info, row.name, row.line, side, row.stamp, row.dot,
+                  row.where_label, row.rule):
             w.bind("<Button-1>", lambda e=None: on_click())
     return row
 
 
 def fill_entry_row(row, site, subtitle, when, where="", show_where=True,
-                   selected=None):
+                   selected=None, dot=None):
     """
     Show another entry (or a changed one) in a row made by
     :func:`entry_row`. Only what differs from what the row shows now is
@@ -600,13 +646,9 @@ def fill_entry_row(row, site, subtitle, when, where="", show_where=True,
     that shows the same thing costs nothing. ``selected`` None leaves the
     row's colour as it is.
     """
-    shown = (site, subtitle, when, where, bool(where and show_where))
+    shown = (site, subtitle, when, where, bool(where and show_where), dot)
     old = row.shown
     if old[0] != site:
-        tile = (site[:1].upper() or "?", *tile_colors(site)[:2])
-        if tile != (old[0][:1].upper() or "?", *tile_colors(old[0])[:2]):
-            row.tile.configure(text=tile[0], fg_color=tile[1],
-                               text_color=tile[2])
         row.name.configure(text=site)
     if old[1] != subtitle:
         row.line.configure(text=subtitle)
@@ -614,12 +656,11 @@ def fill_entry_row(row, site, subtitle, when, where="", show_where=True,
         row.stamp.configure(text=when)
     if old[3] != where:
         row.where_label.configure(text=where)
+    if old[5] != dot:
+        row.dot.configure(fg_color=dot or MUTED)
     if old[4] != shown[4]:
-        if shown[4]:
-            row.where_label.pack(anchor="e")
-        else:
-            row.where_label.pack_forget()
+        set_where_shown(row, shown[4])
     row.shown = shown
     if selected is not None and selected != row.selected:
-        row.configure(fg_color=SELECTED if selected else CARD)
+        row.configure(fg_color=SELECTED if selected else ROW_BG)
         row.selected = selected

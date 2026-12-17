@@ -57,6 +57,34 @@ def short_when(stamp: str, now=None) -> str:
     return moment.strftime("%b %Y")
 
 
+def changed_when(stamp: str, now=None) -> str:
+    """
+    When an entry changed, for the line under its name: "today 07:29",
+    "yesterday 18:02", "12 Dec, 07:29", or with the year when it is not
+    this one. "" for a stamp that cannot be read.
+    """
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            moment = datetime.strptime(stamp, fmt).replace(tzinfo=timezone.utc)
+            break
+        except (TypeError, ValueError):
+            continue
+    else:
+        return ""
+    moment = moment.astimezone()
+    now = (now or datetime.now(timezone.utc)).astimezone()
+    clock = moment.strftime("%H:%M")
+    days = (now.date() - moment.date()).days
+    if days == 0:
+        return "today " + clock
+    if days == 1:
+        return "yesterday " + clock
+    day = f"{moment.day} {moment.strftime('%b')}"
+    if moment.year == now.year:
+        return f"{day}, {clock}"
+    return f"{day} {moment.year}, {clock}"
+
+
 def describe(rev: dict) -> str:
     """What the edit that replaced this version changed, in a few words."""
     changed = rev.get("changed") or []
@@ -87,17 +115,28 @@ def _small_button(parent, text, command, accent=False, danger=False, width=62):
                          font=F(T.caption, "bold"))
 
 
-def panel(app, parent, acc):
+def panel(app, parent, acc, bare=False):
     """
     Build the history of ``acc`` into ``parent`` and return the frame, for
     the caller to place. Revert and Clear refresh the app, which rebuilds it.
+    ``bare``: the versions only, on the colour of the card they go in (the
+    details pane's History card has its own heading, 5.3.0).
     """
-    panel = ctk.CTkFrame(parent, fg_color=HEADER_BG, corner_radius=R.row)
+    panel = ctk.CTkFrame(parent, fg_color="transparent" if bare else HEADER_BG,
+                         corner_radius=R.row)
     panel.grid_columnconfigure(1, weight=1)
 
     history = acc.get("history") or []
+    if bare:
+        ctk.CTkLabel(panel, text=f"Newest first · the last {vault.HISTORY_LIMIT} "
+                                 "are kept", font=F(T.small),
+                     text_color=MUTED, anchor="w").grid(
+            row=0, column=0, columnspan=6, sticky="w", padx=SP.m,
+            pady=(0, SP.xs))
     head = ctk.CTkFrame(panel, fg_color="transparent")
-    head.grid(row=0, column=0, columnspan=6, sticky="ew", padx=SP.m, pady=(SP.m, SP.xs))
+    if not bare:
+        head.grid(row=0, column=0, columnspan=6, sticky="ew", padx=SP.m,
+                  pady=(SP.m, SP.xs))
     ctk.CTkLabel(head, text="Earlier versions", font=F(T.label, "bold"),
                  text_color=TEXT).pack(side="left")
     ctk.CTkLabel(head, text=f"   newest first · the last {vault.HISTORY_LIMIT} "

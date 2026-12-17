@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # By hand, for a branch's screenshots: gh workflow run tests.yml --ref BRANCH
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -66,6 +68,14 @@ jobs:
           Stop-Process -Id $p.Id -Force
           $err = Get-Content (Join-Path $data "stderr.txt") -Raw
           if ($err -match "Traceback") { $err; throw "gui.py printed a traceback" }
+      - name: A screen as large as the window
+        # The runner's desktop is 1024 x 768, smaller than the window: the
+        # screenshots were cut off at its edge. Best effort.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Get-CimInstance Win32_VideoController | Select-Object CurrentHorizontalResolution, CurrentVerticalResolution
       - name: Run the app (login, unlock, Settings, an entry, copy, close)
         run: python tools/smoke_gui.py smoke-out --screenshots
       - name: Keep the screenshots

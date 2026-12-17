@@ -45,6 +45,10 @@ DANGER_HOVER = ("#9E2A24", "#FF938A")  # a red button under the pointer
 ON_ACCENT = ("#FFFFFF", "#05230F")       # text drawn on top of the green accent
 ON_DANGER = ("#FFFFFF", "#2A0603")       # text drawn on top of DANGER
 WARN = ("#8A5300", "#F2B955")
+# Lines, not text: between the rows of the entry list (on BG), and between
+# the rows inside a card (on CARD).
+HAIRLINE = ("#E1E5EA", "#22252B")
+CARD_LINE = ("#E9EDF2", "#2A2D36")
 # A tooltip: dark in both modes, like the system's own (a plain Tk
 # window: these are single colours, not pairs).
 TOOLTIP_BG = "#16181D"
@@ -55,7 +59,8 @@ class T:
     Type: every size text is written in, by its role (DESIGN-LOOK.md). A
     screen says F(T.body), never F(14), so the scale is changed here.
     """
-    title = 26      # a screen's one title: Welcome back, an open entry's name
+    display = 36    # the unlock screen's title, the one big line of the app
+    title = 28      # a screen's one title: an open entry's name, a Settings section
     heading = 19    # a dialog's heading, an empty list's message, the brand
     lead = 15       # what is typed in a field; a name heading a card
     body = 14       # text to read; a row's name
@@ -88,6 +93,7 @@ class SP:
 class R:
     """Corner radius, by what is rounded (DESIGN-LOOK.md)."""
     meter = 3       # a 6 px high meter segment: fully round ends
+    dot = 4         # an 8 px vault dot: a circle
     small = 8       # a 30-32 px high button
     button = 10     # buttons
     inner = 12      # fields, tiles, panels inside a card
@@ -106,15 +112,27 @@ STRENGTH = {
     "Strong": GREEN,
 }
 
-# The drawn login backdrop (Pillow / a Tk canvas: use pick()).
-DECOR_DISC_A = ("#DCE8E1", "#17211B")
-DECOR_DISC_B = ("#E1E6EB", "#1A1D21")
-DECOR_DOT = ("#BFD3C7", "#26392E")
-DECOR_INK = ("#3F9A6C", "#7BE0A6")
+# A vault's colour: the dot beside its name in the side bar and on each
+# entry's row (5.3.0). Graphics beside a name, never text: 3 to 1 on the
+# window, a card and a selected row in both modes. The personal vault has
+# the first; every other one keeps one of the rest, by its id.
+VAULT_DOTS = [
+    ("#0D7644", "#56E39F"),
+    ("#2F6FD6", "#7FB2FF"),
+    ("#7650D8", "#B79CFF"),
+    ("#A86400", "#F2B955"),
+    ("#C2416F", "#F28BB0"),
+    ("#10808A", "#5FD3D0"),
+]
 
 #: The app's typeface, bundled beside the program (SIL Open Font License,
 #: Manrope-OFL.txt). FONT falls back when the files are missing.
 FONT_FILES = ("Manrope-Regular.ttf", "Manrope-Bold.ttf")
+#: Values (a username, a vault's name) are semi-bold: Tk knows two weights
+#: of a family, so the 600 weight is a family of its own (5.3.0). Made from
+#: the same variable font as the other two (Manrope 4.505).
+SEMIBOLD_FILE = "Manrope-SemiBold.ttf"
+SEMIBOLD_FAMILY = "Manrope SemiBold"
 FALLBACK_FONT = "Segoe UI"
 MONO = "Consolas"
 
@@ -160,8 +178,33 @@ def _load_fonts():
 FONT = "Manrope" if _load_fonts() else FALLBACK_FONT
 
 
+def _load_semibold():
+    """The semi-bold family's name, or None when it cannot be loaded."""
+    if FONT != "Manrope":
+        return None
+    path = next((p for p in asset_candidates(SEMIBOLD_FILE)
+                 if os.path.isfile(p)), None)
+    try:
+        if path is not None and ctk.FontManager.load_font(path):
+            return SEMIBOLD_FAMILY
+    except Exception:
+        pass
+    return None
+
+
+SEMIBOLD = _load_semibold()
+
+#: The weights a screen asks for: names "bold" (700), values "semibold"
+#: (600), everything else "normal". There is no heavier one.
+WEIGHTS = ("normal", "semibold", "bold")
+
+
 def F(size, weight="normal"):
-    """Shorthand for a themed font."""
+    """Shorthand for a themed font. ``weight``: one of WEIGHTS."""
+    if weight == "semibold":
+        if SEMIBOLD:
+            return ctk.CTkFont(family=SEMIBOLD, size=size)
+        weight = "bold"                 # no semi-bold file: the nearest
     return ctk.CTkFont(family=FONT, size=size, weight=weight)
 
 
@@ -185,6 +228,15 @@ def apply_appearance(mode):
 def strength_color(name):
     """The colour of a strength's name and its meter, in both modes."""
     return STRENGTH.get(name, MUTED)
+
+
+def vault_dot(vault_id, personal=False):
+    """A vault's colour (VAULT_DOTS): the first for the personal vault,
+    else one of the others, fixed by the id."""
+    if personal or not vault_id:
+        return VAULT_DOTS[0]
+    n = sum(ord(c) for c in str(vault_id))
+    return VAULT_DOTS[1 + n % (len(VAULT_DOTS) - 1)]
 
 
 def tile_colors(s):

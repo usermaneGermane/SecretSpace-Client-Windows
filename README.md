@@ -9,13 +9,13 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.2.1): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.3.0): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
 [server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page); in 5.2
 [browser autofill](#new-in-520-browser-autofill) (Chrome, Edge, Brave, Firefox);
 from 5.2.1 the [Address field](#new-in-521-the-address-field-takes-ssh-sftp-and-rdp)
 also takes `ssh://`, `sftp://` and `rdp://` (copy only: never opened, never
-autofilled).
+autofilled); 5.3.0 has [a new look](#new-in-530-the-new-look).
 It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
@@ -48,9 +48,9 @@ SecretSpace lives in four repositories:
 | Light | Dark |
 |---|---|
 | ![The main window, light](docs/screenshots/main-light.png) | ![The main window, dark](docs/screenshots/main-dark.png) |
-| ![The members of a shared vault](docs/screenshots/members-light.png) | ![The login screen](docs/screenshots/login-dark.png) |
+| ![The members of a shared vault](docs/screenshots/members-light.png) | ![The unlock screen](docs/screenshots/login-dark.png) |
 
-*Pictures of SecretSpace 4.4 with made-up test data.*
+*Pictures of SecretSpace 5.3.0 (the members of a shared vault: 4.4) with made-up test data.*
 
 ## What SecretSpace is
 
@@ -78,7 +78,7 @@ one or more vaults.
   one chosen in the *Add an entry* window. Every vault has its own key. A
   vault deleted on one device is **kept** on the others, marked and no
   longer synced, until you delete it there too or put it back.
-- **Sync through your own server.** *Settings → Sync → Set up…* puts the
+- **Sync through your own server.** *Settings → Sync and server → Set up…* puts the
   account on a SecretSpace Server **2.1.0** or newer, with the server's token
   as the sign-up code; after that the **Sync** button keeps every vault in
   step, each with its own merge and conflict questions. On another device,
@@ -123,7 +123,7 @@ one or more vaults.
   when this PC could not keep the old Secret Key (a new PC), a new Emergency
   Kit. On a PC that does not have the account, the account comes from its
   server. An account on a server is changed there first; other devices then
-  sign in again with the new password. *Settings → Recovery phrase → New
+  sign in again with the new password. *Settings → Security → Recovery phrase → New
   phrase…* replaces a phrase that was lost or seen.
 - **Importing a 2.x vault.** *Import* lists the 2.x vaults on this PC (or
   takes a `.vault.enc` file) and copies every entry with its history and
@@ -137,6 +137,47 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 5.3.0: the new look
+
+The screens were redrawn to the owner's chosen mock-ups. Only the look
+changed: the vaults, their format, sync and the cryptography are as in
+5.2.1, and every 5.x app works with them.
+
+- **The list of entries** is a dense list with a thin line between the
+  rows instead of a column of cards, so about twice as many fit. A row has
+  no coloured letter tile any more: the name in bold, the username under
+  it, and at the right when it changed and the vault it is in (a small dot
+  in the vault's colour and its name). The side bar shows the vaults the
+  same way, the account with *Synced 07:31* (press it to sync) and *Lock*,
+  and Archive, Password generator, Import and Settings as quiet words.
+- **The open entry** has a compact header: the name, one line with the
+  vault and when it changed, and *Edit*, *Archive* and **Copy password**
+  (the one green button). The fields are one panel of rows (Username,
+  Password, Address, 2FA code with the seconds it has left), then the
+  strength, then Notes and History. In a narrow window the buttons go under
+  the name, which wraps instead of being cut off.
+- **The edit window** has the vault picker beside the Name (no longer
+  between Cancel and Save), bold labels, and Cancel and *Save changes*
+  together at the right. **The 2FA secret is now hidden like the
+  password**, with *Show* beside it (it used to show in clear text while
+  you edit). Showing a saved secret asks for your master password every
+  time, as showing the 2FA code does (Windows Hello does not count); a
+  secret you are typing, in a new entry or after emptying the field,
+  shows without asking.
+- **The unlock screen** is plain: *Unlock SecretSpace*, your accounts as
+  cards (*Synced …* or *This PC only*), the master password, *Unlock*.
+  Creating an account and signing in from a server are behind the
+  **Add account** card; Windows Hello is where it was.
+- **Settings is a page** in the main window, with *← Back to entries* and
+  its sections down the left: Security, Sync and server, AI agents (MCP),
+  Browser autofill, Look, Backup and export, About. Every setting is still
+  there, as a row (what it is in bold, a line of help, the control at the
+  right); the windows a setting opens (such as browser autofill's
+  *Configure…*) are unchanged.
+- Names are bold, values semi-bold, everything else regular: the app now
+  brings Manrope SemiBold too (the same font, licence and version as the
+  other two).
 
 ## New in 5.2.1: the Address field takes ssh://, sftp:// and rdp://
 
@@ -309,7 +350,7 @@ Server 5.1 serves on port 443 of the same machine, with its own admin
 passwords (`secretspace-setup admin password NAME` on the server); the
 server's command-line administration stays as it was.
 
-*Settings → Sync → Server admin → **Open server admin page*** opens
+*Settings → Sync and server → Server admin → **Open server admin page*** opens
 `https://<your server>/admin` in your default browser: the host of the
 account's sync address, always https, port 443 (from 5.1.2: the port
 the server gives, see below). Like an entry's web
@@ -347,7 +388,7 @@ and the server takes nothing else; an older SecretSpace on another device
 has to be updated to 5.0 before it can sync with that server.
 
 - **Always on.** The 4.15 - 4.17 *Post-quantum protection* switch is gone:
-  *Settings → Post-quantum* is a status line. Your post-quantum keys are
+  *Settings → Security → Post-quantum protection* is a status line. Your post-quantum keys are
   published at the first sync with the server (or when the account is made
   on it), if they are not there yet. An account file that had the switch
   off still opens as it is.
@@ -570,7 +611,7 @@ for that account on that PC, with your master password.
 
 - An entry in a vault other people are in says **shared** in the list and in
   its details.
-- **Sync when I unlock** (*Settings → Sync*, off until you turn it on, on this
+- **Sync when I unlock** (*Settings → Sync and server*, off until you turn it on, on this
   device only). If the server cannot be reached it says so and you go on
   working; a question about a conflict waits until you press Sync.
 
@@ -659,7 +700,7 @@ secretspace-cli lock
 
 ## New in 4.7: versions are checked
 
-- **The app and the server tell each other their versions.** Settings → Sync
+- **The app and the server tell each other their versions.** Settings → Sync and server
   shows the server's after a sync. A server can ask for a minimum app version
   and then says so plainly instead of failing half-way.
 - **Long messages wrap** instead of being cut off at the edge of the window.
@@ -733,7 +774,7 @@ secretspace-cli lock
 
 ## New in 3.1: the look
 
-- **Light and dark.** The app follows Windows; *Settings → Appearance*
+- **Light and dark.** The app follows Windows; *Settings → Look*
   chooses one.
 - **A typeface of its own**, Manrope, and line icons the app draws itself.
 - **The main window has three columns:** your vaults down the left (with
@@ -814,7 +855,7 @@ deleted**, so the way back stays open.
    want to keep them apart.
 5. **Sync.** A 2.x vault's sync settings are not carried over. Update your
    server to **2.1.0** (it keeps serving 2.x apps exactly as before, with
-   the same store and token), then use *Settings → Sync → Set up…*. Your
+   the same store and token), then use *Settings → Sync and server → Set up…*. Your
    other devices install 4.0.0 and use *Sign in from a server*.
 
 **Going back.** Install
@@ -867,7 +908,7 @@ python sourceFiles/gui.py
 
 ### Updates
 
-SecretSpace does not update itself. *Settings → Updates → Check now* asks
+SecretSpace does not update itself. *Settings → About → Check now* asks
 github.com for the newest release of this app and tells you whether there is
 one; if there is, it offers to open its download page, and you install it
 as you did the first time (your accounts and vaults stay where they are).
@@ -1120,7 +1161,7 @@ SecretSpace-Client-Windows/
     ├── bip39_words.py   the BIP39 word list for the recovery phrase
     ├── importers.py     CSV/JSON parsing from other password managers
     ├── appconfig.py     non-secret preferences
-    ├── update_check.py  Settings → Updates: is a newer release on GitHub?
+    ├── update_check.py  Settings → About: is a newer release on GitHub?
     ├── lockout.py       rate limiting of master-password attempts
     ├── password_generator.py
     ├── version.py       the version shown in the UI
@@ -1165,7 +1206,7 @@ up, version **2.1.0** or newer — then put your account on it. Everything is
 encrypted before it leaves your machine, so the server stores what it has no
 key for and never sees your master password, your Secret Key or a vault key.
 
-- **First device:** *Settings → Sync → Set up…*, enter the server's address
+- **First device:** *Settings → Sync and server → Set up…*, enter the server's address
   and its token as the sign-up code. The account and all its vaults are
   uploaded.
 - **Every other device:** *Sign in from a server* on the login screen:
@@ -1194,7 +1235,7 @@ uploads it again, and choosing the server's side moves it to the Archive.
 An entry the vault's change log says was moved to another vault is the
 exception: it goes without a question, unless it was changed here.
 
-**Changing the server's address or certificate.** *Settings → Sync →
+**Changing the server's address or certificate.** *Settings → Sync and server →
 Edit…* opens the address and the certificate file of the server the
 account syncs with, filled in: change one or both and press *Save & sync*.
 There is no need to disconnect, and no token: the account is on the server
@@ -1213,7 +1254,7 @@ network you trust or through a VPN, or give the server a certificate.
 `tls` command (its README says how); it prints what to do here:
 
 1. Copy the server's `server.crt` to this device.
-2. *Settings → Sync → Edit…*: change the address from `http://` to
+2. *Settings → Sync and server → Edit…*: change the address from `http://` to
    `https://` — the same address and port — choose the copied file as the
    certificate file, and press *Save & sync*. No token is needed: the
    account is already there.
@@ -1226,7 +1267,7 @@ same on each device.
 
 ### Changing the master password of an account you sync
 
-Change it as usual in *Settings → Master password → Change…*. The server
+Change it as usual in *Settings → Security → Master password → Change…*. The server
 must be reachable: the account is changed there in the same step, and if it
 cannot be reached nothing changes. Your other devices then sign in again
 with the new password. The Secret Key and the recovery phrase stay the same.
@@ -1238,7 +1279,7 @@ next to the *All* count, above the list) instead of destroying it. Archived entr
 with one click. *Delete permanently*, inside the archive, is the only action
 that really destroys a password — apart from the optional clean-up below.
 
-**Deleting archived entries automatically.** Settings → *Archive* → *Delete
+**Deleting archived entries automatically.** Settings → *Backup and export* → *Delete
 archived entries*: Never (the default), or after 30, 90, 180 or 365 days,
 counted from when each entry was archived. It is checked every time you
 unlock, and choosing a limit that some entries already exceed asks first and
@@ -1293,7 +1334,7 @@ needs no update for this.
   band (with the tile of the entry or vault it is about), settings grouped
   in cards, and the buttons in a bar at the bottom
 - Its own line icons, drawn by the app in the colour of the text
-- Light and dark: follows Windows, or choose one in Settings → *Appearance*
+- Light and dark: follows Windows, or choose one in Settings → *Look*
   *(3.1)*
 - Each entry has a name and an optional address, shown as a link that
   opens in your browser *(4.5)*; an `ssh://`, `sftp://` or `rdp://`
@@ -1315,7 +1356,7 @@ needs no update for this.
 - Unlock again with Windows Hello *(4.12)*
 - Clipboard auto-clear, idle auto-lock, and a delay after repeated wrong
   master passwords
-- A check for a new version, when you ask for it (Settings → *Updates*)
+- A check for a new version, when you ask for it (Settings → *About*)
   *(4.2)*
 
 ## If you forget your master password
@@ -1330,7 +1371,7 @@ A new PC also needs the **Secret Key** from your Emergency Kit (or the
 recovery phrase, which then makes a new one). Keep the kit and the phrase
 somewhere that is not this PC.
 
-**Make backups.** *Settings → Backup → Open folder* shows the account's
+**Make backups.** *Settings → Backup and export → Backup → Open folder* shows the account's
 folder; copy it to another drive. The copy opens only with your master
 password and the Secret Key.
 
@@ -1349,7 +1390,7 @@ they are next to the program instead.
 | `accounts/<name>/vaults/<id>.ssv` | one vault's entries (+ `.bak`, the previous save) |
 | `config.json` | non-secret preferences (last username, auto-lock delay) |
 
-To back an account up, copy its folder (Settings → *Backup* → *Open
+To back an account up, copy its folder (Settings → *Backup and export* → *Backup* → *Open
 folder*); the copy opens only with the master password and the Secret Key.
 
 A `vault` folder beside `accounts` holds 2.x vaults, if you had any.

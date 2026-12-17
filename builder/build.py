@@ -40,6 +40,7 @@ REQUIRED_FILES = (
     os.path.join("sourceFiles", "SecretSpace-logo.ico"),
     os.path.join("sourceFiles", "Manrope-Regular.ttf"),
     os.path.join("sourceFiles", "Manrope-Bold.ttf"),
+    os.path.join("sourceFiles", "Manrope-SemiBold.ttf"),
     os.path.join("sourceFiles", "Manrope-OFL.txt"),
     os.path.join("installer", "SecretSpace.iss"),
     os.path.join("installer", "installed"),
@@ -358,7 +359,7 @@ CLI_EXE = "secretspace-cli.exe"
 
 #: The files the app reads beside itself (theme.asset_candidates).
 ASSETS = ("SecretSpace-logo.png", "SecretSpace-logo.ico", "Manrope-Regular.ttf",
-          "Manrope-Bold.ttf", "Manrope-OFL.txt")
+          "Manrope-Bold.ttf", "Manrope-SemiBold.ttf", "Manrope-OFL.txt")
 
 
 def nuitka_command(project: str, py: "Python", version: str) -> list:

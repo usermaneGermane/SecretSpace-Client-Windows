@@ -1,8 +1,7 @@
 """
-The look: smoothed corners and the painted login backdrop.
-
-These guard the two things that made edges look rough: corners forced to
-unsmoothed polygons, and backdrop shapes drawn straight on a Tk canvas.
+The look: smoothed corners, the colours and their contrast, the type, and
+the parts of the main window (5.3.0: the owner's mockups A -- a dense entry
+list without letter tiles, vault dots, no drawing behind the unlock screen).
 """
 import pytest
 
@@ -29,41 +28,23 @@ def test_corners_are_not_forced_to_polygons():
     assert DrawEngine.preferred_drawing_method != "polygon_shapes"
 
 
-def test_backdrop_has_the_size_asked_for():
-    assert gui.backdrop_picture(900, 600).size == (900, 600)
-
-
-@pytest.mark.parametrize("size", [(0, 0), (1, 1), (1, 400), (400, 1)])
-def test_no_backdrop_before_the_window_has_a_size(size):
-    assert gui.backdrop_picture(*size) is None
-
-
-def test_backdrop_edges_are_smoothed():
-    """Between the padlock's green and the background lie blended pixels."""
-    w, h = 900, 600
-    picture = gui.backdrop_picture(w, h)
-    x, y = round(w * 0.86), round(h * 0.2)
-    lock = picture.crop((x - 34, y - 40, x + 34, y + 42))
-    colours = {c for _, c in lock.getcolors(maxcolors=100000)}
-    assert any(_near(c, GREEN) for c in colours)
-    assert any(_near(c, BG) for c in colours)
-    blends = [c for c in colours if not _near(c, GREEN) and not _near(c, BG)]
-    assert len(blends) > 20
-
-
-def test_padlock_body_has_round_corners():
-    """The very corner of the body's box is background, not outline."""
-    w, h = 900, 600
-    picture = gui.backdrop_picture(w, h)
-    x, y = round(w * 0.86), round(h * 0.2)
-    assert _near(picture.getpixel((x - 26, y - 6)), BG)
-    assert _near(picture.getpixel((x, y - 4)), GREEN)       # top edge, middle
+def test_the_unlock_screen_draws_nothing_behind_it():
+    """5.3.0: no circles, key or padlock painted behind the form (the
+    review's "floating shapes"); the accounts are the screen's picture."""
+    assert not hasattr(gui, "backdrop_picture")
+    assert not hasattr(gui, "backdrop_image")
+    assert not [n for n in vars(theme) if n.startswith("DECOR_")]
+    import inspect
+    source = inspect.getsource(gui.PasswordManagerGUI.show_login_screen)
+    assert "Canvas" not in source and "Welcome back" not in source
+    assert "Unlock SecretSpace" in source
 
 
 # ---- light and dark ---------------------------------------------------------
 PAIRS = ("BG", "HEADER_BG", "CARD", "CARD_HOVER", "SELECTED", "INPUT_BG",
          "BORDER", "TEXT", "MUTED", "GREEN", "GREEN_HOVER", "CHOICE",
-         "DANGER", "DANGER_HOVER", "ON_ACCENT", "ON_DANGER", "WARN")
+         "DANGER", "DANGER_HOVER", "ON_ACCENT", "ON_DANGER", "WARN",
+         "HAIRLINE", "CARD_LINE")
 
 
 @pytest.fixture
@@ -95,13 +76,6 @@ def test_an_unknown_appearance_means_system(mode):
     import customtkinter as ctk
     mode("purple")
     assert ctk.get_appearance_mode() in ("Light", "Dark")
-
-
-@pytest.mark.parametrize("which", ["light", "dark"])
-def test_backdrop_is_painted_in_the_mode_in_use(mode, which):
-    mode(which)
-    picture = gui.backdrop_picture(900, 600)
-    assert _near(picture.getpixel((450, 300)), theme.BG)
 
 
 def _luminance(colour):
@@ -156,6 +130,33 @@ def test_a_chosen_segment_stands_out_from_the_others():
         assert _contrast(theme.CHOICE[i], theme.INPUT_BG[i]) >= 1.2
 
 
+@pytest.mark.parametrize("i", [0, 1])
+@pytest.mark.parametrize("ground", ["BG", "CARD", "SELECTED", "CARD_HOVER"])
+@pytest.mark.parametrize("n", range(len(theme.VAULT_DOTS)))
+def test_a_vault_dot_shows_on_every_ground(n, ground, i):
+    """A dot beside a vault's name: a graphic, not text, so 3 to 1 (WCAG
+    1.4.11), on the side bar, a row, the selected row and one under the
+    pointer, in light and dark."""
+    assert _contrast(theme.VAULT_DOTS[n][i], getattr(theme, ground)[i]) >= 3
+
+
+def test_vault_dots_are_fixed_by_the_vault():
+    personal = theme.vault_dot("4c7f7ed9", personal=True)
+    assert personal == theme.VAULT_DOTS[0]
+    work = theme.vault_dot("a1b2c3d4e5f6")
+    assert work == theme.vault_dot("a1b2c3d4e5f6") != personal
+    assert work in theme.VAULT_DOTS
+
+
+@pytest.mark.parametrize("i", [0, 1])
+@pytest.mark.parametrize("line,ground", [("HAIRLINE", "BG"),
+                                         ("CARD_LINE", "CARD")])
+def test_the_hairlines_are_seen_but_quiet(line, ground, i):
+    """A line between rows: there, but far below text contrast."""
+    ratio = _contrast(getattr(theme, line)[i], getattr(theme, ground)[i])
+    assert 1.03 <= ratio < 3
+
+
 def test_tooltip_text_is_readable():
     assert _contrast(theme.TOOLTIP_TEXT, theme.TOOLTIP_BG) >= 4.5
 
@@ -204,6 +205,45 @@ def test_the_bundled_font_is_used():
     here = os.path.dirname(os.path.abspath(theme.__file__))
     assert all(os.path.isfile(os.path.join(here, f)) for f in theme.FONT_FILES)
     assert theme.FONT == "Manrope"
+    assert os.path.isfile(os.path.join(here, theme.SEMIBOLD_FILE))
+    assert theme.SEMIBOLD == theme.SEMIBOLD_FAMILY
+
+
+def test_the_semibold_family_is_known_to_tk(window):
+    """Values are semi-bold (600): a family of its own, loaded beside the
+    other two, so F(..., "semibold") is not quietly the regular weight."""
+    import tkinter.font
+    text = "bank.example a.smith"
+
+    def made(**kw):
+        return tkinter.font.Font(root=window, size=-theme.T.lead, **kw)
+    semi = made(family=theme.SEMIBOLD_FAMILY)
+    # Tk gives a missing family's nearest instead, so ask what it used:
+    # Windows names the file's own family, fontconfig (Linux) its
+    # typographic one, "Manrope".
+    assert semi.actual("family") in (theme.SEMIBOLD_FAMILY, theme.FONT)
+    regular, bold = made(family=theme.FONT), made(family=theme.FONT,
+                                                  weight="bold")
+    # ... and the width proves the weight: between regular and bold.
+    assert regular.measure(text) < semi.measure(text) < bold.measure(text)
+    font = theme.F(theme.T.body, "semibold")
+    assert font.cget("family") == theme.SEMIBOLD_FAMILY
+    assert font.cget("weight") == "normal"
+    assert theme.F(theme.T.body, "bold").cget("weight") == "bold"
+
+
+_WEIGHT = re.compile(r"""\bF\([^()]*?,\s*["'](\w+)["']\)""")
+
+
+@pytest.mark.parametrize("name", sorted(
+    n for n in os.listdir(_HERE) if n.endswith(".py") and n != "theme.py"))
+def test_only_the_three_weights_are_asked_for(name):
+    """Names bold (700), values semi-bold (600), the rest regular: no other
+    weight anywhere (5.3.0; there is no 800)."""
+    with open(os.path.join(_HERE, name), encoding="utf-8") as f:
+        text = f.read()
+    assert set(_WEIGHT.findall(text)) <= set(theme.WEIGHTS)
+    assert "extrabold" not in text.lower() and "weight=800" not in text
 
 
 # ---- the vault list at the left of the main window --------------------------
@@ -249,8 +289,35 @@ def test_vault_nav_marks_the_picked_row_only(nav):
     menu.configure(values=["Personal", "Work"], notes={})
     menu.set("Work")
     marked = [label for label, row in menu._rows.items()
-              if row.cget("fg_color") == theme.CARD]
+              if row.cget("fg_color") == theme.SELECTED]
     assert marked == ["Work"]
+    # Picked: green and bold; the others semi-bold in the text colour.
+    work, personal = menu._rows["Work"], menu._rows["Personal"]
+    assert work.name.cget("text_color") == theme.GREEN
+    assert work.name.cget("font").cget("weight") == "bold"
+    assert personal.name.cget("text_color") == theme.TEXT
+    assert personal.name.cget("font").cget("family") == theme.SEMIBOLD
+
+
+def test_vault_nav_has_dots_not_letter_tiles(nav):
+    """5.3.0: a vault is its colour's dot and its name; "All vaults" has
+    no dot. No row shows a letter on a tile any more."""
+    import customtkinter as ctk
+    menu, _ = nav
+    dots = {"Personal": theme.VAULT_DOTS[0], "Work": theme.VAULT_DOTS[2]}
+    menu.configure(values=["All vaults", "Personal", "Work"],
+                   notes={"All vaults": "5", "Personal": "3", "Work": "2"},
+                   dots=dots)
+    for label, row in menu._rows.items():
+        texts = [w.cget("text") for w in walk(row)
+                 if isinstance(w, ctk.CTkLabel)]
+        assert texts == [label, {"All vaults": "5", "Personal": "3",
+                                 "Work": "2"}[label]]
+        marks = [w for w in walk(row) if isinstance(w, ctk.CTkFrame)]
+        if label == "All vaults":
+            assert marks == []
+        else:
+            assert [m.cget("fg_color") for m in marks] == [dots[label]]
 
 
 def test_vault_nav_keeps_its_rows_when_nothing_changed(nav):
@@ -353,7 +420,7 @@ def test_space_is_in_steps_of_four():
 
 def test_the_type_scale_is_the_designs():
     T = theme.T
-    assert (T.title, T.heading, T.caption) == (26, 19, 11)
+    assert (T.display, T.title, T.heading, T.caption) == (36, 28, 19, 11)
     assert 14 <= T.body <= T.lead <= 15 and 12 <= T.small <= T.label <= 13
 
 
@@ -400,20 +467,54 @@ def test_a_short_toast_does_not_change_for_the_room(window):
 def test_an_entry_row_shows_its_texts_and_answers_a_click(window):
     import customtkinter as ctk
     import widgets
+    dot = theme.VAULT_DOTS[1]
     row = widgets.entry_row(window, "GitHub", "alex  ·  note", "09:20",
                             where="Work", selected=True,
-                            on_click=lambda: None)
+                            on_click=lambda: None, dot=dot)
     texts = [w.cget("text") for w in walk(row) if isinstance(w, ctk.CTkLabel)]
-    assert texts == ["G", "GitHub", "alex  ·  note", "09:20", "Work"]
+    assert texts == ["GitHub", "alex  ·  note", "09:20", "Work"]
     assert row.cget("fg_color") == theme.SELECTED
+    assert row.dot.cget("fg_color") == dot
     # The test window is not on screen, so Tk delivers no clicks to it:
     # check that every part of the row, the vault's name included, has one.
     labels = [w for w in walk(row) if isinstance(w, ctk.CTkLabel)]
     assert all(w._label.bind("<Button-1>") for w in labels)
     assert row._canvas.bind("<Button-1>")
     plain = widgets.entry_row(window, "", "—", "")
-    assert plain.cget("fg_color") == theme.CARD
-    assert [w.cget("text") for w in walk(plain) if isinstance(w, ctk.CTkLabel)][0] == "?"
+    assert plain.cget("fg_color") == widgets.ROW_BG == theme.BG
+
+
+def test_an_entry_row_has_no_letter_tile(window):
+    """5.3.0: no pastel letter tile; the name is bold and larger than the
+    line under it, which is quiet; a hairline closes the row."""
+    import customtkinter as ctk
+    import widgets
+    row = widgets.entry_row(window, "bank.example", "a.smith", "07:29",
+                            where="Personal", dot=theme.VAULT_DOTS[0])
+    assert not hasattr(row, "tile")
+    labels = [w for w in walk(row) if isinstance(w, ctk.CTkLabel)]
+    assert not [w for w in labels if len(w.cget("text")) == 1]
+    tiles = {bg for bg, _, _ in theme.TILE_PALETTE}
+    assert not [w for w in walk(row) if isinstance(w, (ctk.CTkFrame, ctk.CTkLabel))
+                and w.cget("fg_color") in tiles]
+    name, line = row.name.cget("font"), row.line.cget("font")
+    assert name.cget("weight") == "bold" and line.cget("weight") == "normal"
+    assert name.cget("size") > line.cget("size") and name.cget("size") > theme.T.body
+    assert row.line.cget("text_color") == theme.MUTED
+    assert row.rule.cget("fg_color") == theme.HAIRLINE and row.rule.cget("height") == 1
+    assert row.cget("corner_radius") == 0              # a list, not cards
+
+
+def test_a_row_shown_again_takes_its_vaults_dot(window):
+    import widgets
+    row = widgets.entry_row(window, "a", "b", "c", where="Personal",
+                            dot=theme.VAULT_DOTS[0])
+    widgets.fill_entry_row(row, "a", "b", "c", where="Work",
+                           dot=theme.VAULT_DOTS[3])
+    assert row.dot.cget("fg_color") == theme.VAULT_DOTS[3]
+    widgets.fill_entry_row(row, "a", "b", "c", where="Work", show_where=False,
+                           dot=theme.VAULT_DOTS[3])
+    assert not row.dot.winfo_manager() and not row.where_label.winfo_manager()
 
 
 def walk(widget):

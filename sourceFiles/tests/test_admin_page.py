@@ -127,9 +127,9 @@ def test_a_browser_that_does_not_start_is_said():
 
 
 def test_the_button_is_only_there_with_a_server():
-    """In Settings -> Sync, the row is in the branch for an account on a
-    server, next to the other server rows."""
-    source = inspect.getsource(dialogs.settings_dialog)
+    """In Settings -> Sync and server, the row is in the branch for an
+    account on a server, next to the other server rows."""
+    source = inspect.getsource(dialogs._sync_section)
     on_server = source.index("if server:")
     otherwise = source.index("Not on a server yet")
     button = source.index("open_server_admin_page(app)")
@@ -265,7 +265,8 @@ def test_a_server_that_cannot_be_asked_opens_nothing():
 
 
 def test_settings_offers_the_button_only_for_a_server_with_the_page():
-    source = inspect.getsource(dialogs.settings_dialog)
+    source = inspect.getsource(dialogs._sync_section)
+    assert dialogs._SECTION_BUILDERS["Sync and server"] is dialogs._sync_section
     gate = source.index("account_sync.admin_page(app.account)")
     assert gate < source.index("open_server_admin_page(app)")
     assert "ADMIN_PAGE_NONE" in source and "ADMIN_PAGE_OFF" in source

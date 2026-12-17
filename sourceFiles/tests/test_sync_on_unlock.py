@@ -457,6 +457,7 @@ def test_a_row_shows_the_shared_mark_when_its_vault_becomes_shared():
         _row_view = gui.PasswordManagerGUI._row_view
         _row_where = gui.PasswordManagerGUI._row_where
         _row_shared = gui.PasswordManagerGUI._row_shared
+        vault_colour = gui.PasswordManagerGUI.vault_colour
         vaults, vault_filter, _entry_vault = {"p": {}}, None, {"e": "p"}
         account = type("A", (), {"shared": False,
                                  "is_shared": lambda s, v: s.shared})()
