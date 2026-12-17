@@ -561,3 +561,324 @@ def test_the_protocol_over_a_real_process(app, vaults):
     assert "GitHub" in replies[3]["result"]["content"][0]["text"]
     assert str(len(SECRET)) in replies[4]["result"]["content"][0]["text"]
     assert SECRET.encode() not in done.stdout and done.returncode == 0
+
+
+# --- the window that asks (5.3.1: minimal, details folded) -----------------
+SSH = ["sshpass", "-e", "ssh", "admin@192.168.222.133", "uptime"]
+SERVER = {"id": "e1", "site": "ubuntu-pqc-srv", "username": "admin"}
+
+
+def request(found_fields, client="claude-code", command=SSH, reason="",
+            cwd=""):
+    """wanted and found for ``[(variable, entry, field, vault id)]``."""
+    wanted = {"command": command, "cwd": cwd, "client": client,
+              "reason": reason,
+              "env": {n: {"entry": e["id"], "field": f}
+                      for n, e, f, _ in found_fields}}
+    found = {n: (v, e) for n, e, _, v in found_fields}
+    return wanted, found
+
+
+def entries(n):
+    return [{"id": f"e{i}", "site": f"host-{i}", "username": f"u{i}"}
+            for i in range(n)]
+
+
+@pytest.mark.parametrize("parts", [
+    ["sshpass", "-e", "ssh", "a b", 'say "hi"', "it's", "", "back\\slash"],
+    ["prog"], ["", ""], ["a;b", "$HOME", "x|y && z"]])
+def test_the_command_is_one_line_quoted_as_each_shell_reads_it(parts):
+    import shlex
+    linux = ai_ui.one_line(parts, windows=False)
+    assert linux == shlex.join(parts) and "\n" not in linux
+    assert shlex.split(linux) == parts               # split back the same
+    windows = ai_ui.one_line(parts, windows=True)
+    assert windows == subprocess.list2cmdline(parts) and "\n" not in windows
+    assert ai_ui.one_line(parts) == (windows if os.name == "nt" else linux)
+
+
+def test_the_one_line_quoting_in_detail():
+    parts = ["ssh", "a b", 'say "hi"', "it's", ""]
+    assert ai_ui.one_line(parts, windows=False) == \
+        "ssh 'a b' 'say \"hi\"' 'it'\"'\"'s' ''"
+    assert ai_ui.one_line(parts, windows=True) == \
+        'ssh "a b" "say \\"hi\\"" it\'s ""'
+
+
+def test_the_one_line_hides_nothing():
+    for windows in (False, True):
+        line = ai_ui.one_line(["sh", "-c", "ls\n‮evil\x1b[2J"],
+                              windows=windows)
+        assert "\n" not in line and "‮" not in line and "\x1b" not in line
+        assert "\\u000a" in line and "\\u202e" in line and "\\u001b" in line
+
+
+def test_field_words():
+    assert [ai_ui.field_word(f) for f in ai_access.FIELDS] == \
+        ["password", "username", "address", "notes", "2FA code"]
+    assert ai_ui.in_words([]) == ""
+    assert ai_ui.in_words(["password"]) == "password"
+    assert ai_ui.in_words(["password", "2FA code"]) == "password and 2FA code"
+    assert ai_ui.in_words(["a", "b", "c"]) == "a, b and c"
+
+
+def test_one_entry_one_field():
+    wanted, found = request([("SSHPASS", SERVER, "password", "v1")])
+    parts = ai_ui.heading(wanted, found)
+    assert parts[0] == ("claude-code", True)              # its name, bold
+    assert ai_ui.plain(parts) == \
+        "claude-code asks to run one command with this password:"
+    assert ai_ui.warning(wanted, found) == (
+        "Refuse unless you asked for this. The command gets the password and "
+        "can do anything with it; claude-code sees only the output.")
+    line = ai_ui.entry_line(SERVER, ["password"], "Claude shared")
+    assert ai_ui.plain(line) == "password · admin · vault Claude shared"
+    assert line[-1] == ("Claude shared", True)            # the vault, bold
+    assert ai_ui.plain(ai_ui.entry_line({"site": "x"}, ["otp"], "V")) == \
+        "2FA code · vault V"
+
+
+def test_one_entry_two_fields():
+    wanted, found = request([("CODE", SERVER, "otp", "v1"),
+                             ("PASS", SERVER, "password", "v1")],
+                            client="tool")
+    groups = ai_ui.by_entry(wanted, found)
+    assert len(groups) == 1 and groups[0][2] == ["password", "otp"]
+    assert ai_ui.plain(ai_ui.heading(wanted, found)) == \
+        "tool asks to run one command with this password and 2FA code:"
+    assert "gets the password and 2FA code and can do anything with them; " \
+        "tool sees only the output." in ai_ui.warning(wanted, found)
+    # The same entry in two vaults is two entries; notes are plural.
+    wanted, found = request([("N", SERVER, "notes", "v1")])
+    assert ai_ui.plain(ai_ui.heading(wanted, found)).endswith(
+        "with these notes:")
+    assert "with them;" in ai_ui.warning(wanted, found)
+
+
+def test_several_entries():
+    many = entries(4)
+    wanted, found = request([(f"V{i}", e, "password", "v1")
+                             for i, e in enumerate(many)]
+                            + [("URL0", many[0], "url", "v1")])
+    groups = ai_ui.by_entry(wanted, found)
+    assert [g[1]["site"] for g in groups] == [e["site"] for e in many]
+    assert groups[0][2] == ["password", "url"]
+    assert ai_ui.plain(ai_ui.heading(wanted, found)) == \
+        "claude-code asks to run one command with secrets of 4 entries:"
+    assert "gets these secrets and can do anything with them" in \
+        ai_ui.warning(wanted, found)
+    lines = ai_ui.gets(wanted, found, lambda v: "Agents")
+    assert len(lines) == 5
+    assert lines[-1] == "address of “host-0” (u0)  —  vault “Agents”, as URL0"
+
+
+def test_a_client_name_cannot_hide_anything():
+    wanted, found = request([("P", SERVER, "password", "v1")],
+                            client="evil\n‮code")
+    text = ai_ui.plain(ai_ui.heading(wanted, found)) + \
+        ai_ui.warning(wanted, found)
+    assert "\n" not in text and "‮" not in text
+
+
+# The real window, built into a frame of a withdrawn root: nothing is shown.
+@pytest.fixture(scope="module")
+def tk_root():
+    ctk = pytest.importorskip("customtkinter")
+    try:
+        root = ctk.CTk()
+    except Exception:                      # no display (a bare CI runner)
+        pytest.skip("no display")
+    root.withdraw()
+    yield root
+    root.destroy()
+    import gc
+    gc.collect()
+
+
+@pytest.fixture
+def ask(tk_root):
+    """Opens request_window in a frame; its timers are run by the test."""
+    import customtkinter as ctk
+
+    class Top(ctk.CTkFrame):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.timers, self.closer = [], None
+
+        def after(self, ms, work=None, *args):
+            if work is None:
+                return super().after(ms)
+            self.timers.append((ms, work))
+            return f"timer{len(self.timers)}"
+
+        def protocol(self, name, work):
+            self.closer = work
+
+        def attributes(self, *a):
+            pass
+
+        def bell(self, *a):
+            pass
+
+    class Stub:
+        root = type("R", (), {"deiconify": lambda self: None})()
+
+        def __init__(self):
+            self.tops = []
+            self.vault_name = lambda v: {"v1": "Claude shared"}.get(v, "Other")
+
+        def _modal(self, title, w, h):
+            top = Top(tk_root, width=w, height=h)
+            top.pm_width = w
+            self.title = title
+            self.tops.append(top)
+            return top
+
+    made = []
+
+    def open_(wanted, found):
+        app, said = Stub(), []
+        end = ai_ui.request_window(app, wanted, found, said.append)
+        made.append(app)
+        return app.tops[0], said, end
+    yield open_
+    for app in made:
+        for top in app.tops:
+            if top.winfo_exists():
+                top.destroy()
+
+
+def _all(widget):
+    return [widget] + [x for c in widget.winfo_children() for x in _all(c)]
+
+
+def _texts(top):
+    import customtkinter as ctk
+    return [w.cget("text") for w in _all(top) if isinstance(w, ctk.CTkLabel)
+            and w.winfo_manager() and _shown(w, top)]
+
+
+def _shown(widget, top):
+    """Packed, and so is everything it is in, up to the window."""
+    while widget is not top:
+        if not widget.winfo_manager():
+            return False
+        widget = widget.master
+    return True
+
+
+def _tiles(top):
+    """The letter tiles in it: labels in a colour of theme.TILE_PALETTE."""
+    import theme
+    colours = {bg for bg, _, _ in theme.TILE_PALETTE}
+    return [w for w in _all(top) if isinstance(w, ai_ui.ctk.CTkLabel)
+            and isinstance(w.cget("fg_color"), str)
+            and w.cget("fg_color") in colours]
+
+
+def _button(top, text):
+    import customtkinter as ctk
+    return next(w for w in _all(top) if isinstance(w, ctk.CTkButton)
+                and w.cget("text") == text)
+
+
+def test_the_window_says_who_asks_for_what(ask):
+    wanted, found = request([("SSHPASS", SERVER, "password", "v1")],
+                            reason="Check that the PQC test server is up")
+    top, said, _ = ask(wanted, found)
+    texts = _texts(top)
+    for text in ("U", "ubuntu-pqc-srv", "password · admin · vault ",
+                 "Claude shared", "claude-code",
+                 " asks to run one command with this password:",
+                 ai_ui.warning(wanted, found), ai_ui.ONCE, "Refused in",
+                 "60 s", "Show details", ai_ui.DETAILS_HINT):
+        assert text in texts, text
+    box = next(w for w in _all(top) if isinstance(w, ai_ui.ctk.CTkTextbox))
+    assert box.get("1.0", "end-1c") == ai_ui.one_line(SSH)
+    assert box.cget("state") == "disabled"
+    assert _button(top, "Refuse") and _button(top, "Allow once")
+    tile = _tiles(top)
+    assert [w.cget("text") for w in tile] == ["U"]
+    assert tile[0].cget("fg_color") == __import__("theme").tile_colors(
+        "ubuntu-pqc-srv")[0]
+
+
+def test_the_details_are_folded_at_first(ask):
+    wanted, found = request([("SSHPASS", SERVER, "password", "v1")],
+                            reason="Check the server", cwd="C:\\lab")
+    top, said, _ = ask(wanted, found)
+    hidden = ("Check the server", "C:\\lab", "Command, 5 parts", "It gets")
+    assert not set(hidden) & set(_texts(top))
+    top.toggle_details()
+    texts = _texts(top)
+    assert set(hidden) <= set(texts) and "Hide details" in texts
+    assert ai_ui.gets(wanted, found, lambda v: "Claude shared")[0] in texts
+    parts = [w for w in _all(top) if isinstance(w, ai_ui.ctk.CTkTextbox)
+             and _shown(w, top)]
+    assert parts[-1].get("1.0", "end-1c") == ai_ui.shown_command(SSH)
+    top.toggle_details()
+    assert not set(hidden) & set(_texts(top))
+    assert "Show details" in _texts(top) and said == []
+
+
+def test_several_entries_name_three_and_count_the_rest(ask):
+    many = entries(5)
+    wanted, found = request([(f"V{i}", e, "otp" if i else "password", "v1")
+                             for i, e in enumerate(many)])
+    top, _, _ = ask(wanted, found)
+    texts = _texts(top)
+    assert " asks to run one command with secrets of 5 entries:" in texts
+    assert [t for t in texts if t.startswith("host-")] == \
+        ["host-0", "host-1", "host-2"]
+    assert "  ·  password" in texts and "  ·  2FA code" in texts
+    assert "and 2 more" in texts
+    assert not _tiles(top)                                     # no tile
+    top.toggle_details()
+    assert sum(t.startswith(("password of", "2FA code of"))
+               for t in _texts(top)) == 5                    # each in full
+
+
+def test_allow_waits_a_moment_and_is_one_click(ask):
+    assert ai_ui.WAIT_MS == 1500
+    wanted, found = request([("P", SERVER, "password", "v1")])
+    top, said, _ = ask(wanted, found)
+    allow = _button(top, "Allow once")
+    assert allow.cget("state") == "disabled"
+    waits = [work for ms, work in top.timers if ms == ai_ui.WAIT_MS]
+    assert len(waits) == 1
+    allow.invoke()
+    assert said == []                         # not yet: it cannot be pressed
+    waits[0]()
+    assert allow.cget("state") == "normal"
+    allow.invoke()
+    assert said == [True] and not top.winfo_exists()
+
+
+def test_no_answer_in_time_is_a_no(ask):
+    wanted, found = request([("P", SERVER, "password", "v1")])
+    top, said, _ = ask(wanted, found)
+    shown, runs = [], 0
+    while not said:
+        ticks = [w for ms, w in top.timers if ms == 1000]
+        top.timers.clear()
+        assert len(ticks) == 1 and runs <= ai_access.DECIDE_SECONDS
+        shown.append(next(t for t in _texts(top) if t.endswith(" s")))
+        ticks[0]()
+        runs += 1
+    assert said == [False] and not top.winfo_exists()
+    assert runs == ai_access.DECIDE_SECONDS
+    assert shown[0] == f"{ai_access.DECIDE_SECONDS} s" and shown[-1] == "1 s"
+
+
+@pytest.mark.parametrize("how", ["close", "refuse", "end"])
+def test_closing_or_refusing_is_a_no_and_counts_once(ask, how):
+    wanted, found = request([("P", SERVER, "password", "v1")])
+    top, said, end = ask(wanted, found)
+    for ms, work in list(top.timers):
+        if ms == ai_ui.WAIT_MS:
+            work()                             # Allow could be pressed now
+    {"close": lambda: top.closer(),
+     "refuse": lambda: _button(top, "Refuse").invoke(),
+     "end": lambda: end(False)}[how]()
+    end(True)                                  # too late: it was decided
+    assert said == [False] and not top.winfo_exists()

@@ -45,6 +45,10 @@ DANGER_HOVER = ("#9E2A24", "#FF938A")  # a red button under the pointer
 ON_ACCENT = ("#FFFFFF", "#05230F")       # text drawn on top of the green accent
 ON_DANGER = ("#FFFFFF", "#2A0603")       # text drawn on top of DANGER
 WARN = ("#8A5300", "#F2B955")
+# A warning's box (the AI approval window, 5.3.1): WARN on WARN_BG is 5.9:1
+# light and 8.8:1 dark; WARN_LINE is its outline, not text.
+WARN_BG = ("#FFF6E5", "#2A2318")
+WARN_LINE = ("#F0D9A8", "#5A4520")
 # Lines, not text: between the rows of the entry list (on BG), and between
 # the rows inside a card (on CARD).
 HAIRLINE = ("#E1E5EA", "#22252B")
