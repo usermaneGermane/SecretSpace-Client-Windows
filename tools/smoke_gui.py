@@ -14,7 +14,9 @@ list scrolled to the middle, the last entry picked with the keyboard). Since
 5.3.0 also, dark and light: unlock-*.png (the unlock screen), detail-*.png
 (an entry with an address and a 2FA code), narrow-*.png (the window 1000 px
 wide: the entry's header wraps), settings-*.png and settings-sync-*.png
-(Settings as a page) and edit-*.png (the edit window). It
+(Settings as a page) and edit-*.png (the edit window). Since
+5.3.1 also ask-*.png: the window an AI agent's request opens (one entry,
+its details open, several entries), dark and light. It
 exits non-zero if a step failed or the app did not close by itself. It never
 touches a real vault: the data folder, config.json and %APPDATA% all point
 into a temporary folder. Screenshots are taken only with ``--screenshots`` (CI): they grab the
@@ -321,7 +323,8 @@ def main(out_dir):
         Windows a switch hides an open window to recolour its title bar)."""
         if not modes:
             apply_appearance(appconfig.appearance())
-            return root.after(300, guarded(step_entry_done))
+            return root.after(300, guarded(
+                lambda: ask_shots(list(ASK_SHOTS))))
         ctk.set_appearance_mode(modes[0])
 
         def take():
@@ -333,6 +336,71 @@ def main(out_dir):
             root.after(300, guarded(lambda: edit_shots(modes[1:])))
         root.after(400, guarded(lambda: (app.account_dialog(bank()),
                                          root.after(1500, guarded(take)))))
+
+    #: (picture, mode, several entries, details open)
+    ASK_SHOTS = [(f"ask-{what}-{mode}.png", mode, several, details)
+                 for what, several, details in (("one", False, False),
+                                                ("details", False, True),
+                                                ("several", True, False))
+                 for mode in ("dark", "light")]
+
+    def ask_request(several):
+        """A request as an AI agent's would come, for 5.3.1's window: the
+        owner's mock-up (one entry), or one for four entries."""
+        work = next(v for v in app.account.vault_ids()
+                    if v != app.account.personal_id)
+        personal = app.account.personal_id
+        server = {"id": "smoke-1", "site": "ubuntu-pqc-srv",
+                  "username": "admin"}
+        uses = [("SSHPASS", server, "password", work)]
+        command = ["sshpass", "-e", "ssh", "admin@192.168.222.133", "uptime"]
+        if several:
+            uses += [("SSH_OTP", server, "otp", work)] + [
+                (name, {"id": f"smoke-{n}", "site": site, "username": user},
+                 "password", personal)
+                for n, (name, site, user) in enumerate((
+                    ("GH_TOKEN", "github.com", "alice"),
+                    ("MAIL_PASS", "mail.example.org", "alice@example.org"),
+                    ("BANK_PASS", "bank.example", "a.smith")), 2)]
+            command = ["deploy.sh", "--hosts", "pqc 1, pqc 2",
+                       "--note", "it's the \"weekly\" run", "--verbose"]
+        wanted = {"command": command, "cwd": "C:\\Users\\demo\\Projects\\pqc-lab",
+                  "client": "claude-code",
+                  "reason": "Check that the PQC test server is up",
+                  "env": {n: {"entry": e["id"], "field": f}
+                          for n, e, f, _ in uses}}
+        return wanted, {n: (v, e) for n, e, _, v in uses}
+
+    def ask_shots(shots):
+        """The AI approval window in each mode: opened after the switch,
+        pictured once Allow can be pressed, then refused."""
+        if not shots:
+            from theme import apply_appearance
+            apply_appearance(appconfig.appearance())
+            return root.after(300, guarded(step_entry_done))
+        name, mode, several, details = shots[0]
+        ctk.set_appearance_mode(mode)
+        import ai_ui
+        answers = []
+
+        def shoot(end):
+            top = next((w for w in root.winfo_children()
+                        if isinstance(w, ctk.CTkToplevel)), None)
+            check(f"{name}: the window asks", top is not None
+                  and top.title() == "An AI agent asks")
+            if top is not None and details:
+                top.toggle_details()
+            check(name, top is not None and screenshot(
+                top, os.path.join(out_dir, name)))
+            end(False)
+            check(f"{name}: closing it is a no", answers == [False])
+            root.after(300, guarded(lambda: ask_shots(shots[1:])))
+
+        def open_it():
+            wanted, found = ask_request(several)
+            end = ai_ui.request_window(app, wanted, found, answers.append)
+            root.after(ai_ui.WAIT_MS + 500, guarded(lambda: shoot(end)))
+        root.after(400, guarded(open_it))
 
     def step_entry_done():
         close_dialogs()

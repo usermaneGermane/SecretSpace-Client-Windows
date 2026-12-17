@@ -7,16 +7,21 @@ the same.
 """
 
 import json
+import math
 import os
+import shlex
+import subprocess
 import sys
 import threading
 
 import customtkinter as ctk
 
 import ai_access
+import icons
 import vault
 from history_ui import local_time
-from theme import T, SP, R, F, MONO, TEXT, MUTED, BORDER, GREEN, INPUT_BG
+from theme import (T, SP, R, F, MONO, TEXT, MUTED, BORDER, GREEN, INPUT_BG,
+                   CARD, WARN, WARN_BG, WARN_LINE, tile_colors)
 from widgets import (danger_button, dialog_shell, ghost_button, note,
                      section, setting_row)
 
@@ -161,20 +166,175 @@ class Guard:
         self._safely(done, go)
 
 
+# -- the window that asks (5.3.1: the owner's "minimal, details folded") ------
+#: What each field is called in the window (ai_access.FIELDS).
+FIELD_WORDS = {"password": "password", "username": "username",
+               "url": "address", "notes": "notes", "otp": "2FA code"}
+#: A request for several entries names this many under its heading; the
+#: rest are counted ("and 2 more") and named in the details.
+NAMED_ENTRIES = 3
+#: Lines of the command shown at once; a longer one scrolls in its box.
+COMMAND_LINES = 5
+#: Lines of the details' command, one part per line, before it scrolls.
+PART_LINES = 8
+#: Under the buttons' row of the window, over them.
+ONCE = "Allow once: this run only, nothing is remembered."
+DETAILS_HINT = "its reason, folder, each part"
+
+
+def one_line(command, windows=None) -> str:
+    """
+    The command on one line, quoted the way this system's shell reads it:
+    list2cmdline on Windows, shlex.join elsewhere. One helper, so the
+    module is the same in both apps. Nothing in it may hide a part
+    (printable); the details show each part on its own line.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    line = subprocess.list2cmdline(command) if windows else shlex.join(command)
+    return printable(line)
+
+
+def field_word(field) -> str:
+    """'password', 'address', '2FA code': a field as the window calls it."""
+    return FIELD_WORDS.get(field, printable(field))
+
+
+def in_words(words) -> str:
+    """'a', 'a and b', 'a, b and c'."""
+    words = list(words)
+    if len(words) < 2:
+        return "".join(words)
+    return ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def by_entry(wanted, found) -> list:
+    """
+    The entries a request uses, in the order it names them: (vault id,
+    entry, fields), each field once, in ai_access.FIELDS's order.
+    """
+    groups = {}
+    for name, (vault_id, entry) in found.items():
+        key = (vault_id, entry.get("id") or id(entry))
+        groups.setdefault(key, (vault_id, entry, set()))[2].add(
+            wanted["env"][name]["field"])
+    order = list(ai_access.FIELDS)
+    return [(vault_id, entry, sorted(fields, key=lambda f: (
+        order.index(f) if f in order else len(order), f)))
+        for vault_id, entry, fields in groups.values()]
+
+
+def _fields_in_words(fields) -> str:
+    return in_words(field_word(f) for f in fields)
+
+
+def heading(wanted, found) -> list:
+    """
+    The line over the command, as (text, bold) parts: the client's name
+    (as the agent gives it) in bold, then what it wants.
+    """
+    groups = by_entry(wanted, found)
+    if len(groups) == 1:
+        words = _fields_in_words(groups[0][2])
+        what = ("these " if words == "notes" else "this ") + words
+    else:
+        what = f"secrets of {len(groups)} entries"
+    return [(printable(wanted["client"]), True),
+            (f" asks to run one command with {what}:", False)]
+
+
+def warning(wanted, found) -> str:
+    """The amber box: refuse unless asked for, and why."""
+    groups = by_entry(wanted, found)
+    if len(groups) == 1:
+        fields = groups[0][2]
+        what = "the " + _fields_in_words(fields)
+        it = "it" if len(fields) == 1 and fields != ["notes"] else "them"
+    else:
+        what, it = "these secrets", "them"
+    return (f"Refuse unless you asked for this. The command gets {what} and "
+            f"can do anything with {it}; {printable(wanted['client'])} sees "
+            "only the output.")
+
+
+def entry_line(entry, fields, vault_name) -> list:
+    """Under the entry's name: 'password · admin · vault **Work**'."""
+    bits = [_fields_in_words(fields)]
+    if entry.get("username"):
+        bits.append(printable(entry["username"]))
+    return [(" · ".join(bits) + " · vault ", False),
+            (printable(vault_name), True)]
+
+
+def gets(wanted, found, vault_name) -> list:
+    """The details' list: each variable, what it gets, from where."""
+    lines = []
+    for name, (vault_id, entry) in found.items():
+        lines.append(
+            f"{field_word(wanted['env'][name]['field'])} of "
+            f"“{printable(entry.get('site', ''))}”"
+            + (f" ({printable(entry['username'])})"
+               if entry.get("username") else "")
+            + f"  —  vault “{printable(vault_name(vault_id))}”, "
+            f"as {printable(name)}")
+    return lines
+
+
+def plain(parts) -> str:
+    """(text, bold) parts as the text they read."""
+    return "".join(text for text, _ in parts)
+
+
+def _lines(font, texts, width) -> int:
+    """About how many lines ``texts`` (one per line) take, wrapped at
+    ``width`` (points: a CTkFont measures in them)."""
+    return sum(max(1, math.ceil(font.measure(t) * 1.05 / max(width, 1)))
+               for t in texts)
+
+
+def _rich(parent, parts, width, size, color=MUTED, pady=(0, 0)):
+    """
+    A centred line of (text, bold) parts, the bold ones in TEXT. On one
+    line when it fits; else each part wraps on lines of its own, so nothing
+    runs off the side.
+    """
+    fonts = [F(size, "bold") if bold else F(size) for _, bold in parts]
+    holder = ctk.CTkFrame(parent, fg_color="transparent")
+    holder.pack(pady=pady)
+    one = sum(f.measure(t) for f, (t, _) in zip(fonts, parts)) <= width
+    for font, (text, bold) in zip(fonts, parts):
+        ctk.CTkLabel(holder, text=text if one else text.strip(), font=font,
+                     text_color=TEXT if bold else color, height=0,
+                     wraplength=width, justify="center").pack(
+            side="left" if one else "top")
+    return holder
+
+
+def _box(parent, text, font, lines, **more):
+    """Read-only monospace text in a box, ``lines`` high; more scrolls."""
+    box = ctk.CTkTextbox(
+        parent, corner_radius=R.button, fg_color=INPUT_BG, border_color=BORDER,
+        border_width=1, border_spacing=SP.xs, font=font, text_color=TEXT,
+        height=lines * font.metrics("linespace") + 2 * R.button + SP.s, **more)
+    box.insert("1.0", text)
+    box.configure(state="disabled")
+    return box
+
+
 def request_window(app, wanted, found, decided):
     """
     Ask the user about one command. ``decided(True/False)`` is called once;
     closing the window, or no answer in time, is a no. Returns a function
     that ends it.
+
+    The entry (or the entries), the command on one line, a warning, and
+    the rest folded under Show details (5.3.1). Nothing is remembered.
     """
     top = app._modal("An AI agent asks", 600, 640)
-    shell = dialog_shell(
-        top, "Allow this command?",
-        f"“{printable(wanted['client'])}” wants to run a command on this "
-        "device with credentials of yours. It can do anything with them: "
-        "allow it only if you know what it does.", scroll=True)
-    width = shell.text_width
-    state = {"over": False}
+    top.configure(fg_color=CARD)
+    width = getattr(top, "pm_width", 600) - 2 * SP.dialog - SP.xs
+    groups = by_entry(wanted, found)
+    state = {"over": False, "details": None}
 
     def end(yes):
         if state["over"]:
@@ -184,40 +344,156 @@ def request_window(app, wanted, found, decided):
             top.destroy()
         decided(yes)
 
-    if wanted["reason"]:
-        note(shell.body, "It says: " + printable(wanted["reason"]), width,
-             color=TEXT, size=T.label, pady=(SP.m, SP.s))
-    parts = len(wanted["command"])
-    note(shell.body, f"Command, {parts} part{'' if parts == 1 else 's'}", width,
-         pady=(SP.m, SP.xs))
-    box = ctk.CTkTextbox(shell.body, height=150, corner_radius=R.inner,
-                         fg_color=INPUT_BG, border_color=BORDER, border_width=1,
-                         font=ctk.CTkFont(family=MONO, size=T.small))
-    box.insert("1.0", shown_command(wanted["command"]))
-    box.configure(state="disabled")
-    box.pack(fill="x")
-    note(shell.body, "in  " + printable(wanted["cwd"] or "(its own folder)"),
-         width, pady=(SP.xs, SP.m))
-    note(shell.body, "It gets", width, pady=(SP.s, SP.xs))
-    for name, (vault_id, entry) in found.items():
-        note(shell.body,
-             f"{wanted['env'][name]['field']} of “{printable(entry['site'])}”"
-             + (f" ({printable(entry['username'])})" if entry["username"] else "")
-             + f"  —  vault “{printable(app.vault_name(vault_id))}”, as {name}",
-             width, color=TEXT, size=T.label, pady=(0, SP.xs))
-
+    # The buttons first: a long request squeezes the middle, never them.
     # Refuse is the easy one; Allow has no key and waits a moment.
-    ghost_button(shell.buttons, "Refuse", lambda: end(False),
+    foot = ctk.CTkFrame(top, fg_color="transparent")
+    foot.pack(side="bottom", fill="x", padx=SP.dialog, pady=(SP.m, SP.l))
+    ctk.CTkLabel(foot, text=ONCE, font=F(T.small), text_color=MUTED,
+                 height=0).pack(pady=(0, SP.m))
+    buttons = ctk.CTkFrame(foot, fg_color="transparent")
+    buttons.pack(fill="x")
+    ghost_button(buttons, "Refuse", lambda: end(False),
                  width=120).pack(side="left")
-    allow = danger_button(shell.buttons, "Allow once", lambda: end(True),
+    allow = danger_button(buttons, "Allow once", lambda: end(True),
                           width=150)
     allow.pack(side="right")
     allow.configure(state="disabled")
     top.after(WAIT_MS, lambda: allow.winfo_exists()
               and allow.configure(state="normal"))
-    left = ctk.CTkLabel(shell.buttons, text="", font=F(T.small),
-                        text_color=MUTED)
-    left.pack(side="right", padx=SP.m)
+    timer = ctk.CTkFrame(buttons, fg_color="transparent")
+    timer.pack(side="right", padx=SP.m)
+    ctk.CTkLabel(timer, text="Refused in", font=F(T.small), text_color=MUTED,
+                 height=0).pack(side="left")
+    left = ctk.CTkLabel(timer, text="", font=F(T.small, "bold"),
+                        text_color=TEXT, height=0)
+    left.pack(side="left", padx=(SP.xs, 0))
+
+    # The rest scrolls when it must (the details open, a long list); its
+    # scroll bar shows only then.
+    body = ctk.CTkScrollableFrame(top, fg_color="transparent", corner_radius=0)
+    body.pack(fill="both", expand=True, padx=(SP.dialog, SP.s), pady=(SP.xs, 0))
+    bar = (body.cget("scrollbar_button_color"),
+           body.cget("scrollbar_button_hover_color"))
+
+    if len(groups) == 1:
+        vault_id, entry, fields = groups[0]
+        site = printable(entry.get("site", ""))
+        tile, ink, _ = tile_colors(entry.get("site", ""))
+        ctk.CTkLabel(body, text=site[:1].upper() or "?", width=64, height=64,
+                     corner_radius=R.row, fg_color=tile, text_color=ink,
+                     font=F(T.glyph_l, "bold")).pack(pady=(SP.xxl, 0))
+        ctk.CTkLabel(body, text=site, font=F(T.title, "bold"), text_color=TEXT,
+                     wraplength=width, justify="center").pack(pady=(SP.m, 0))
+        _rich(body, entry_line(entry, fields, app.vault_name(vault_id)),
+              width, T.label, pady=(SP.xs, 0))
+        _rich(body, heading(wanted, found), width, T.lead, color=TEXT,
+              pady=(SP.xl, 0))
+    else:
+        _rich(body, heading(wanted, found), width, T.lead, color=TEXT,
+              pady=(SP.xxl, SP.xs))
+        for vault_id, entry, fields in groups[:NAMED_ENTRIES]:
+            _rich(body, [(printable(entry.get("site", "")), True),
+                         ("  ·  " + _fields_in_words(fields), False)],
+                  width, T.body, pady=(SP.xs, 0))
+        if len(groups) > NAMED_ENTRIES:
+            ctk.CTkLabel(body, text=f"and {len(groups) - NAMED_ENTRIES} more",
+                         font=F(T.label), text_color=MUTED,
+                         height=0).pack(pady=(SP.xs, 0))
+
+    # The command as a shell would read it, on one line, wrapped in its box.
+    line = one_line(wanted["command"])
+    mono = ctk.CTkFont(family=MONO, size=T.body)
+    room = width - 2 * (R.button + SP.xs)
+    _box(body, line, mono, min(COMMAND_LINES, _lines(mono, [line], room)),
+         wrap="char").pack(fill="x", pady=(SP.m, 0))
+
+    warn = ctk.CTkFrame(body, fg_color=WARN_BG, border_color=WARN_LINE,
+                        border_width=1, corner_radius=R.button)
+    warn.pack(fill="x", pady=(SP.l, 0))
+    ctk.CTkLabel(warn, text="", image=icons.icon("warning", 18, WARN),
+                 width=18, height=18).pack(side="left", anchor="n",
+                                           padx=(SP.m, SP.s), pady=SP.m)
+    ctk.CTkLabel(warn, text=warning(wanted, found), font=F(T.label),
+                 text_color=WARN, wraplength=width - 64, justify="left",
+                 anchor="w", height=0).pack(side="left", fill="x", expand=True,
+                                            padx=(0, SP.m), pady=SP.m)
+
+    # Show details: folded at first.
+    row = ctk.CTkFrame(body, fg_color="transparent", border_color=BORDER,
+                       border_width=1, corner_radius=R.button, height=40,
+                       cursor="hand2")
+    row.pack(fill="x", pady=(SP.m, SP.xs))
+    row.pack_propagate(False)
+    chevron = ctk.CTkLabel(row, text="", width=14, height=14, cursor="hand2",
+                           image=icons.icon("chevron-right", 14))
+    chevron.pack(side="left", padx=(SP.m + SP.hair, SP.s))
+    title = ctk.CTkLabel(row, text="Show details", font=F(T.label, "bold"),
+                         text_color=TEXT, height=0, cursor="hand2")
+    title.pack(side="left")
+    hint = ctk.CTkLabel(row, text=DETAILS_HINT, font=F(T.label),
+                        text_color=MUTED, height=0, cursor="hand2")
+    hint.pack(side="right", padx=(SP.s, SP.m + SP.hair))
+
+    def details():
+        """Its reason, folder, each part, and what each variable gets."""
+        box = ctk.CTkFrame(body, fg_color="transparent")
+
+        def caption(text, first=False):
+            note(box, text, width, pady=(SP.xs if first else SP.m, SP.xs))
+        caption("Its reason, in its own words (not checked)", first=True)
+        note(box, printable(wanted["reason"]) if wanted["reason"]
+             else "It gave none.", width,
+             color=TEXT if wanted["reason"] else MUTED, size=T.label)
+        caption("Folder")
+        note(box, printable(wanted["cwd"] or "(its own folder)"), width,
+             color=TEXT, size=T.label)
+        parts = len(wanted["command"])
+        caption(f"Command, {parts} part{'' if parts == 1 else 's'}")
+        small = ctk.CTkFont(family=MONO, size=T.small)
+        shown = shown_command(wanted["command"])
+        _box(box, shown, small,
+             min(PART_LINES, _lines(small, shown.split("\n"), room))).pack(
+            fill="x")
+        caption("It gets")
+        for text in gets(wanted, found, app.vault_name):
+            note(box, text, width, color=TEXT, size=T.label,
+                 pady=(0, SP.xs))
+        return box
+
+    def fit(see=None):
+        """The scroll bar only when the middle does not fit; ``see``: a
+        widget to scroll to the top."""
+        try:
+            top.update_idletasks()
+            canvas = body._parent_canvas
+            fits = body.winfo_reqheight() <= canvas.winfo_height()
+            colours = (CARD, CARD) if fits else bar
+            body.configure(scrollbar_button_color=colours[0],
+                           scrollbar_button_hover_color=colours[1])
+            if see is not None and not fits:
+                canvas.yview_moveto(see.winfo_y() / max(1, body.winfo_reqheight()))
+        except Exception:
+            pass
+
+    def toggle(_=None):
+        if state["details"] is None:
+            state["details"] = details()
+        if state["details"].winfo_manager():
+            state["details"].pack_forget()
+            chevron.configure(image=icons.icon("chevron-right", 14))
+            title.configure(text="Show details")
+            fit()
+        else:
+            state["details"].pack(fill="x", after=row)
+            chevron.configure(image=icons.icon("chevron-down", 14))
+            title.configure(text="Hide details")
+            fit(see=row)
+
+    for w in (row, chevron, title, hint):
+        w.bind("<Button-1>", toggle)
+    top.toggle_details = toggle
+    body._parent_canvas.bind("<Configure>", lambda e: fit(), add="+")
+    fit()
 
     def tick(seconds):
         if not top.winfo_exists():

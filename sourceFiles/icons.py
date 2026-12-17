@@ -132,10 +132,27 @@ def _activity(p):
     p.line((3, 12), (7, 12), (10, 4.5), (14, 19.5), (17, 12), (21, 12))
 
 
+def _warning(p):
+    p.line((12, 3.5), (21.5, 20), (2.5, 20), closed=True)
+    p.line((12, 9.5), (12, 14))
+    p.dot(12, 17, r=1.2)
+
+
+def _chevron_right(p):
+    p.line((8, 4), (16, 12), (8, 20))
+
+
+def _chevron_down(p):
+    p.line((4, 8), (12, 16), (20, 8))
+
+
 SHAPES = {
     "plus": _plus, "vaults": _vaults, "archive": _archive, "key": _key,
     "import": _import, "settings": _settings, "sync": _sync, "lock": _lock,
     "copy": _copy, "edit": _edit, "people": _people, "activity": _activity,
+    # The AI approval window (5.3.1): its warning, and Show details.
+    "warning": _warning, "chevron-right": _chevron_right,
+    "chevron-down": _chevron_down,
 }
 
 
