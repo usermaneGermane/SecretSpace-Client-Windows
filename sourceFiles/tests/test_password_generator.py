@@ -60,7 +60,13 @@ def test_genuinely_good_passwords_are_not_downgraded(strong):
 
 
 def test_generated_passwords_rate_strong():
-    assert {estimate_strength(generate_password(20))[0] for _ in range(100)} == {"Strong"}
+    # A random password now and then has a few runs (abc, aa) and rates
+    # "Good": 3 in 300,000 measured on 18 Dec 2026, so asking for 100/100
+    # "Strong" failed about one CI run in a thousand (SEC-32). Never lower
+    # than "Good", and nearly all "Strong".
+    labels = [estimate_strength(generate_password(20))[0] for _ in range(100)]
+    assert set(labels) <= {"Good", "Strong"}
+    assert labels.count("Strong") >= 95
 
 
 def test_empty_password_has_no_label():
