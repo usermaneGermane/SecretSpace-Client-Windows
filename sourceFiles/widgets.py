@@ -514,8 +514,26 @@ def modal(root, title, w, h, icon_path=None):
     return top
 
 
-def confirm(root, title, message, danger=True, icon_path=None):
-    top = modal(root, title, 440, 240, icon_path)
+#: The yes/no box's width, and its buttons' when their words fit in them.
+CONFIRM_WIDTH = 440
+CONFIRM_CANCEL_WIDTH, CONFIRM_OK_WIDTH = 120, 130
+
+
+def button_width(text, least):
+    """A footer button wide enough for ``text`` (bold label font, with room
+    for its rounded ends), never narrower than ``least``."""
+    return max(least, F(T.label, "bold").measure(text) + 2 * SP.xl)
+
+
+def confirm(root, title, message, danger=True, icon_path=None,
+            ok_text=None, cancel_text=None):
+    """
+    The yes/no box: Cancel at the left, Delete (``danger``) or Confirm at
+    the right. ``ok_text`` / ``cancel_text`` name the buttons instead (e.g.
+    "Open the download page" / "Later", SEC-43); a longer name widens its
+    button, never the box.
+    """
+    top = modal(root, title, CONFIRM_WIDTH, 240, icon_path)
     result = {"ok": False}
     shell = dialog_shell(top, title)
     note(shell.body, message, shell.text_width, color=TEXT, size=T.label,
@@ -525,10 +543,21 @@ def confirm(root, title, message, danger=True, icon_path=None):
         result["ok"] = True
         top.destroy()
 
-    ghost_button(shell.buttons, "Cancel", top.destroy,
-                 width=120).pack(side="left")
-    (danger_button(shell.buttons, "Delete", ok) if danger else
-     accent_button(shell.buttons, "Confirm", ok, width=130)).pack(side="right")
+    cancel_text = cancel_text or "Cancel"
+    ghost_button(shell.buttons, cancel_text, top.destroy,
+                 width=button_width(cancel_text, CONFIRM_CANCEL_WIDTH)
+                 ).pack(side="left")
+    if danger:
+        ok_text = ok_text or "Delete"
+        ok_button = danger_button(shell.buttons, ok_text, ok,
+                                  width=button_width(ok_text, 130))
+    else:
+        ok_text = ok_text or "Confirm"
+        ok_button = accent_button(shell.buttons, ok_text, ok,
+                                  width=button_width(ok_text,
+                                                     CONFIRM_OK_WIDTH))
+    ok_button.pack(side="right")
+    top.pm_buttons = (cancel_text, ok_text)        # for the smoke test
     top.bind("<Return>", lambda e: ok())
     top.bind("<Escape>", lambda e: top.destroy())
     root.wait_window(top)

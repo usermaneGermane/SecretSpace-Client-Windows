@@ -391,7 +391,8 @@ def main(out_dir):
         if not shots:
             from theme import apply_appearance
             apply_appearance(appconfig.appearance())
-            return root.after(300, guarded(step_entry_done))
+            return root.after(300, guarded(
+                lambda: update_shots(list(UPDATE_SHOTS))))
         name, mode, several, details = shots[0]
         ctk.set_appearance_mode(mode)
         import ai_ui
@@ -414,6 +415,58 @@ def main(out_dir):
             wanted, found = ask_request(several)
             end = ai_ui.request_window(app, wanted, found, answers.append)
             root.after(ai_ui.WAIT_MS + 500, guarded(lambda: shoot(end)))
+        root.after(400, guarded(open_it))
+
+    #: Check now's window (SEC-42) in its three states and the new-version
+    #: box (SEC-43), each in both modes: (picture, mode, state).
+    UPDATE_SHOTS = [(f"update-{state}-{mode}.png", mode, state)
+                    for state in ("checking", "up-to-date", "failed", "newer")
+                    for mode in ("dark", "light")]
+
+    def update_shots(shots):
+        """Each opened after the mode switch, pictured, then closed. GitHub
+        is never asked: the check's answer is this script's."""
+        import update_check
+        if not shots:
+            from theme import apply_appearance
+            apply_appearance(appconfig.appearance())
+            return root.after(300, guarded(step_entry_done))
+        name, mode, state = shots[0]
+        ctk.set_appearance_mode(mode)
+        page = "https://github.com/"
+
+        def take(what=None):
+            top = next((w for w in root.winfo_children()
+                        if isinstance(w, ctk.CTkToplevel)), None)
+            if what is not None:
+                check(f"{name}: {state}", what())
+            check(name, top is not None and screenshot(
+                top, os.path.join(out_dir, name)))
+            close_dialogs()
+            root.after(300, guarded(lambda: update_shots(shots[1:])))
+
+        def run(work, done, on_error):
+            """The check's answer: none yet, the same version, an error."""
+            if state == "up-to-date":
+                root.after(0, lambda: done(update_check.Release(
+                    update_check.__version__, page)))
+            elif state == "failed":
+                root.after(0, lambda: on_error(OSError(
+                    "could not reach GitHub (smoke test)")))
+
+        def open_it():
+            if state == "newer":
+                # The box waits for an answer: it is pictured and closed
+                # (that is Later, so no browser opens) from inside its wait.
+                root.after(1500, guarded(lambda: take(lambda: next(
+                    (w.pm_buttons for w in root.winfo_children()
+                     if hasattr(w, "pm_buttons")), None)
+                    == ("Later", "Open the download page"))))
+                update_check.offer(app, update_check.Release("9.9.9", page))
+                return
+            win = update_check.CheckWindow(app, fetch=lambda: None, run=run)
+            root.after(1500, guarded(lambda: take(
+                lambda: win.state == state.replace("-", " "))))
         root.after(400, guarded(open_it))
 
     def step_entry_done():
@@ -457,7 +510,7 @@ def main(out_dir):
     step_unlock = guarded(step_unlock)
     step_close = guarded(step_close)
     root.after(2000, guarded(step_login))
-    watchdog = root.after(180000, lambda: (failures.append("timed out"),
+    watchdog = root.after(240000, lambda: (failures.append("timed out"),
                                           root.destroy()))   # never hang CI
     root.mainloop()
     try:

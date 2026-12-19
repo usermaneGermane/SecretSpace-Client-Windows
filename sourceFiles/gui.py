@@ -2075,8 +2075,10 @@ class PasswordManagerGUI:
     def _strength_widget(self, parent):
         return strength_widget(parent)
 
-    def _confirm(self, title, message, danger=True):
-        return confirm(self.root, title, message, danger, self.icon_path)
+    def _confirm(self, title, message, danger=True, ok_text=None,
+                 cancel_text=None):
+        return confirm(self.root, title, message, danger, self.icon_path,
+                       ok_text=ok_text, cancel_text=cancel_text)
 
     # ------------------------------------------------------------------
     # Dialogs (implemented in dialogs.py)

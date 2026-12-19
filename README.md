@@ -9,14 +9,15 @@ yourself, on your own hardware. (The one other address it can contact is
 github.com, to see whether a newer version is out — only when you ask it to;
 see [Updates](#updates).)
 
-**This README describes SecretSpace 5** (5.3.1): SecretSpace 4 made
+**This README describes SecretSpace 5** (5.3.2): SecretSpace 4 made
 [post-quantum only](#secretspace-50-post-quantum-only); in 5.1
 [server admin moved to the server's web page](#new-in-51-server-admin-moved-to-the-servers-web-page); in 5.2
 [browser autofill](#new-in-520-browser-autofill) (Chrome, Edge, Brave, Firefox);
 from 5.2.1 the [Address field](#new-in-521-the-address-field-takes-ssh-sftp-and-rdp)
 also takes `ssh://`, `sftp://` and `rdp://` (copy only: never opened, never
-autofilled); 5.3.0 has [a new look](#new-in-530-the-new-look), and 5.3.1
-[a clearer window for AI agents' requests](#new-in-531-a-clearer-ai-approval-window).
+autofilled); 5.3.0 has [a new look](#new-in-530-the-new-look), 5.3.1
+[a clearer window for AI agents' requests](#new-in-531-a-clearer-ai-approval-window),
+and 5.3.2 [a small window for Check now](#new-in-532-check-now-opens-a-small-window).
 It has everything
 SecretSpace 3 had — accounts, several vaults, sharing, recovery, the look
 of 3.1 — in a new file format. Coming from 3.x? Read
@@ -138,6 +139,27 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 5.3.2: Check now opens a small window
+
+Small changes to the look; the vaults, sync and the cryptography are as in
+5.3.1. [SecretSpace for
+Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux) 5.3.2 has the same changes.
+
+- **Check now** (*Settings → About*) opens a small window instead of only
+  a passing message: *Checking for a new version…* while it asks
+  github.com (Close works meanwhile), then *You have the newest version*
+  with the version, or *Could not reach github.com* with the reason and
+  **Try again**. Esc closes it. A newer version opens the box below. The
+  quiet check at start is unchanged.
+- **The new-version box** says *SecretSpace 5.x.y is available. You have
+  5.x.y. Installing it keeps your accounts and vaults.*, with *Later* at
+  the left and **Open the download page** at the right. Nothing is
+  downloaded or installed by the app.
+- **Copy password moved into the Password row.** An open entry's header
+  has only *Edit* and *Archive*; the Password row has *Copy* and *Show*,
+  like the Username and Address rows' *Copy*. A copied password is still
+  cleared from the clipboard after 30 seconds.
 
 ## New in 5.3.1: a clearer AI approval window
 
@@ -939,7 +961,8 @@ python sourceFiles/gui.py
 ### Updates
 
 SecretSpace does not update itself. *Settings → About → Check now* asks
-github.com for the newest release of this app and tells you whether there is
+github.com for the newest release of this app and tells you, in a small
+window (with *Try again* if github.com could not be reached), whether there is
 one; if there is, it offers to open its download page, and you install it
 as you did the first time (your accounts and vaults stay where they are).
 The switch *Check when SecretSpace starts* — off until you turn it on — does
