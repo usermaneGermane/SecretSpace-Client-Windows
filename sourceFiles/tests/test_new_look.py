@@ -133,28 +133,66 @@ def test_the_detail_header_wraps_at_a_narrow_width(app):
     scale = title._get_widget_scaling()
     app._header_relayout(round(1000 * scale))
     assert actions.grid_info()["row"] == 0 and actions.grid_info()["column"] == 1
-    app._header_relayout(round(380 * scale))
+    # Narrower than the buttons themselves (SEC-38 made them narrower: the
+    # header has Edit and Archive only, so a fixed 380 px may still fit).
+    narrow = round(actions.winfo_reqwidth() / scale) + theme.SP.l
+    app._header_relayout(round(narrow * scale))
     info = actions.grid_info()
     assert info["row"] == 2 and info["column"] == 0          # under the name
-    assert title.cget("wraplength") <= 380                   # wraps, not cut
+    assert title.cget("wraplength") <= narrow                # wraps, not cut
     # The name is never shortened with "…".
     assert "…" not in title.cget("text")
     app._header_relayout(round(1000 * scale))
     assert actions.grid_info()["row"] == 0                   # and back
 
 
-def test_the_detail_header_has_one_green_action(app):
+def test_the_detail_header_has_edit_and_archive_only(app):
     app._select(entry_with_totp(app)["id"])
     pump(app)
     buttons = [w for w in everything(app._header_actions)
                if isinstance(w, gui.ctk.CTkButton)]
-    assert [b.cget("text") for b in buttons] == ["Edit", "Archive",
-                                                 "Copy password"]
-    greens = [b.cget("text") for b in everything(app.detail)
-              if isinstance(b, gui.ctk.CTkButton)
-              and b.cget("fg_color") == theme.GREEN]
-    assert greens == ["Copy password"]
+    assert [b.cget("text") for b in buttons] == ["Edit", "Archive"]
+    texts = [b.cget("text") for b in everything(app.detail)
+             if isinstance(b, gui.ctk.CTkButton)]
+    assert "Copy password" not in texts
     assert app._header_title.cget("font").cget("size") == theme.T.title
+
+
+def _row_of(app, label):
+    """The field row whose quiet label reads ``label``."""
+    for w in labels(app.detail):
+        if w.cget("text") == label and w.master is not app.detail:
+            return w.master
+    raise AssertionError(label + " row not found")
+
+
+def _row_buttons(row):
+    """The row's buttons, left to right (by their grid column)."""
+    buttons = [w for w in row.winfo_children()
+               if isinstance(w, gui.ctk.CTkButton) and w.grid_info()]
+    return sorted(buttons, key=lambda b: int(b.grid_info()["column"]))
+
+
+def test_the_password_row_has_copy_beside_show(app, monkeypatch):
+    # SEC-38: Copy password moved from the header into the Password row,
+    # styled like the Username and Address rows' Copy, Copy then Show.
+    entry = entry_with_totp(app)
+    app._select(entry["id"])
+    pump(app)
+    row = _row_of(app, "Password")
+    buttons = _row_buttons(row)
+    assert [b.cget("text") for b in buttons] == ["Copy", "Show"]
+    copy = buttons[0]
+    user_copy = _row_buttons(_row_of(app, "Username"))[0]
+    for key in ("fg_color", "border_width", "width", "height", "text_color"):
+        assert copy.cget(key) == user_copy.cget(key)
+    # The same copy as before: the password, sensitive (the clearing timer).
+    calls = []
+    monkeypatch.setattr(app, "_copy",
+                        lambda text, message, sensitive=False:
+                        calls.append((text, message, sensitive)))
+    copy.invoke()
+    assert calls == [(entry["password"], "Password copied", True)]
 
 
 def test_the_fields_are_rows_of_one_panel(app):
