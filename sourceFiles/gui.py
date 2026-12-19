@@ -1733,9 +1733,9 @@ class PasswordManagerGUI:
     def _detail_header(self, acc):
         """
         The name in bold, one quiet line under it, and the buttons: Edit and
-        Archive quiet, Copy password the one green action. At the right of
-        the name while it has room, else under it -- the name wraps and is
-        never cut off (5.3.0).
+        Archive (Copy password moved into the Password row, SEC-38). At the
+        right of the name while it has room, else under it -- the name wraps
+        and is never cut off (5.3.0).
         """
         head = ctk.CTkFrame(self.detail, fg_color="transparent")
         head.pack(fill="x", padx=SP.dialog, pady=(SP.dialog, SP.xl))
@@ -1755,24 +1755,16 @@ class PasswordManagerGUI:
                 side="left", padx=(0, SP.s))
             arch = self._header_button(actions, "Archive",
                                        lambda: self._archive_account(acc))
-            arch.pack(side="left", padx=(0, SP.s))
+            arch.pack(side="left")
             Tooltip(arch, "Move to archive — restorable, and it still syncs "
                           "the removal to your other PCs")
         else:
             only = ctk.CTkLabel(actions, text="Read only", font=F(T.label),
                                 text_color=MUTED, fg_color=CARD,
                                 corner_radius=R.small, width=92, height=38)
-            only.pack(side="left", padx=(0, SP.s))
+            only.pack(side="left")
             Tooltip(only, self.read_only_reason(acc["id"]) +
                     ": you can see and copy")
-        copy_pw = self._header_button(
-            actions, "Copy password",
-            lambda: self._copy(acc["password"], "Password copied",
-                               sensitive=True), accent=True)
-        copy_pw.pack(side="left")
-        Tooltip(copy_pw, "Copy password — cleared after "
-                         f"{CLIPBOARD_CLEAR_MS // 1000}s, but Windows "
-                         "clipboard history (Win+V) may keep its own copy")
         # The name's width on one line, in pixels (the font is unscaled).
         natural = title_font.measure(acc["site"])
         state = {"where": None, "wrap": None}
@@ -1933,8 +1925,9 @@ class PasswordManagerGUI:
         return box
 
     def _password_box(self, parent, acc):
-        """The password, hidden; Show shows it for a while. Copying it is
-        the header's green button."""
+        """The password, hidden: Copy copies it (cleared after a while),
+        Show shows it for a while. Copy then Show, like the Address row's
+        Copy then Open (SEC-38: it used to be the header's green button)."""
         box = self._field_box(parent, "Password")
         pwd = ctk.CTkLabel(box, text="•" * 12, anchor="w", justify="left",
                            font=ctk.CTkFont(family=MONO, size=T.lead),
@@ -1952,8 +1945,15 @@ class PasswordManagerGUI:
                 show.configure(text="Hide")
                 self._reveal_job = self.root.after(REVEAL_MS, toggle)
 
+        copy_pw = self._small_button(
+            box, "Copy", lambda: self._copy(acc["password"], "Password copied",
+                                            sensitive=True))
+        copy_pw.grid(row=0, column=3, padx=(SP.xs, 0))
+        Tooltip(copy_pw, "Copy password — cleared after "
+                         f"{CLIPBOARD_CLEAR_MS // 1000}s, but Windows "
+                         "clipboard history (Win+V) may keep its own copy")
         show = self._small_button(box, "Show", toggle)
-        show.grid(row=0, column=3, padx=(SP.xs, 0))
+        show.grid(row=0, column=4, padx=(SP.xs, 0))
         Tooltip(show, "Show / hide password")
         return box
 

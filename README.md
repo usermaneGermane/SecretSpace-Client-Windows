@@ -180,10 +180,11 @@ changed: the vaults, their format, sync and the cryptography are as in
   same way, the account with *Synced 07:31* (press it to sync) and *Lock*,
   and Archive, Password generator, Import and Settings as quiet words.
 - **The open entry** has a compact header: the name, one line with the
-  vault and when it changed, and *Edit*, *Archive* and **Copy password**
-  (the one green button). The fields are one panel of rows (Username,
-  Password, Address, 2FA code with the seconds it has left), then the
-  strength, then Notes and History. In a narrow window the buttons go under
+  vault and when it changed, and *Edit* and *Archive*. The fields are one
+  panel of rows (Username, Password, Address, 2FA code with the seconds it
+  has left), then the strength, then Notes and History. The Password row
+  has *Copy* and *Show*, like the Username and Address rows' *Copy* (a
+  copied password is still cleared from the clipboard after 30 seconds). In a narrow window the buttons go under
   the name, which wraps instead of being cut off.
 - **The edit window** has the vault picker beside the Name (no longer
   between Cancel and Save), bold labels, and Cancel and *Save changes*
