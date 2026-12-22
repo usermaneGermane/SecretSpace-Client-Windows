@@ -140,6 +140,13 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.3.4: the extension from Edge Add-ons
+
+Browser autofill also accepts the SecretSpace extension installed from
+Microsoft Edge Add-ons (ID `eccjkmopnhafabfccclmionmdfmaelec`).
+Nothing else changed. [SecretSpace for
+Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux) 5.3.4 has the same change.
+
 ## New in 5.3.3: the extension from the Chrome Web Store
 
 Browser autofill also accepts the SecretSpace extension installed from
