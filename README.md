@@ -140,6 +140,14 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.3.3: the extension from the Chrome Web Store
+
+Browser autofill also accepts the SecretSpace extension installed from
+the Chrome Web Store (ID `nmgbfjeaalhmapaagdhcfhjodihjmohh`), as well as
+the one loaded with *Load unpacked* (ID `jkeciohlhokpbbenpjfkdliecelbapfm`).
+Nothing else changed. [SecretSpace for
+Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux) 5.3.3 has the same change.
+
 ## New in 5.3.2: Check now opens a small window
 
 Small changes to the look; the vaults, sync and the cryptography are as in

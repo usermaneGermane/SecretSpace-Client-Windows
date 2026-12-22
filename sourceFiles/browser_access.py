@@ -75,7 +75,10 @@ import vault
 
 #: The native messaging host's name, and who may start it.
 HOST_NAME = "io.github.usermanegermane.secretspace"
-CHROMIUM_IDS = ("jkeciohlhokpbbenpjfkdliecelbapfm",)
+#: The extension's Chromium IDs: the one "Load unpacked" gets from the
+#: key in the extension's own manifest, and the Chrome Web Store's.
+CHROMIUM_IDS = ("jkeciohlhokpbbenpjfkdliecelbapfm",
+                "nmgbfjeaalhmapaagdhcfhjodihjmohh")
 GECKO_ID = "secretspace@usermanegermane.github.io"
 PROTOCOL = 1
 

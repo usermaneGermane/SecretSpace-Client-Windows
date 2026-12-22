@@ -668,7 +668,8 @@ def test_the_two_manifests():
         assert m["name"] == "io.github.usermanegermane.secretspace"
         assert m["type"] == "stdio" and m["path"] == "/usr/bin/secretspace-cli"
     assert chromium["allowed_origins"] == \
-        ["chrome-extension://jkeciohlhokpbbenpjfkdliecelbapfm/"]
+        ["chrome-extension://jkeciohlhokpbbenpjfkdliecelbapfm/",
+         "chrome-extension://nmgbfjeaalhmapaagdhcfhjodihjmohh/"]
     assert "allowed_extensions" not in chromium
     assert firefox["allowed_extensions"] == ["secretspace@usermanegermane.github.io"]
     assert "allowed_origins" not in firefox
