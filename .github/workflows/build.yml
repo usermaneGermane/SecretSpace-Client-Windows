@@ -58,7 +58,6 @@ jobs:
           SECRETSPACE_BUILD_PYTHON: ${{ steps.python.outputs.python-path }}
         run: python builder/build.py
       - name: The installer and the app carry the version
-        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -67,9 +66,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'could not read the version' }
           foreach ($exe in 'SecretSpace-Client-Installer.exe',
                            'build\installer\SecretSpace.dist\SecretSpace.exe') {
-            $got = (Get-Item $exe).VersionInfo.FileVersion
-            if ($got -ne $want) { throw "${exe}: FileVersion $got, expected $want" }
-            "${exe}: FileVersion $got"
+            # Not FileVersion, a text Inno Setup fills up with spaces.
+            $i = (Get-Item $exe).VersionInfo
+            $got = "$($i.FileMajorPart).$($i.FileMinorPart).$($i.FileBuildPart).$($i.FilePrivatePart)"
+            if ($got -ne $want) { throw "${exe}: file version $got, expected $want" }
+            "${exe}: file version $got"
           }
       - name: Checksums
         shell: bash
