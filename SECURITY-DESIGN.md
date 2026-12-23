@@ -45,7 +45,7 @@ with other people. There is no hosted service.
 
 | Threat | What protects you |
 |---|---|
-| A lost or stolen device, or a copy of its disk | Vault files are encrypted. Opening them needs your master password, slowed down with Argon2id. On Windows the Secret Key is also needed and is protected by Windows (DPAPI). See section 3. |
+| A lost or stolen device, or a copy of its disk | Vault files are encrypted. Opening them needs your master password, slowed down with Argon2id. The Secret Key is also needed, and it is locked to the device: by Windows (DPAPI), the Linux login keyring, the Android Keystore or the iPhone Keychain. See section 3 for the exceptions. |
 | A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making (section 5). |
 | Someone on the network | Use HTTPS with the server's own certificate (section 7). Even over plain HTTP, vault data stays encrypted, but an attacker could take over your account on that server. |
 | Other users of the same computer | Account folders are private to your operating-system user (folder mode 0700 on Linux; your own profile folder on Windows). Local "doors" for the browser and AI agents need a random key kept in a file only you can read. |
@@ -64,8 +64,10 @@ with other people. There is no hosted service.
 - Anything a person already saw. Someone you share a vault with can copy or
   export what they can read. Removing them does not undo that.
 - A weak master password on a device where the Secret Key is stored under that
-  same password (Linux, Android, iPhone; see section 3). There, a stolen copy
-  of the device's files is only as strong as your master password and Argon2id.
+  same password only: Linux without a usable login keyring, a phone whose key
+  store does not work, and copies made before Linux 5.3.6 or phones 5.1.7 (see
+  section 3). There, a stolen copy of the device's files is only as strong as
+  your master password and Argon2id.
 
 ## 3. Keys and encryption
 
@@ -127,11 +129,20 @@ after you enter it once (`SecretSpace-Client-Windows/sourceFiles/secret_store.py
 
 - **Windows**: protected with DPAPI, bound to your Windows user. A copy of the
   account folder on another PC or another Windows user cannot read it.
-- **Linux, Android, iPhone**: encrypted under the master password (Argon2id
-  with its own salt, then AES-GCM). The phone apps use this same scheme
-  (`PasswordSecretStore`). This means that on these systems a copy of the
-  device's files is only as strong as the master password. The Secret Key
-  still protects everything on the server.
+- **Linux (since 5.3.6), Android and iPhone (since 5.1.7)**: encrypted with
+  AES-GCM under a key made from **both** the master password (Argon2id with its
+  own salt) and a random 32-byte device key, joined with HKDF-SHA256. The
+  device key is kept in the login keyring (Secret Service) on Linux, wrapped by
+  the Android Keystore, or in the iPhone's Keychain ("this device only", never
+  synced). A copy of the app's files alone gives no way to test a guessed
+  password. An older record is changed at the next unlock.
+- **When there is no usable key store** (for example Linux without a login
+  keyring): encrypted under the master password alone, as before those
+  versions. A copy of the files is then only as strong as the master password.
+  The Secret Key still protects everything on the server.
+
+If the device key is lost (a reset login keyring, a new phone), the app asks
+for the Secret Key from the Emergency Kit.
 
 ### Post-quantum protection
 
@@ -486,8 +497,9 @@ files.
     the Keychain as "this device only, when unlocked". The same deletion rules
     apply.
 - The plain master password is never written to disk on either phone.
-- The Secret Key on the phones is kept under the master password (section 3),
-  not in the Keystore or Keychain.
+- The Secret Key on the phones needs the master password and a device key from
+  the Keystore or Keychain (section 3). That device key asks for no fingerprint
+  or face: the master password is what proves you.
 - **Autofill**: Android's autofill service and the iPhone's AutoFill extension
   read nothing from the vault until you tap "Fill from SecretSpace" (or pick
   SecretSpace on iOS), unlock, and pick an entry. The iPhone extension always
@@ -544,10 +556,11 @@ Said plainly, so nobody is surprised:
 - **Memory**: the apps are written in Python, Kotlin and Swift. While an account
   is open, its keys and entries are in the app's memory. These languages do
   not reliably erase secrets from memory.
-- **Linux, Android, iPhone**: the stored Secret Key is protected only by the
-  master password. A stolen copy of the files there is as strong as your
-  master password and Argon2id (64 MiB, 3 passes). Use a strong master
-  password.
+- **The device key does not cover everything**: a copy made before Linux 5.3.6
+  or phones 5.1.7, and a device without a usable key store, are as strong as
+  your master password and Argon2id (64 MiB, 3 passes). A copy of a whole Linux
+  home folder also holds the login keyring, which your Linux login password
+  protects. Use a strong master password.
 - **The local unlock delay** is not a security boundary.
 - **First share without a fingerprint check** can be intercepted by a dishonest
   server (section 5).
