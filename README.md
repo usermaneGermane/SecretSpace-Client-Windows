@@ -1145,14 +1145,16 @@ runs `builder\build.py`, the same script as above. The same run then:
 Every pull request and every push to `main` builds and checks the installer
 the same way and keeps it as a workflow artifact; nothing is released.
 
-A release is made by GitHub too, from a tag:
+A release is made by GitHub too, when a new version is merged:
 
 1. In the pull request, bump `sourceFiles/version.py` and write the
    release's text in `release-notes/<version>.md` (see
    [`release-notes/README.md`](release-notes/README.md)).
 2. Merge it.
-3. Push the tag `v<version>` on that commit of `main`
-   (`git tag v5.3.6 origin/main && git push origin v5.3.6`).
+3. GitHub tags that commit of `main` `v<version>` and starts the release
+   ([`auto-tag.yml`](.github/workflows/auto-tag.yml)). It never moves a tag,
+   and never tags a version older than the newest one. Pushing the tag by
+   hand works too.
 
 The tag's run checks that the tag is `version.py`'s version, that the notes
 exist, that the commit is on `main` and that its tests on `main` passed
