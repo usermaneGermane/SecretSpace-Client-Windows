@@ -392,7 +392,7 @@ def main(out_dir):
             from theme import apply_appearance
             apply_appearance(appconfig.appearance())
             return root.after(300, guarded(
-                lambda: update_shots(list(UPDATE_SHOTS))))
+                lambda: list_shots(list(LIST_SHOTS))))
         name, mode, several, details = shots[0]
         ctk.set_appearance_mode(mode)
         import ai_ui
@@ -415,6 +415,52 @@ def main(out_dir):
             wanted, found = ask_request(several)
             end = ai_ui.request_window(app, wanted, found, answers.append)
             root.after(ai_ui.WAIT_MS + 500, guarded(lambda: shoot(end)))
+        root.after(400, guarded(open_it))
+
+    #: The window that asks about a list (SEC-53), with and without "Names
+    #: only", and the one about a damaged account file (SEC-48).
+    LIST_SHOTS = [(f"ask-{state}-{mode}.png", mode, state)
+                  for state in ("list", "list-names", "damaged-file")
+                  for mode in ("dark", "light")]
+
+    def list_shots(shots):
+        """Each opened after the mode switch, pictured, then closed: a no."""
+        import ai_ui
+        import dialogs
+        if not shots:
+            from theme import apply_appearance
+            apply_appearance(appconfig.appearance())
+            return root.after(300, guarded(
+                lambda: update_shots(list(UPDATE_SHOTS))))
+        name, mode, state = shots[0]
+        ctk.set_appearance_mode(mode)
+        answers = []
+
+        def take():
+            top = next((w for w in root.winfo_children()
+                        if isinstance(w, ctk.CTkToplevel)), None)
+            check(name, top is not None and screenshot(
+                top, os.path.join(out_dir, name)))
+            if top is not None:
+                top.event_generate("<Escape>")
+                if top.winfo_exists():      # no keyboard focus here
+                    top.destroy()
+
+        def closed(no):
+            check(f"{name}: closing it is a no", answers == [no])
+            root.after(300, guarded(lambda: list_shots(shots[1:])))
+
+        def open_it():
+            root.after(ai_ui.WAIT_MS + 500, guarded(take))
+            if state == "damaged-file":
+                answers.append(dialogs.ask_forget_sealed(app, USER))
+                return closed(False)
+            ai_ui.list_window(
+                app, {"client": "claude-code", "search": "git"
+                      if state == "list" else ""}, {False: 57, True: 41},
+                state == "list-names", lambda answer: (
+                    answers.append(answer),
+                    root.after(100, guarded(lambda: closed(None)))))
         root.after(400, guarded(open_it))
 
     #: Check now's window (SEC-42) in its three states and the new-version

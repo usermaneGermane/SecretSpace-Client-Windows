@@ -669,8 +669,7 @@ def sync_on_unlock(account: accounts.Account) -> bool:
 
 def set_sync_on_unlock(account: accounts.Account, on: bool) -> None:
     info = dict(account.info, sync_on_unlock=bool(on))
-    accounts._write_info(account.username, info)
-    account.info = info
+    account.save_info(info)
 
 
 def server_for(account: accounts.Account) -> AccountServer:

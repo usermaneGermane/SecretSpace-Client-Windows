@@ -69,7 +69,7 @@ def test_account_json_holds_nothing_secret(scheme):
                    acc.keyset["personal_vault_key"], acc.keyset["x25519_private"]):
         assert secret not in text
     info = json.loads(text)
-    assert info["mode"] == "personal" and info["server"] is None
+    assert acc.info["mode"] == "personal" and info["server"] is None
     assert info["secret_key"]["scheme"] in (secret_store.SCHEME_DPAPI,
                                             secret_store.SCHEME_PASSWORD)
 

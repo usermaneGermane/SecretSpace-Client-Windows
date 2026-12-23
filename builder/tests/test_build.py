@@ -269,6 +269,26 @@ def test_the_command_line_has_a_console_and_no_tk():
         r'DestDir: "{app}\cli"' in script
 
 
+def test_the_public_suffix_list_is_built_in():
+    """Without it a login of one site under github.io or co.uk could not be
+    told from its neighbour's (site_match); its MPL notice goes with it."""
+    name = "public_suffix_list.dat"
+    py = build.Python(["py", "-3"], "3.13.5", "python.exe")
+    path = os.path.join("P", "sourceFiles", name)
+    assert f"--include-data-files={path}={name}" in \
+        build.nuitka_command("P", py, "4.3.0")
+    assert os.path.join("sourceFiles", name) in build.REQUIRED_FILES
+    with open(os.path.join(PROJECT, "sourceFiles", name),
+              encoding="utf-8") as f:
+        assert "Mozilla Public" in f.readline()
+    with open(os.path.join(PROJECT, "installer", "licence-notice.txt"),
+              encoding="utf-8") as f:
+        assert name in f.read()
+    with open(os.path.join(PROJECT, ".github", "workflows", "build.yml"),
+              encoding="utf-8") as f:
+        assert f"'{name}'" in f.read()          # looked for once installed
+
+
 def test_every_asset_exists():
     for name in build.ASSETS:
         assert os.path.isfile(os.path.join(PROJECT, "sourceFiles", name)), name

@@ -249,8 +249,9 @@ def test_nothing_of_a_vault_is_readable_on_disk():
     for needle in (key, key.hex().encode(), account_crypto._b64(key).encode(),
                    b"marker-site-xyz", b"marker-password-xyz"):
         assert needle not in on_disk
-    # account.json does hold the (wrapped) key and the name, nothing more
-    assert acc.vault_record(made.hex)["wrapped_key"].encode() in on_disk
+    # Not its name either, nor its wrapped key (5.3.7): account.json seals them.
+    assert acc.vault_record(made.hex)["wrapped_key"].encode() not in on_disk
+    assert b"Work" not in on_disk and made.hex.encode() not in on_disk
 
 
 def test_a_blob_of_one_vault_is_refused_by_another():

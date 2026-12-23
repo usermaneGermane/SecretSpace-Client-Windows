@@ -398,10 +398,10 @@ def test_two_devices_and_a_member_all_see_the_marks(server, device, team):
         == [(changelog.OK, "sealed")] * 2
     # A PC without her PQ keys shows "classic" until Check signatures
     # fetches them
-    info = accounts._read_info("bob")
+    info = accounts._read_info("bob", bob.keyset)
     info["fingerprints_seen"]["alice"].pop("mlkem_public")
     info["fingerprints_seen"]["alice"].pop("mldsa_public")
-    accounts._write_info("bob", info)
+    accounts._write_info("bob", info, bob.keyset)
     bob = accounts.unlock("bob", PW)
     assert [(s, pq) for _, _, s, pq in pq_marks(bob, vault_id)] \
         == [(changelog.OK, "classic")] * 2

@@ -3,9 +3,10 @@ The MCP server: ``secretspace-cli mcp``, started by an AI tool.
 
 Speaks the Model Context Protocol over stdin / stdout (JSON-RPC, one message
 a line). It opens no vault: it asks the unlocked app (ai_access), which asks
-the user. Two tools, and neither gives the model a secret:
+the user, for both tools. Neither gives the model a secret:
 
 ``list_entries``      the entries of the vaults marked for AI, no secrets;
+                      with "Names only" no usernames and web addresses;
 ``run_with_secrets``  run a command with fields as environment variables;
                       the output comes back with them taken out.
 """
@@ -30,13 +31,18 @@ INSTRUCTIONS = (
     "command needs a credential, instead of asking for it or writing it into "
     "a .env or other file. You never see the values: they are environment "
     "variables of the command only. The user sees the exact command and "
-    "allows or refuses it. Do not try to print, encode or store the values.")
+    "allows or refuses it. Do not try to print, encode or store the values. "
+    "The user is asked about every list_entries too: call it once and keep "
+    "the ids.")
 
 TOOLS = [
     {"name": "list_entries",
      "description": "The credentials the user has made available to AI: id, "
                     "name, username, address (url), vault and which fields "
-                    "each has. Never their secrets.",
+                    "each has. Never their secrets. The user is asked to "
+                    "allow it, every time, and may give the names only: then "
+                    "username and url are missing, and search looks in the "
+                    "names.",
      "inputSchema": {"type": "object", "properties": {
          "search": {"type": "string",
                     "description": "only entries with this in their name, "
@@ -154,15 +160,14 @@ class Server:
 
     # -- the tools ------------------------------------------------------------
     def list_entries(self, args):
-        found = self._ask(self._username(), {"ask": "list",
-                                             "client": self.client})["entries"]
         text = args.get("search", "")
-        if not isinstance(text, str):
-            raise BadCall("search is text")
-        text = text.casefold()
-        return json.dumps([e for e in found if any(
-            text in e[k].casefold() for k in ("name", "username", "url"))],
-            indent=1, ensure_ascii=False)
+        if not isinstance(text, str) or len(text) > ai_access.SEARCH_CHARS:
+            raise BadCall("search is text of up to "
+                          f"{ai_access.SEARCH_CHARS} characters")
+        # The app searches: what does not match never leaves it.
+        found = self._ask(self._username(), {
+            "ask": "list", "client": self.client, "search": text})["entries"]
+        return json.dumps(found, indent=1, ensure_ascii=False)
 
     def run_with_secrets(self, args):
         seconds = args.get("timeout_seconds", DEFAULT_SECONDS)
@@ -174,10 +179,13 @@ class Server:
         request["cwd"] = os.path.abspath(request["cwd"] or os.getcwd())
         if not os.path.isdir(request["cwd"]):
             raise ai_access.Refused("There is no folder " + request["cwd"])
-        values = self._ask(self._username(), {"ask": "use", **request})["values"]
+        answer = self._ask(self._username(), {"ask": "use", **request})
+        values = answer["values"]
         done = run_command(request["command"], values, request["cwd"], seconds)
-        secret = [v for name, v in values.items()
-                  if request["env"][name]["field"] in ai_access.SECRET_FIELDS]
+        # "Names only": the AI does not learn usernames and web addresses
+        # from a command's output either.
+        secret = [v for name, v in values.items() if answer.get("names_only")
+                  or request["env"][name]["field"] in ai_access.SECRET_FIELDS]
         output = ai_access.hide(done["output"], secret)
         if len(output) > OUTPUT_CHARS:
             output = output[:OUTPUT_CHARS] + "\n[cut]"

@@ -418,10 +418,10 @@ def test_change_key_writes_hybrid_for_everyone(server, device, team):
 def test_change_key_stops_for_a_member_without_pq_keys(server, device, team):
     alice, bob, vault_id = team
     drop_pq_keys(server, "bob")
-    info = accounts._read_info("alice")
+    info = accounts._read_info("alice", alice.keyset)
     info["fingerprints_seen"]["bob"].pop("mlkem_public")
     info["fingerprints_seen"]["bob"].pop("mldsa_public")
-    accounts._write_info("alice", info)
+    accounts._write_info("alice", info, alice.keyset)
     fresh = accounts.unlock("alice", PW)
     before = read_generation(server, vault_id)
     with pytest.raises(SyncError, match="has no post-quantum keys yet"):

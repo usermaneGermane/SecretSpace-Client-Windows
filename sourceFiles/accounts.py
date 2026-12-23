@@ -5,9 +5,13 @@ server (account_sync.py); this module stays files only.
 An account replaces the 2.x "one vault file per user". It is a folder::
 
     <home>/accounts/<username>/
-        account.json        nothing secret: format, mode, public key, the
-                            personal vault's id, the Secret Key as this
-                            device keeps it (secret_store), fingerprints seen
+        account.json        in the clear only what is needed before the
+                            unlock (CLEAR_FIELDS): the personal vault's id,
+                            the Secret Key as this device keeps it
+                            (secret_store), the server's address; the rest --
+                            vault names, contacts and their fingerprints,
+                            settings -- sealed under a key only the unlocked
+                            account has (5.3.7, SEC-48)
         keyset.ssk          the keyset, under master password + Secret Key
         recovery.ssk        the same keyset, under the 12-word phrase
         vaults/<id>.ssv     a vault (+ .bak, the previous save, + .base,
@@ -46,6 +50,22 @@ VAULTS_DIR = "vaults"
 VAULT_SUFFIX = ".ssv"
 ACCOUNT_FORMAT = account_crypto.NOW.number
 OLD_ACCOUNT_FORMAT = account_crypto.OLD.number
+#: "format" of an account.json with a sealed part (5.3.7). The rest of the
+#: account is still format 2. The number went up so that 5.3.6 and older say
+#: "made by a newer SecretSpace" instead of opening it without its contacts:
+#: they would then take whatever key a server names for one as a first one.
+SEALED_ACCOUNT_FORMAT = 3
+#: account.json's sealed part (account_crypto.seal_account_info), and one that
+#: did not open and that the user chose to go on without (forget_sealed).
+SEALED, SEALED_DAMAGED = "sealed", "sealed_damaged"
+#: What stays readable in account.json. Everything else is sealed, a field
+#: added later too. Needed before the account is open:
+#: format, username  which account this is, and how to read it
+#: personal_vault    a recovery or a sign-in checks it is the same account
+#: secret_key        half of what opens it, itself encrypted (secret_store)
+#: server            the unlock screen shows it, a recovery asks it
+CLEAR_FIELDS = ("format", "username", "personal_vault", "secret_key",
+                "server", SEALED_DAMAGED)
 MODE_PERSONAL = "personal"
 
 #: What the personal vault is called wherever vaults are listed. It has no
@@ -82,6 +102,23 @@ class SecretKeyNeeded(Exception):
     a new PC, another Windows user. Ask for the Emergency Kit and call
     :func:`unlock` again with ``secret_key_text``.
     """
+
+
+class SealedInfoDamaged(ValueError):
+    """
+    The sealed part of account.json is missing, damaged or was changed. The
+    password (and Secret Key) were right. Never taken for "no contacts seen":
+    that would accept any key a server names for one. Tell the user, and
+    only if they agree call :func:`unlock` again with ``forget_sealed``.
+    """
+
+    def __init__(self, username: str):
+        super().__init__(
+            "The part of this account's file that holds its vault names, "
+            "contacts and compared fingerprints is damaged, or was changed "
+            "outside SecretSpace. Your passwords are not in it. Unlock the "
+            "account on the app's first screen: it says what you can do.")
+        self.username = username
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +170,8 @@ def _read_text(path: str) -> str:
 
 
 def _read_any_info(username: str) -> dict:
-    """account.json in either format (see :func:`account_format`)."""
+    """account.json as it is stored, in any format: without its sealed part
+    opened, so only for CLEAR_FIELDS (see :func:`_open_info`)."""
     try:
         with open(_path(username, ACCOUNT_FILE), "r", encoding="utf-8") as f:
             info = json.load(f)
@@ -143,28 +181,106 @@ def _read_any_info(username: str) -> dict:
     except (OSError, ValueError):
         raise ValueError(f"The account file of “{username}” is damaged.") from None
     if not isinstance(info, dict) or \
-            info.get("format") not in (ACCOUNT_FORMAT, OLD_ACCOUNT_FORMAT):
+            info.get("format") not in (SEALED_ACCOUNT_FORMAT, ACCOUNT_FORMAT,
+                                       OLD_ACCOUNT_FORMAT):
         raise ValueError(f"The account “{username}” was made by a newer "
                          "SecretSpace; update this one.")
     return info
 
 
-def _read_info(username: str) -> dict:
-    """account.json of an account in the current format."""
-    info = _read_any_info(username)
-    if info["format"] != ACCOUNT_FORMAT:
-        raise NeedsConversion(username)
+def _is_sealed(raw: dict) -> bool:
+    return raw["format"] == SEALED_ACCOUNT_FORMAT or SEALED in raw
+
+
+def _open_info(username: str, raw: dict, keyset: dict) -> dict:
+    """The whole of ``raw`` (:func:`_read_any_info`), its sealed part opened.
+    One from 5.3.6 or older has none and is returned as it is. Raises
+    SealedInfoDamaged."""
+    if not _is_sealed(raw):
+        return dict(raw)
+    try:
+        info = account_crypto.open_account_info(keyset, username,
+                                                raw.get(SEALED))
+    except CryptoError:
+        raise SealedInfoDamaged(username) from None
+    # Nothing readable but CLEAR_FIELDS counts: a "contact" written beside
+    # the sealed part is no contact.
+    info.update((k, raw[k]) for k in CLEAR_FIELDS if k in raw)
     return info
+
+
+def _read_info(username: str, keyset: dict) -> dict:
+    """The whole account.json of an account in the current format, whose
+    keyset is open."""
+    raw = _read_any_info(username)
+    if raw["format"] == OLD_ACCOUNT_FORMAT:
+        raise NeedsConversion(username)
+    return _open_info(username, raw, keyset)
 
 
 def account_format(username: str) -> int:
     """2, or 1 for an account from SecretSpace 3 that is not converted yet."""
-    return _read_any_info(username)["format"]
+    return OLD_ACCOUNT_FORMAT if _read_any_info(username)["format"] \
+        == OLD_ACCOUNT_FORMAT else ACCOUNT_FORMAT
 
 
-def _write_info(username: str, info: dict) -> None:
+def _write_raw(username: str, raw: dict) -> None:
     _write_text(_path(username, ACCOUNT_FILE),
-                json.dumps(info, indent=2, sort_keys=True))
+                json.dumps(raw, indent=2, sort_keys=True))
+
+
+def _write_info(username: str, info: dict, keyset: dict) -> dict:
+    """
+    ``info`` as account.json: CLEAR_FIELDS readable, the rest sealed. What
+    is about to be written is first read back and compared, so a file that
+    does not open again never replaces one that does. Replaced whole; no
+    copy of the old one is kept. Returns the info as it is now.
+    """
+    info = dict(info, format=SEALED_ACCOUNT_FORMAT)
+    raw = {k: info[k] for k in CLEAR_FIELDS if k in info}
+    raw[SEALED] = account_crypto.seal_account_info(
+        keyset, username, {k: v for k, v in info.items()
+                           if k not in CLEAR_FIELDS})
+    again = _open_info(username, json.loads(json.dumps(raw)), keyset)
+    if again != json.loads(json.dumps(info)):
+        raise CryptoError("The account file could not be sealed. Nothing "
+                          "was changed.")
+    _write_raw(username, raw)
+    return info
+
+
+def _seal_old_info(username: str, raw: dict, info: dict, keyset: dict) -> dict:
+    """
+    After an unlock: an account.json from 5.3.6 or older is written again
+    with its sealed part. Whatever goes wrong, the old file stays and the
+    account is open; the next unlock, or the next change, tries again.
+    """
+    if _is_sealed(raw) or info.get("format") == SEALED_ACCOUNT_FORMAT:
+        return info
+    try:
+        if _read_any_info(username) != raw:     # someone else wrote meanwhile
+            return info
+        return _write_info(username, info, keyset)
+    except Exception:                           # noqa: BLE001 - see above
+        return info
+
+
+def _without_sealed(raw: dict, keyset: dict) -> dict:
+    """
+    The account's info when the user goes on without a sealed part that does
+    not open: no further vaults (a server gives them back), no contacts,
+    every setting off. The part itself is kept, unread, in case it is only
+    this version that cannot open it: the keys of vaults that are on no
+    server are in it.
+    """
+    info = {k: raw[k] for k in CLEAR_FIELDS if k in raw}
+    if raw.get(SEALED) is not None:
+        info[SEALED_DAMAGED] = raw[SEALED]
+    info.update(mode=MODE_PERSONAL, created_at=vault.utc_now(),
+                public_key=account_crypto._b64(
+                    account_crypto.public_key_of(keyset)),
+                fingerprints_seen={}, vaults={})
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +456,14 @@ class Account:
         # ... and the port of its admin page, 0 = off (None = not asked).
         self.server_admin_port = None
 
+    def save_info(self, info: dict) -> None:
+        """``info`` into account.json (and as :attr:`info`, once written)."""
+        self.info = _write_info(self.username, info, self.keyset)
+
+    def reload_info(self) -> None:
+        """account.json as it is now: another program may have changed it."""
+        self.info = _read_info(self.username, self.keyset)
+
     @property
     def mode(self) -> str:
         return self.info.get("mode", MODE_PERSONAL)
@@ -394,8 +518,7 @@ class Account:
             seen[username]["mlkem_public"] = account_crypto._b64(mlkem_public)
             seen[username]["mldsa_public"] = account_crypto._b64(mldsa_public)
         info["fingerprints_seen"] = seen
-        _write_info(self.username, info)
-        self.info = info
+        self.save_info(info)
 
     def signing_key_for(self, username: str):
         """The key to check ``username``'s signatures with, or None."""
@@ -434,8 +557,7 @@ class Account:
             info = dict(self.info, pq_published=bool(published))
             if published:
                 info["pq_keys_seen"] = True
-            _write_info(self.username, info)
-            self.info = info
+            self.save_info(info)
 
     @property
     def pq_keys_seen(self) -> bool:
@@ -485,8 +607,7 @@ class Account:
         if "convert" in self.info:
             info = dict(self.info)
             del info["convert"]
-            _write_info(self.username, info)
-            self.info = info
+            self.save_info(info)
         self.old_login_key = None
 
     @property
@@ -625,8 +746,7 @@ class Account:
     def _write_vaults(self, extra: dict) -> None:
         info = dict(self.info)
         info["vaults"] = extra
-        _write_info(self.username, info)
-        self.info = info
+        self.save_info(info)
 
     def create_vault(self, name: str) -> VaultFile:
         """
@@ -815,8 +935,7 @@ class Account:
                 for v, r in self._extra().items()}
             info.pop("pq_published", None)       # that server had the PQ keys
             info.pop("pq_keys_seen", None)
-        _write_info(self.username, info)
-        self.info = info
+        self.save_info(info)
 
     @property
     def base_path(self) -> str:
@@ -861,8 +980,7 @@ class Account:
         info["secret_key"] = secret_store.protect(self._secret, self.username,
                                                   new_password)
         _write_text(_path(self.username, KEYSET_FILE), sealed)
-        _write_info(self.username, info)
-        self.info = info
+        self.save_info(info)
         self.login_key = login
 
     def set_recovery(self, sealed_recovery: str) -> None:
@@ -929,7 +1047,7 @@ class NewAccount:
             account = Account(username, info, made["keyset"], made["secret_key"],
                               made["login_key"])
             account.save_vault({"accounts": []})
-            _write_info(username, info)            # last: it makes it an account
+            account.save_info(info)            # last: it makes it an account
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)
             raise
@@ -952,13 +1070,18 @@ def prepare_account(username: str, password: str) -> NewAccount:
 # ---------------------------------------------------------------------------
 # Opening one
 # ---------------------------------------------------------------------------
-def unlock(username: str, password: str, secret_key_text: str = None) -> Account:
+def unlock(username: str, password: str, secret_key_text: str = None,
+           forget_sealed: bool = False) -> Account:
     """
     Open an account. Raises :class:`SecretKeyNeeded` when this device does
     not hold the Secret Key and none was given, and CryptoError("Wrong
     master password or Secret Key.") for a wrong one. A Secret Key typed in
     is stored (secret_store) once it has opened the account, so it is asked
     for once per device.
+
+    Raises :class:`SealedInfoDamaged` when account.json's sealed part does
+    not open; ``forget_sealed`` (only after the user agreed) goes on
+    without it. An account.json from before 5.3.7 gets its sealed part here.
     """
     info = _read_any_info(username)
     old = info["format"] == OLD_ACCOUNT_FORMAT
@@ -980,11 +1103,21 @@ def unlock(username: str, password: str, secret_key_text: str = None) -> Account
         # Right password, right Secret Key -- and an account this version
         # does not use as it is. Nothing is written until the user agrees.
         raise NeedsConversion(username)
+    raw = info
+    try:
+        info = _open_info(username, raw, keyset)
+        forgot = False
+    except SealedInfoDamaged:
+        if not forget_sealed:
+            raise
+        info, forgot = _without_sealed(raw, keyset), True
     _remove_old_files(username)
     if typed is not None:
         info = dict(info)
         info["secret_key"] = secret_store.protect(typed, username, password)
-        _write_info(username, info)
+    if typed is not None or forgot:
+        info = _write_info(username, info, keyset)
+    info = _seal_old_info(username, raw, info, keyset)
     old_login = None
     if (info.get("convert") or {}).get("server"):
         old_login = account_crypto.login_key_for(username, password, secret,
@@ -1171,7 +1304,8 @@ def _rewrite_old_account(username: str, info: dict, keyset: dict, secret: bytes,
         target = os.path.join(folder, KEYSET_FILE)
         _write_text(target, sealed_keyset)
         written.append(target)
-        _write_info(username, fresh)          # from here on it is converted
+        # From here on it is converted:
+        fresh = _write_info(username, fresh, keyset)
     except BaseException:
         for path in written:
             try:
@@ -1218,6 +1352,7 @@ def adopt_from_server(username: str, me: dict, keyset: dict, secret: bytes,
     """
     vault_id = me["personal_vault"]
     folder = account_dir(username)
+    damaged = None
     if account_exists(username):
         info = _read_any_info(username)
         if info.get("personal_vault") != vault_id:
@@ -1229,8 +1364,11 @@ def adopt_from_server(username: str, me: dict, keyset: dict, secret: bytes,
             # files are converted with the keys that just came.
             _rewrite_old_account(username, info, keyset, secret, password,
                                  me["keyset"], me["recovery"])
-            info = _read_info(username)
-        info = dict(info)
+            info = _read_any_info(username)
+        try:
+            info = _open_info(username, info, keyset)
+        except SealedInfoDamaged as e:
+            damaged = e
     elif os.path.exists(folder):
         raise FileExistsError(
             f"A folder for \u201c{username}\u201d is already there ({folder}) "
@@ -1242,36 +1380,49 @@ def adopt_from_server(username: str, me: dict, keyset: dict, secret: bytes,
                 "mode": MODE_PERSONAL, "created_at": vault.utc_now(),
                 "personal_vault": vault_id, "fingerprints_seen": {},
                 "vaults": {}}
+    record = secret_store.protect(secret, username, password)
+    if damaged is not None:
+        # The keys that came are taken, so that the new password opens the
+        # account here; the rest is for the user to decide, at the unlock.
+        _write_text(os.path.join(folder, KEYSET_FILE), me["keyset"])
+        _write_text(os.path.join(folder, RECOVERY_FILE), me["recovery"])
+        _write_raw(username, dict(info, server=server, secret_key=record))
+        raise damaged
     info.update({"public_key": me["public_key"], "server": server,
-                 "secret_key": secret_store.protect(secret, username, password)})
+                 "secret_key": record})
     info.pop("convert", None)       # the server is in step: nothing to tell
     _write_text(os.path.join(folder, KEYSET_FILE), me["keyset"])
     _write_text(os.path.join(folder, RECOVERY_FILE), me["recovery"])
-    _write_info(username, info)                 # last: it makes it an account
-    return Account(username, info, keyset, secret, login_key)
+    account = Account(username, info, keyset, secret, login_key)
+    account.save_info(info)                     # last: it makes it an account
+    return account
 
 
 def replace_keys(username: str, sealed_keyset: str, sealed_recovery: str,
-                 secret: bytes, password: str, keyset: dict = None) -> None:
+                 secret: bytes, password: str, keyset: dict) -> None:
     """
     After a recovery on a PC that has the account and no server: the same
     keys under the new password and the new phrase, and the Secret Key
     stored for the new password. The vault files are not touched -- the
     keys that open them have not changed. (An account still as SecretSpace 3
-    left it is converted on the way; that needs its open ``keyset``.)
+    left it is converted on the way.) ``keyset`` is the open one.
     """
     info = _read_any_info(username)
     if info["format"] == OLD_ACCOUNT_FORMAT:
-        if keyset is None:
-            raise NeedsConversion(username)
         _rewrite_old_account(username, info, keyset, secret, password,
                              sealed_keyset, sealed_recovery)
         return
-    info = dict(info)
-    info["secret_key"] = secret_store.protect(secret, username, password)
+    record = secret_store.protect(secret, username, password)
+    try:
+        whole = _open_info(username, info, keyset)
+    except SealedInfoDamaged:
+        whole = None            # said at the unlock that follows
     _write_text(_path(username, KEYSET_FILE), sealed_keyset)
     _write_text(_path(username, RECOVERY_FILE), sealed_recovery)
-    _write_info(username, info)
+    if whole is None:
+        _write_raw(username, dict(info, secret_key=record))
+    else:
+        _write_info(username, dict(whole, secret_key=record), keyset)
 
 
 def check_recovery_phrase(username: str, phrase: str) -> bool:
