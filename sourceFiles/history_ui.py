@@ -85,6 +85,10 @@ def changed_when(stamp: str, now=None) -> str:
     return f"{day} {moment.year}, {clock}"
 
 
+#: What a version without a password shows in its password column.
+NO_PASSWORD = "no password"
+
+
 def describe(rev: dict) -> str:
     """What the edit that replaced this version changed, in a few words."""
     changed = rev.get("changed") or []
@@ -194,8 +198,10 @@ def _revision_line(app, panel, line, acc, rev):
         row=line, column=1, sticky="w", pady=SP.xs)
 
     secret = rev.get("password", "")
-    pwd = ctk.CTkLabel(panel, text="•" * 8, width=110, anchor="e",
-                       font=ctk.CTkFont(family=MONO, size=T.label),
+    pwd = ctk.CTkLabel(panel, text="•" * 8 if secret else NO_PASSWORD,
+                       width=110, anchor="e",
+                       font=ctk.CTkFont(family=MONO, size=T.label)
+                       if secret else F(T.caption),
                        text_color=MUTED)
     pwd.grid(row=line, column=2, padx=(SP.s, SP.s), pady=SP.xs)
 
@@ -215,12 +221,14 @@ def _revision_line(app, panel, line, acc, rev):
             reveal["shown"] = True
             reveal["job"] = app.root.after(REVEAL_SECONDS * 1000, toggle)
 
-    show = _small_button(panel, "Show", toggle)
-    show.grid(row=line, column=3, padx=SP.hair, pady=SP.xs)
-    _small_button(panel, "Copy",
-                  lambda: app._copy(secret, "Earlier password copied",
-                                    sensitive=True)).grid(
-        row=line, column=4, padx=SP.hair, pady=SP.xs)
+    # A version without a password (SEC-44): nothing to show or copy.
+    if secret:
+        show = _small_button(panel, "Show", toggle)
+        show.grid(row=line, column=3, padx=SP.hair, pady=SP.xs)
+        _small_button(panel, "Copy",
+                      lambda: app._copy(secret, "Earlier password copied",
+                                        sensitive=True)).grid(
+            row=line, column=4, padx=SP.hair, pady=SP.xs)
     if not _writable(app, acc):
         return
     revert = _small_button(panel, "Revert", lambda: _revert(app, acc, rev),

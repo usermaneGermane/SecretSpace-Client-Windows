@@ -140,6 +140,18 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.3.5: entries without a password
+
+An entry can now be saved without a password: only its name is
+needed, for a login that uses a passkey, a code by e-mail or another
+sign-in, or for a note with a username. The phones (Android, iPhone)
+already allowed it. Such an entry has no Password row in its details
+(and no Strength), as there is no Address row without an address; on
+the command line `add --no-password` saves one. Editing an entry can
+remove its password too; the old one is kept in its history.
+[SecretSpace for
+Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux) 5.3.5 has the same change.
+
 ## New in 5.3.4: the extension from Edge Add-ons
 
 Browser autofill also accepts the SecretSpace extension installed from
@@ -738,7 +750,8 @@ secretspace-cli lock
   against malware.
 - **A secret goes to a pipe or the clipboard** (cleared after 30 seconds),
   to the screen only with `--print`. New passwords are typed, generated or
-  piped in (`--password-stdin`), never an argument.
+  piped in (`--password-stdin`), never an argument; `add --no-password`
+  saves an entry without one.
 - **One program at a time.** While the app has an account open, the command
   line reads but does not change or sync it: lock the app first. For the
   same reason an account opens in one window only now; before, two windows

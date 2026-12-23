@@ -368,6 +368,7 @@ def describe(vaults, vault_id, entry) -> dict:
     out = {"id": entry["id"], "name": entry["site"],
            "username": entry["username"], "url": entry.get("url", ""),
            "vault": vaults.name(vault_id),
+           "has_password": bool(entry.get("password")),
            "has_notes": bool(entry.get("notes")),
            "has_otp": bool(entry.get("totp")),
            "updated_at": entry.get("updated_at", "")}
@@ -420,7 +421,8 @@ def cmd_show(term, args):
     for label, value in (
             ("Name", info["name"]), ("Username", info["username"]),
             ("Address", info["url"]), ("Vault", info["vault"]),
-            ("Password", "(get or copy it)"),
+            ("Password", "(get or copy it)" if info["has_password"]
+             else ""),
             ("2FA", "(get or copy otp)" if info["has_otp"] else ""),
             ("Notes", "(get notes)" if info["has_notes"] else ""),
             ("Changed", info["updated_at"]),
@@ -506,7 +508,11 @@ def new_password(term, args) -> str:
         return text
     first = term.ask_hidden("Password of the entry: ")
     if not first:
-        raise Problem("A password is needed. Nothing was changed.")
+        # add can save an entry without one (SEC-44); edit cannot clear
+        # it, so it is told nothing about that.
+        how = (" (Use --no-password for an entry without one.)"
+               if hasattr(args, "no_password") else "")
+        raise Problem("A password is needed. Nothing was changed." + how)
     if term.ask_hidden("Again: ") != first:
         raise Problem("The two are not the same. Nothing was changed.")
     return first
@@ -554,7 +560,7 @@ def cmd_add(term, args):
     username = args.username.strip()
     check_twin(vaults, into, args, name, username)
     # Ask before the account is held: the app must not wait for a typist.
-    password = new_password(term, args)
+    password = "" if args.no_password else new_password(term, args)
     secret = new_totp(term) if args.totp else ""
     with hold(account.username):
         vaults = fresh(term, account)
@@ -867,7 +873,8 @@ def build_parser():
     p.add_argument("--notes", default="")
     p.add_argument("--vault", "-v", metavar="VAULT",
                    help="(default: the personal one)")
-    password(p)
+    password(p).add_argument("--no-password", action="store_true",
+                             help="an entry without a password")
 
     p = command("edit", cmd_edit, "change an entry; the old version is kept")
     entry(p)

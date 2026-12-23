@@ -227,6 +227,50 @@ def test_nothing_is_added_on_a_mistake(acc):
     assert len(acc.load_vault()["accounts"]) == 3
 
 
+def test_add_without_a_password(acc):
+    # SEC-44: --no-password saves an entry without one, asking nothing.
+    term = run("add", "Forum", "-u", "me", "--no-password")
+    assert term.prompts == 1                       # the master password only
+    e = live(acc)["Forum"]
+    assert (e["username"], e["password"]) == ("me", "")
+    # show and get know there is none.
+    shown = run("show", "Forum").text
+    assert "Username:" in shown and "Password:" not in shown
+    assert json.loads(run("show", "Forum", "--json").text)["has_password"] \
+        is False
+    assert json.loads(run("show", "GitHub", "--json").text)["has_password"] \
+        is True
+    assert "Password:" in run("show", "GitHub").text
+    assert "has no password" in run("get", "Forum", screen=False,
+                                    code=1).trouble
+    # ... and a password can be given later.
+    run("edit", "Forum", "--password", hidden=["later", "later"])
+    assert live(acc)["Forum"]["password"] == "later"
+    assert live(acc)["Forum"]["history"][0]["password"] == ""
+
+
+def test_no_password_goes_with_no_other_password(acc):
+    # argparse refuses these itself, with its usage exit code.
+    for argv in (("add", "Forum", "--no-password", "--generate"),
+                 ("add", "Forum", "--no-password", "--password-stdin"),
+                 # edit has none: a password is not cleared from here.
+                 ("edit", "GitHub", "--no-password")):
+        with pytest.raises(SystemExit) as stop:
+            cli.main(list(argv), Term(piped=b"pw\n"))
+        assert stop.value.code == cli.USAGE
+    assert "Forum" not in live(acc)
+
+
+def test_an_empty_typed_password_says_how_to_add_one_without(acc):
+    term = run("add", "Forum", hidden=[""], code=1)
+    assert term.trouble == ("A password is needed. Nothing was changed. "
+                            "(Use --no-password for an entry without one.)")
+    assert "Forum" not in live(acc)
+    # edit asks for a new one: there the hint would be wrong.
+    term = run("edit", "GitHub", "--password", hidden=[""], code=1)
+    assert term.trouble == "A password is needed. Nothing was changed."
+
+
 def test_edit_keeps_the_old_version(acc):
     run("edit", "GitHub", "--name", "Hub", "--password", "--clear", "notes",
         "--clear", "otp", hidden=["new", "new"])

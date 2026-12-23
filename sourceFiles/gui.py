@@ -1666,12 +1666,16 @@ class PasswordManagerGUI:
         panel.pack(fill="x", padx=(SP.m, SP.m), pady=(SP.xs, 0))
         panel.rows = 0
         self._username_box(panel, acc)
-        self._password_box(panel, acc)
+        # An entry may have no password (SEC-44): then no Password row,
+        # as there is no Address row without an address, and no Strength.
+        if acc.get("password"):
+            self._password_box(panel, acc)
         if acc.get("url"):
             self._web_box(panel, acc)
         if acc.get("totp"):
             self._totp_box(panel, acc)
-        self._strength_row(panel, acc.get("password", ""))
+        if acc.get("password"):
+            self._strength_row(panel, acc["password"])
 
         # Notes and History, side by side; an unfolded history takes the
         # whole width under them.

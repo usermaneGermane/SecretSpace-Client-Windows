@@ -675,10 +675,10 @@ def account_dialog(app, acc):
         site_entry.insert(0, acc["site"])
         url_entry.insert(0, acc.get("url", ""))
         user_entry.insert(0, acc["username"])
-        pw_entry.insert(0, acc["password"])
+        pw_entry.insert(0, acc.get("password", ""))
         totp_entry.insert(0, acc.get("totp", ""))
         notes_box.insert("1.0", acc.get("notes", ""))
-        update_strength(acc["password"])
+        update_strength(acc.get("password", ""))
 
     err = error_label(wrap, shell.text_width)
 
@@ -708,9 +708,9 @@ def account_dialog(app, acc):
         url, problem = weblink.clean(url_entry.get())
         if problem:
             err.configure(text="Address: " + problem); return
+        # May be empty: an entry needs a name, not a password (SEC-44;
+        # the phones always allowed it).
         password = pw_entry.get()
-        if not password:
-            err.configure(text="Password is required."); return
         notes = notes_box.get("1.0", "end").strip()
         totp_secret = totp_entry.get().strip()
         problem = totp.check(totp_secret)
