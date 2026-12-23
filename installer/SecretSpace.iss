@@ -95,8 +95,11 @@ Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreve
 Source: "browser\*.json"; DestDir: "{app}\cli"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\SecretSpace"; Filename: "{app}\SecretSpace.exe"
-Name: "{autodesktop}\SecretSpace"; Filename: "{app}\SecretSpace.exe"; Tasks: desktopicon
+; The app id is the one the app takes at start (win_notify.APP_ID): Windows
+; shows the new-version notification only for an app id a Start menu
+; shortcut carries, and groups the taskbar button with it (SEC-46).
+Name: "{autoprograms}\SecretSpace"; Filename: "{app}\SecretSpace.exe"; AppUserModelID: "IrbixSecurity.SecretSpace"
+Name: "{autodesktop}\SecretSpace"; Filename: "{app}\SecretSpace.exe"; AppUserModelID: "IrbixSecurity.SecretSpace"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\cli"; Tasks: clipath; Check: NotOnPath
