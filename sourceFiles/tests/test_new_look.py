@@ -507,7 +507,7 @@ def test_account_status_lines(tmp_path, monkeypatch):
     assert gui.PasswordManagerGUI.account_status("alice") == "This PC only"
     alice.info = dict(alice.info, server={"url": "https://sync.example",
                                           "ca_file": ""})
-    accounts._write_info("alice", alice.info)
+    accounts._write_info("alice", alice.info, alice.keyset)
     assert gui.PasswordManagerGUI.account_status("alice") == "On a server"
 
 

@@ -6,7 +6,9 @@ The unlocked app is the only one that answers. The MCP server
 nothing is stored that could open a vault without the app. Two questions:
 
 ``list``  the entries of the vaults marked for AI on this device, without
-          their secrets;
+          their secrets: names, usernames and web addresses, or the names
+          only. The user sees which of these, for how many entries, and
+          allows it in a window of the app -- every time (5.3.7);
 ``use``   some fields of them, for one command the user sees and allows in a
           window of the app -- every time. They go to the MCP server, which
           gives them to that command as environment variables and takes them
@@ -39,6 +41,8 @@ ASK_SECONDS = local_door.ASK_SECONDS
 MESSAGE_BYTES = local_door.MESSAGE_BYTES
 COMMAND_CHARS = 4000
 MAX_VARIABLES = 20
+#: How long the text an AI looks for may be: it is shown whole.
+SEARCH_CHARS = 200
 LOG_LINES = 200
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 #: Variables that change what is run rather than tell it something.
@@ -67,8 +71,17 @@ def is_enabled(account) -> bool:
 
 def set_enabled(account, on: bool) -> None:
     info = dict(account.info, ai_enabled=bool(on))
-    accounts._write_info(account.username, info)
-    account.info = info
+    account.save_info(info)
+
+
+def names_only(account) -> bool:
+    """Do AI agents get no usernames and web addresses? The box in the
+    window that asks about a list, and Settings; off until it is ticked."""
+    return account.info.get("ai_names_only") is True
+
+
+def set_names_only(account, on: bool) -> None:
+    account.save_info(dict(account.info, ai_names_only=bool(on)))
 
 
 def allowed_vaults(account) -> list:
@@ -88,8 +101,7 @@ def allow_vault(account, vault_id: str, on: bool) -> None:
     info = dict(account.info)
     keep = [v for v in marked_vaults(account) if v != vault_id]
     info["ai_vaults"] = keep + [vault_id] if on else keep
-    accounts._write_info(account.username, info)
-    account.info = info
+    account.save_info(info)
 
 
 # ---------------------------------------------------------------------------
@@ -130,17 +142,39 @@ def add_to_log(account, client: str, what: str, result: str) -> None:
 # ---------------------------------------------------------------------------
 # The two questions
 # ---------------------------------------------------------------------------
-def describe(account, vaults: dict) -> list:
+def check_list(request: dict) -> dict:
+    """A ``list`` question as it must be, or Refused."""
+    search = request.get("search") or ""
+    if not isinstance(search, str) or len(search) > SEARCH_CHARS:
+        raise Refused(f"search is text of up to {SEARCH_CHARS} characters.")
+    return {"search": search,
+            "client": str(request.get("client") or "unknown")[:60]}
+
+
+def describe(account, vaults: dict, names: bool = False,
+             search: str = "") -> list:
+    """
+    The entries a ``list`` gives, without secrets. ``names``: only their
+    names, so no usernames and no web addresses -- and ``search`` then looks
+    in the names only, or an AI could find out the rest by asking.
+    """
+    looked_in = ("name",) if names else ("name", "username", "url")
+    text = search.casefold()
     out = []
     for vault_id in allowed_vaults(account):
         for entry in vault.active_accounts(vaults.get(vault_id)
                                            or {"accounts": []}):
-            out.append({"id": entry["id"], "name": entry["site"],
-                        "username": entry["username"],
-                        "url": entry.get("url", ""),
-                        "vault": account.vault_file(vault_id).name,
-                        "fields": [f for f in FIELDS if entry.get(
-                            "totp" if f == "otp" else f)]})
+            found = {"id": entry["id"], "name": entry["site"],
+                     "username": entry["username"],
+                     "url": entry.get("url", ""),
+                     "vault": account.vault_file(vault_id).name,
+                     "fields": [f for f in FIELDS if entry.get(
+                         "totp" if f == "otp" else f)]}
+            if not any(text in found[k].casefold() for k in looked_in):
+                continue
+            if names:
+                del found["username"], found["url"]
+            out.append(found)
     return out
 
 

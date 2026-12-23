@@ -125,7 +125,7 @@ def to_4_14(server, device, people, vaults):
     again = []
     for where, account in people:
         device(where)
-        info = accounts._read_info(account.username)
+        info = accounts._read_info(account.username, account.keyset)
         info.pop("pq_published", None)
         info.pop("pq_keys_seen", None)
         info.pop("pq_on", None)
@@ -136,7 +136,7 @@ def to_4_14(server, device, people, vaults):
         for seen in (info.get("fingerprints_seen") or {}).values():
             seen.pop("mlkem_public", None)
             seen.pop("mldsa_public", None)
-        accounts._write_info(account.username, info)
+        accounts._write_info(account.username, info, account.keyset)
         again.append(accounts.unlock(account.username, PW))
     device(people[0][0])
     return again
@@ -175,7 +175,7 @@ def old_team(server, device, alice, bob, monkeypatch):    # noqa: F811
 def test_post_quantum_is_always_on_even_for_an_old_switched_off_file(device):
     account = new_account().save()
     info = dict(account.info, pq_on=False)          # what 4.15 - 4.17 wrote
-    accounts._write_info("alice", info)
+    accounts._write_info("alice", info, account.keyset)
     again = accounts.unlock("alice", PW)
     assert again.pq_enabled and again.pq_ready
     assert again.info.get("pq_on") is False         # read, left as it is
@@ -374,9 +374,9 @@ def test_a_pinned_contacts_key_without_pq_signature_is_refused(team, server, dev
         check(bob, there)
     # A new vault from alice whom bob has never met: her keys are looked up
     # and checked, so known too.
-    info = accounts._read_info("bob")
+    info = accounts._read_info("bob", bob.keyset)
     info["fingerprints_seen"] = {}
-    accounts._write_info("bob", info)
+    accounts._write_info("bob", info, bob.keyset)
     fresh = accounts.unlock("bob", PW)
     with pytest.raises(KeyNotTrusted, match="requires it"):
         check(fresh, there)
@@ -387,11 +387,11 @@ def test_a_contact_without_known_pq_keys_is_taken_on_ed25519(team, server, devic
     alice, bob, vault_id = team
     device("b")
     strip_pq_sig(server, vault_id, "bob")
-    info = accounts._read_info("bob")
+    info = accounts._read_info("bob", bob.keyset)
     for seen in info["fingerprints_seen"].values():
         seen.pop("mlkem_public")
         seen.pop("mldsa_public")
-    accounts._write_info("bob", info)
+    accounts._write_info("bob", info, bob.keyset)
     fresh = accounts.unlock("bob", PW)
     there = listed(server, fresh, vault_id)
     assert check(fresh, there, held_from="alice") == "alice"
@@ -423,10 +423,10 @@ def test_activity_marks_sealed_not_sealed_yet_and_classic(team, device):
     assert marks["added “Router”"] == (changelog.OK, sharing_ui.PQ_SEALED)
     assert marks["added “Fresh”"] == (changelog.OK, sharing_ui.PQ_NOT_SEALED)
     # An author whose PQ keys this PC does not know: classic.
-    info = accounts._read_info("alice")
+    info = accounts._read_info("alice", alice.keyset)
     info["fingerprints_seen"]["bob"].pop("mlkem_public")
     info["fingerprints_seen"]["bob"].pop("mldsa_public")
-    accounts._write_info("alice", info)
+    accounts._write_info("alice", info, alice.keyset)
     device("b")
     add_entry(bob, vault_id, "ByBob")
     sync_all(bob)
@@ -536,10 +536,10 @@ def test_a_contacts_fingerprint_is_v2_with_pq_keys_and_v1_without(team, server):
         record.pop(field)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(record, f)
-    info = accounts._read_info("alice")
+    info = accounts._read_info("alice", alice.keyset)
     info["fingerprints_seen"]["bob"].pop("mlkem_public")
     info["fingerprints_seen"]["bob"].pop("mldsa_public")
-    accounts._write_info("alice", info)
+    accounts._write_info("alice", info, alice.keyset)
     fresh = accounts.unlock("alice", PW)
     keys = with_server(fresh, lambda s: account_sync.lookup_contact(fresh, s, "bob"))
     assert not keys["fingerprint_v2"]

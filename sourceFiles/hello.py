@@ -225,8 +225,7 @@ def set_enabled(account, on: bool) -> None:
     info.pop(SETTING, None)
     if on:
         info[SETTING] = True
-    accounts._write_info(account.username, info)
-    account.info = info
+    account.save_info(info)
     if not on:
         forget(account.username)
 

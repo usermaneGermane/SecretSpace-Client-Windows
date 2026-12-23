@@ -186,6 +186,8 @@ def vaults(acc):
     vault.add_account(mine, "Router", "admin", "router-pass",
                       url="http://router.example")
     vault.add_account(theirs, "Bank (work)", "work-me", "work-pass",
+                      url="www.bank.example")
+    vault.add_account(theirs, "Bank sign-on", "sso-me", "sso-pass",
                       url="login.bank.example")
     out = {acc.personal_id: mine, work.hex: theirs}
     for vault_id, data in out.items():           # as the app has them on disk
@@ -460,7 +462,25 @@ def test_fill_gives_one_entry_of_this_site(ext, acc):
 def test_a_subdomain_page_fills_from_the_frames_own_origin(ext):
     # A login frame of login.bank.example: its own origin is what counts.
     reply = ext.ask({"type": "list", "origin": "https://login.bank.example/f"})
-    assert {e["name"] for e in reply["entries"]} == {"Bank", "Bank (work)"}
+    assert {e["name"] for e in reply["entries"]} == \
+        {"Bank", "Bank (work)", "Bank sign-on"}
+
+
+def test_the_parent_site_gets_nothing_of_a_subdomain(ext, ui):
+    """5.3.7: a login saved for login.bank.example is not bank.example's, in
+    none of the questions the extension asks."""
+    sub = "https://login.bank.example/"
+    ref = next(e["ref"] for e in ext.ask({"type": "list", "origin": sub})[
+        "entries"] if e["name"] == "Bank sign-on")
+    for page in (SITE, "https://other.bank.example/"):
+        for kind in ("list", "known"):
+            assert "Bank sign-on" not in [e["name"] for e in ext.ask(
+                {"type": kind, "origin": page})["entries"]]
+        for kind in ("fill", "fill_otp"):
+            assert ext.ask({"type": kind, "origin": page, "ref": ref})[
+                "error"] == "refused"
+    assert ext.ask({"type": "fill", "origin": sub, "ref": ref})[
+        "password"] == "sso-pass"
 
 
 def test_a_made_up_ref_gets_nothing(ext, acc):

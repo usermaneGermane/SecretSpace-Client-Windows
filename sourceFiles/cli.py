@@ -574,7 +574,7 @@ def cmd_add(term, args):
 
 def fresh(term, account):
     """The vaults as they are now, for a change (the account is held)."""
-    account.info = accounts._read_info(account.username)
+    account.reload_info()
     return Vaults(account, term)
 
 
@@ -745,7 +745,7 @@ def cmd_sync(term, args):
         raise Problem("This account was converted and its server has not been "
                       "told yet. Sync once in the app.")
     with hold(account.username):
-        account.info = accounts._read_info(account.username)
+        account.reload_info()
         server = account_sync.logged_in(account)
         try:
             changes = account_sync.reconcile_vaults(account, server)

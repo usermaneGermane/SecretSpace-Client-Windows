@@ -39,6 +39,7 @@ import os
 import struct
 import unicodedata
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (Ed25519PrivateKey,
                                                                Ed25519PublicKey)
@@ -841,6 +842,56 @@ def open_vault_name(vault_key: bytes, vault_id: bytes, sealed: str) -> str:
             continue
     raise CryptoError("The vault's name could not be read: wrong key, or "
                       "it is damaged.")
+
+
+# ===========================================================================
+# The sealed part of account.json (accounts.py, SEC-48)
+# ===========================================================================
+#: How the part is sealed; stored beside it and bound into it.
+ACCOUNT_INFO_VERSION = 1
+
+
+def _account_info_context(username: str) -> bytes:
+    # A sealed part put into another account's file does not open there.
+    return b"SecretSpace4 account file\x00v%d\x00" % ACCOUNT_INFO_VERSION \
+        + unicodedata.normalize("NFKC", username).encode("utf-8")
+
+
+def _account_info_key(keyset: dict) -> bytes:
+    """From the personal vault's key, which only an unlocked account has and
+    which stays the same when the password or the phrase changes."""
+    return _hkdf(_unb64(keyset["personal_vault_key"], "vault key"), b"",
+                 b"SecretSpace4 account file key|v1")
+
+
+def seal_account_info(keyset: dict, username: str, info: dict) -> dict:
+    """What account.json keeps about vaults, contacts and settings, as
+    {"v", "nonce", "ciphertext"}."""
+    nonce = os.urandom(NONCE_LEN)
+    plain = json.dumps(info, sort_keys=True, ensure_ascii=False,
+                       separators=(",", ":")).encode("utf-8")
+    return {"v": ACCOUNT_INFO_VERSION, "nonce": _b64(nonce),
+            "ciphertext": _b64(AESGCM(_account_info_key(keyset)).encrypt(
+                nonce, plain, _account_info_context(username)))}
+
+
+def open_account_info(keyset: dict, username: str, sealed) -> dict:
+    """CryptoError for anything but what :func:`seal_account_info` made for
+    this account."""
+    damaged = CryptoError("The sealed part of the account file is damaged.")
+    if not isinstance(sealed, dict) or sealed.get("v") != ACCOUNT_INFO_VERSION:
+        raise damaged
+    try:
+        plain = AESGCM(_account_info_key(keyset)).decrypt(
+            _unb64(sealed.get("nonce"), "account file"),
+            _unb64(sealed.get("ciphertext"), "account file"),
+            _account_info_context(username))
+        info = json.loads(plain.decode("utf-8"))
+    except (InvalidTag, ValueError, TypeError):
+        raise damaged from None
+    if not isinstance(info, dict):
+        raise damaged
+    return info
 
 
 # ===========================================================================

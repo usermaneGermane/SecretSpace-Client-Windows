@@ -25,6 +25,9 @@ from theme import (T, SP, R, F, MONO, TEXT, MUTED, BORDER, GREEN, INPUT_BG,
 from widgets import (danger_button, dialog_shell, ghost_button, note,
                      section, setting_row)
 
+#: What the user allowed of a list (list_window); anything else is a no.
+NAMES, EVERYTHING = "names", "everything"
+
 #: Allow cannot be pressed at once: a click meant for something else, as the
 #: window appears, must not count.
 WAIT_MS = 1500
@@ -71,7 +74,7 @@ class Guard:
         self._closed = True
         self.refresh()
         if self._pending is not None:
-            self._pending(False)
+            self._pending(None)
 
     # -- on a worker thread ----------------------------------------------------
     def _on_main(self, work, seconds):
@@ -95,18 +98,19 @@ class Guard:
 
     def _answer(self, request):
         if request.get("ask") == "list":
-            return self._on_main(self._list(request), 10)
-        if request.get("ask") == "use":
-            wanted = ai_access.check_request(request)
-            if not self._one.acquire(blocking=False):
-                raise ai_access.Refused("SecretSpace is asking the user about "
-                                        "another request. Try again after it.")
-            try:
-                return self._on_main(lambda done: self._use(wanted, done),
-                                     ai_access.DECIDE_SECONDS + 5)
-            finally:
-                self._one.release()
-        raise ai_access.Refused("The question was not understood.")
+            wanted, work = ai_access.check_list(request), self._list
+        elif request.get("ask") == "use":
+            wanted, work = ai_access.check_request(request), self._use
+        else:
+            raise ai_access.Refused("The question was not understood.")
+        if not self._one.acquire(blocking=False):
+            raise ai_access.Refused("SecretSpace is asking the user about "
+                                    "another request. Try again after it.")
+        try:
+            return self._on_main(lambda done: work(wanted, done),
+                                 ai_access.DECIDE_SECONDS + 5)
+        finally:
+            self._one.release()
 
     # -- on the main thread ------------------------------------------------------
     def _safely(self, done, work):
@@ -126,15 +130,47 @@ class Guard:
         except Exception:
             self.app.toast("The AI log could not be written", "error")
 
-    def _list(self, request):
-        def work(done):
-            def go():
-                entries = ai_access.describe(self.account, self.app.vaults)
-                self._log(str(request.get("client") or "unknown")[:60],
-                          f"listed {len(entries)} entries", "no secrets")
-                done({"entries": entries})
-            self._safely(done, go)
-        return work
+    def _list(self, wanted, done):
+        def go():
+            # What would be sent, with and without "Names only": the window
+            # counts it, and nothing that came later is added.
+            shown = {names: {e["id"] for e in ai_access.describe(
+                self.account, self.app.vaults, names, wanted["search"])}
+                for names in (False, True)}
+
+            def decided(answer):
+                if self._pending is None:
+                    return
+                self._pending = None
+
+                def finish():
+                    names = answer == NAMES
+                    if not names and answer != EVERYTHING:
+                        self._log(wanted["client"], "list the entries",
+                                  "refused")
+                        raise ai_access.Refused("The user did not allow it.")
+                    if names != ai_access.names_only(self.account):
+                        self._remember(names)
+                    entries = [e for e in ai_access.describe(
+                        self.account, self.app.vaults, names,
+                        wanted["search"]) if e["id"] in shown[names]]
+                    self._log(wanted["client"], f"listed {len(entries)} "
+                              f"entr{'y' if len(entries) == 1 else 'ies'}: "
+                              + ("names only" if names else
+                                 "names, usernames, addresses"), "allowed")
+                    done({"entries": entries})
+                self._safely(done, finish)
+
+            self._pending = list_window(
+                self.app, wanted, {n: len(ids) for n, ids in shown.items()},
+                ai_access.names_only(self.account), decided)
+        self._safely(done, go)
+
+    def _remember(self, names):
+        try:
+            ai_access.set_names_only(self.account, names)
+        except (OSError, ValueError):
+            self.app.toast("“Names only” could not be saved", "error")
 
     def _use(self, wanted, done):
         def go():
@@ -159,7 +195,8 @@ class Guard:
                         self.account, self.app.vaults, wanted["env"]),
                         wanted["env"])
                     self._log(wanted["client"], what, "allowed")
-                    done({"values": values})
+                    done({"values": values,
+                          "names_only": ai_access.names_only(self.account)})
                 self._safely(done, finish)
 
             self._pending = request_window(self.app, wanted, found, decided)
@@ -344,29 +381,7 @@ def request_window(app, wanted, found, decided):
             top.destroy()
         decided(yes)
 
-    # The buttons first: a long request squeezes the middle, never them.
-    # Refuse is the easy one; Allow has no key and waits a moment.
-    foot = ctk.CTkFrame(top, fg_color="transparent")
-    foot.pack(side="bottom", fill="x", padx=SP.dialog, pady=(SP.m, SP.l))
-    ctk.CTkLabel(foot, text=ONCE, font=F(T.small), text_color=MUTED,
-                 height=0).pack(pady=(0, SP.m))
-    buttons = ctk.CTkFrame(foot, fg_color="transparent")
-    buttons.pack(fill="x")
-    ghost_button(buttons, "Refuse", lambda: end(False),
-                 width=120).pack(side="left")
-    allow = danger_button(buttons, "Allow once", lambda: end(True),
-                          width=150)
-    allow.pack(side="right")
-    allow.configure(state="disabled")
-    top.after(WAIT_MS, lambda: allow.winfo_exists()
-              and allow.configure(state="normal"))
-    timer = ctk.CTkFrame(buttons, fg_color="transparent")
-    timer.pack(side="right", padx=SP.m)
-    ctk.CTkLabel(timer, text="Refused in", font=F(T.small), text_color=MUTED,
-                 height=0).pack(side="left")
-    left = ctk.CTkLabel(timer, text="", font=F(T.small, "bold"),
-                        text_color=TEXT, height=0)
-    left.pack(side="left", padx=(SP.xs, 0))
+    left = _buttons(top, ONCE, lambda: end(False), lambda: end(True))
 
     # The rest scrolls when it must (the details open, a long list); its
     # scroll bar shows only then.
@@ -407,16 +422,7 @@ def request_window(app, wanted, found, decided):
     _box(body, line, mono, min(COMMAND_LINES, _lines(mono, [line], room)),
          wrap="char").pack(fill="x", pady=(SP.m, 0))
 
-    warn = ctk.CTkFrame(body, fg_color=WARN_BG, border_color=WARN_LINE,
-                        border_width=1, corner_radius=R.button)
-    warn.pack(fill="x", pady=(SP.l, 0))
-    ctk.CTkLabel(warn, text="", image=icons.icon("warning", 18, WARN),
-                 width=18, height=18).pack(side="left", anchor="n",
-                                           padx=(SP.m, SP.s), pady=SP.m)
-    ctk.CTkLabel(warn, text=warning(wanted, found), font=F(T.label),
-                 text_color=WARN, wraplength=width - 64, justify="left",
-                 anchor="w", height=0).pack(side="left", fill="x", expand=True,
-                                            padx=(0, SP.m), pady=SP.m)
+    _amber(body, warning(wanted, found), width)
 
     # Show details: folded at first.
     row = ctk.CTkFrame(body, fg_color="transparent", border_color=BORDER,
@@ -495,19 +501,67 @@ def request_window(app, wanted, found, decided):
     body._parent_canvas.bind("<Configure>", lambda e: fit(), add="+")
     fit()
 
+    _wait(app, top, left, lambda: end(False))
+    return end
+
+
+def _buttons(top, once, refuse, allow_it):
+    """
+    The row under both windows. Packed first: a long request squeezes the
+    middle, never them. Refuse is the easy one; Allow has no key and waits a
+    moment. Returns the label the seconds left go in.
+    """
+    foot = ctk.CTkFrame(top, fg_color="transparent")
+    foot.pack(side="bottom", fill="x", padx=SP.dialog, pady=(SP.m, SP.l))
+    ctk.CTkLabel(foot, text=once, font=F(T.small), text_color=MUTED,
+                 height=0).pack(pady=(0, SP.m))
+    buttons = ctk.CTkFrame(foot, fg_color="transparent")
+    buttons.pack(fill="x")
+    ghost_button(buttons, "Refuse", refuse, width=120).pack(side="left")
+    allow = danger_button(buttons, "Allow once", allow_it, width=150)
+    allow.pack(side="right")
+    allow.configure(state="disabled")
+    top.after(WAIT_MS, lambda: allow.winfo_exists()
+              and allow.configure(state="normal"))
+    timer = ctk.CTkFrame(buttons, fg_color="transparent")
+    timer.pack(side="right", padx=SP.m)
+    ctk.CTkLabel(timer, text="Refused in", font=F(T.small), text_color=MUTED,
+                 height=0).pack(side="left")
+    left = ctk.CTkLabel(timer, text="", font=F(T.small, "bold"),
+                        text_color=TEXT, height=0)
+    left.pack(side="left", padx=(SP.xs, 0))
+    return left
+
+
+def _amber(parent, text, width):
+    """The amber box of both windows."""
+    warn = ctk.CTkFrame(parent, fg_color=WARN_BG, border_color=WARN_LINE,
+                        border_width=1, corner_radius=R.button)
+    warn.pack(fill="x", pady=(SP.l, 0))
+    ctk.CTkLabel(warn, text="", image=icons.icon("warning", 18, WARN),
+                 width=18, height=18).pack(side="left", anchor="n",
+                                           padx=(SP.m, SP.s), pady=SP.m)
+    ctk.CTkLabel(warn, text=text, font=F(T.label), text_color=WARN,
+                 wraplength=width - 64, justify="left", anchor="w",
+                 height=0).pack(side="left", fill="x", expand=True,
+                                padx=(0, SP.m), pady=SP.m)
+
+
+def _wait(app, top, left, refuse):
+    """Count down to a no; so is every way of closing the window."""
     def tick(seconds):
         if not top.winfo_exists():
             return
         if seconds <= 0:
-            return end(False)
+            return refuse()
         left.configure(text=f"{seconds} s")
         top.after(1000, lambda: tick(seconds - 1))
 
     tick(ai_access.DECIDE_SECONDS)
-    top.protocol("WM_DELETE_WINDOW", lambda: end(False))
-    top.bind("<Escape>", lambda e: end(False))
+    top.protocol("WM_DELETE_WINDOW", refuse)
+    top.bind("<Escape>", lambda e: refuse())
     # However it is destroyed (with the main window, by a lock): a no.
-    top.bind("<Destroy>", lambda e: e.widget is top and end(False))
+    top.bind("<Destroy>", lambda e: e.widget is top and refuse())
     # Seen also when the app is behind the AI tool's window.
     try:
         app.root.deiconify()
@@ -516,6 +570,98 @@ def request_window(app, wanted, found, decided):
         top.bell()
     except Exception:
         pass
+
+
+# -- the window that asks about a list (5.3.7, SEC-53) ------------------------
+LIST_ONCE = "Allow once: this list only. Your choice of “Names only” is kept."
+NAMES_ONLY = "Names only"
+NAMES_ONLY_HINT = "Leave out the usernames and web addresses."
+
+
+def count_of(n) -> str:
+    """'1 entry', '57 entries'."""
+    return f"{n} entr{'y' if n == 1 else 'ies'}"
+
+
+def list_heading(wanted) -> list:
+    """(text, bold) parts, as :func:`heading`."""
+    what = " asks for the list of your entries"
+    if wanted["search"]:
+        what += f" with “{printable(wanted['search'])}” in them"
+    return [(printable(wanted["client"]), True), (what + ".", False)]
+
+
+def list_sent(count, names) -> str:
+    """Exactly what goes to the AI, of how many entries: describe()'s keys
+    in words."""
+    if not count:
+        return ("Nothing is sent but that no entry fits." if not names else
+                "Nothing is sent but that no entry's name fits.")
+    fields = ("name" if names else "name, username, web address") + \
+        ", the vault it is in, an id, and which fields are filled in"
+    return f"Sent for {count_of(count)}: {fields}."
+
+
+def list_kept(names) -> str:
+    """What does not go."""
+    return ("Not sent: usernames, web addresses, passwords, notes and 2FA "
+            "secrets." if names else
+            "Not sent: passwords, notes and 2FA secrets.")
+
+
+LIST_WARNING = ("Refuse unless you asked for this. What is sent usually goes "
+                "to the company that runs the AI.")
+
+
+def list_window(app, wanted, counts, names, decided):
+    """
+    Ask the user about one list. ``counts``: {names only?: how many entries
+    would be sent}; ``names``: is "Names only" ticked at first (the setting).
+    ``decided`` is called once: NAMES, EVERYTHING, or None for a no (closing
+    the window, no answer in time). Returns a function that ends it with one
+    of them.
+    """
+    top = app._modal("An AI agent asks", 600, 480)
+    top.configure(fg_color=CARD)
+    width = getattr(top, "pm_width", 600) - 2 * SP.dialog - SP.xs
+    state = {"over": False}
+
+    def end(answer):
+        if state["over"]:
+            return
+        state["over"] = True
+        if top.winfo_exists():
+            top.destroy()
+        decided(answer)
+
+    left = _buttons(top, LIST_ONCE, lambda: end(None),
+                    lambda: end(NAMES if box.get() else EVERYTHING))
+    body = ctk.CTkFrame(top, fg_color="transparent")
+    body.pack(fill="both", expand=True, padx=SP.dialog, pady=(SP.xs, 0))
+    _rich(body, list_heading(wanted), width, T.lead, color=TEXT,
+          pady=(SP.xxl, 0))
+    sent = ctk.CTkLabel(body, text="", font=F(T.body, "bold"), text_color=TEXT,
+                        wraplength=width, justify="center", height=0)
+    sent.pack(pady=(SP.l, 0))
+    kept = ctk.CTkLabel(body, text="", font=F(T.label), text_color=MUTED,
+                        wraplength=width, justify="center", height=0)
+    kept.pack(pady=(SP.s, 0))
+
+    def say():
+        on = bool(box.get())
+        sent.configure(text=list_sent(counts[on], on))
+        kept.configure(text=list_kept(on))
+
+    box = ctk.CTkCheckBox(body, text=NAMES_ONLY, font=F(T.body, "bold"),
+                          text_color=TEXT, fg_color=GREEN, command=say)
+    if names:
+        box.select()
+    box.pack(pady=(SP.xl, 0))
+    ctk.CTkLabel(body, text=NAMES_ONLY_HINT, font=F(T.label),
+                 text_color=MUTED, height=0).pack(pady=(SP.xs, 0))
+    say()
+    _amber(body, LIST_WARNING, width)
+    _wait(app, top, left, lambda: end(None))
     return end
 
 
@@ -545,7 +691,8 @@ def settings_dialog(app):
     shell = dialog_shell(
         top, "AI agents (MCP)",
         "An AI agent on this device can use logins of the vaults you choose, "
-        "without seeing the secrets. You are asked about every use.",
+        "without seeing the secrets. You are asked about every list and "
+        "every use.",
         scroll=True)
     wrap = shell.body
     hint = shell.text_width - 150
@@ -585,24 +732,40 @@ def settings_dialog(app):
                 "still asked about. Enter your master password to confirm.",
                 lambda: ai_access.set_enabled(account, on)))
         if enabled:
+            names_row(card)
             vaults_section(marked)
             connect_section()
         log_section()
 
+    def names_row(card):
+        switch(setting_row(
+            card, NAMES_ONLY,
+            "On: a list gives agents the names of your entries, no usernames "
+            "and no web addresses, and these are taken out of a command's "
+            "output too. You can change it each time an agent asks for the "
+            "list.", hint), ai_access.names_only(account),
+            lambda on: change(
+                not on, "Give usernames and web addresses",
+                "A list you allow then gives agents the usernames and web "
+                "addresses too. Enter your master password to confirm.",
+                lambda: ai_access.set_names_only(account, on)))
+
     def vaults_section(marked):
+        seen = "names" if ai_access.names_only(account) else \
+            "names, usernames and web addresses"
         card = section(wrap, "Vaults agents may use")
         for i, vault_id in enumerate(account.vault_ids()):
             name = app.vault_name(vault_id)
-            text = "Allowed: names, usernames and addresses are visible " \
-                "to agents." if vault_id in marked else "Not visible to agents."
+            text = f"Allowed: agents can ask for a list of the {seen}." \
+                if vault_id in marked else "Not visible to agents."
             if account.is_shared(vault_id):
                 text += " Shared: other members' logins are in it too."
 
             def flip(on, vault_id=vault_id, name=name):
                 change(on, f"Let AI agents use “{name}”",
-                       "Agents see the names, usernames and addresses in "
-                       "it, and can ask to use its logins. Enter your master "
-                       "password to confirm.",
+                       f"Agents can ask for a list of the {seen} in it, and "
+                       "to use its logins. You are asked each time. Enter "
+                       "your master password to confirm.",
                        lambda: ai_access.allow_vault(account, vault_id, on))
 
             switch(setting_row(card, name, text, hint, first=not i),

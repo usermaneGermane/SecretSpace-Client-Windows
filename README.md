@@ -179,6 +179,21 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.3.7: autofill, AI agents and names in the account file
+
+- **Autofill** offers a login on its own site and the sites under it, no
+  longer on the parent site: one saved for `login.example.com` is not offered
+  on `example.com`. Missing one? Shorten the entry's address. Details:
+  [browser autofill](#new-in-520-browser-autofill).
+- **AI agents:** you are asked before a list of your entries is sent, and
+  *Names only* leaves out the usernames and web addresses. Details:
+  [AI agents](#new-in-410-ai-agents-mcp).
+- **`account.json`** no longer shows vault names, contacts and settings: they
+  are encrypted at your next unlock. If that part is damaged, SecretSpace
+  says so and asks before it goes on without your checked contacts.
+- **No simple way back:** 5.3.6 and older do not open an account that 5.3.7
+  has opened. Copy the account folder first if you want to be able to.
+
 ## New in 5.3.6: update news as a Windows notification
 
 With *Settings → About → Check when SecretSpace starts* on, news of a
@@ -369,8 +384,12 @@ messaging*), and passwords never leave the PC.
   Alt+Shift+L) and an entry there. A field you cannot see is never filled.
 - **The site comes from the browser** (the address of the tab, or of the
   frame the form is in), not from anything the page says. An entry is
-  offered when its address is the page's host, or one is a subdomain of
-  the other (`www.` ignored): the Android app's rules. An `http://` page
+  offered when its address is the page's host or a parent of it: an entry
+  for `example.com` (or `www.example.com`) also on `login.example.com`,
+  never the other way round *(5.3.7)*. An entry for an ending that many
+  owners share (`github.io`, `co.uk`) is offered on exactly that host; the
+  bundled [Public Suffix List](https://publicsuffix.org) says which these
+  are, and nothing is looked up online. An `http://` page
   only gets an entry whose address is `http://`. An entry whose address
   is `ssh://`, `sftp://` or `rdp://` is never offered, on any page
   *(5.2.1)*. A login form in a frame of another site is matched by that
@@ -759,10 +778,18 @@ vaults, and copy the configuration into the MCP settings of your AI tool.
   get and the exact command (since 5.3.1 on one line, with the agent's
   reason, its folder, each part and every variable under *Show details*).
   *Allow once* is the only yes; no answer in a minute is a no.
+- **Every list is asked about too** *(5.3.7)*. The window says which fields
+  would be sent, and for how many entries: name, username, web address, the
+  vault it is in, an id, and which fields are filled in. With *Names only*
+  ticked, no usernames and no web addresses: a search then looks in the
+  names only, and both are also taken out of a command's output. SecretSpace
+  remembers the box; it is in *Settings → AI agents (MCP)* too, and off
+  until you tick it. What is sent usually goes to the company that runs the
+  AI.
 - **The secret goes to the command, not to the model:** as environment
   variables. The output goes back with the values replaced by `[hidden]`.
-- Agents can list names, usernames and addresses of chosen vaults
-  (`list_entries`) and ask to run a command (`run_with_secrets`). They cannot
+- Agents can ask for a list of the entries in the chosen vaults
+  (`list_entries`) and to run a command (`run_with_secrets`). They cannot
   add or change anything. Both are noted in an encrypted log on this device.
 - **What it is not:** an allowed command can do anything with what it gets,
   also send it away or write it down in a form that is not recognised. And,
@@ -1531,7 +1558,7 @@ they are next to the program instead.
 
 | File | What it is |
 | --- | --- |
-| `accounts/<name>/account.json` | nothing secret: the account's public key, its vaults' ids and names, the Secret Key as this PC keeps it (DPAPI) |
+| `accounts/<name>/account.json` | your username, the personal vault's id, the server's address and the Secret Key as this PC keeps it (DPAPI); sealed under a key from your personal vault: the vaults' names, the contacts and the settings *(5.3.7)* |
 | `accounts/<name>/keyset.ssk` | the account's keys, under your master password + Secret Key (Argon2id, AES-256-GCM) |
 | `accounts/<name>/recovery.ssk` | the same keys, under the 12-word recovery phrase |
 | `accounts/<name>/vaults/<id>.ssv` | one vault's entries (+ `.bak`, the previous save) |
@@ -1769,6 +1796,10 @@ is unchanged.
 
 The app's typeface, Manrope, is bundled under the SIL Open Font License
 (`sourceFiles/Manrope-OFL.txt`).
+
+A copy of the [Public Suffix List](https://publicsuffix.org) (Mozilla and
+contributors) is bundled under the Mozilla Public License 2.0, unchanged and
+with its notice: `sourceFiles/public_suffix_list.dat`.
 
 SecretSpace (this client) is free software under the **GNU General Public
 License v3.0 only** (GPL-3.0-only) — see [LICENSE](LICENSE). You may use,

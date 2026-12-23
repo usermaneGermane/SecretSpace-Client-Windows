@@ -3,7 +3,7 @@
 This document is for people who want to judge SecretSpace's security: users
 who care, reviewers, and anyone thinking of reporting a problem. It describes
 the code as it is on the `main` branch of each repository in December 2026:
-Windows app 5.3.6, Linux app 5.3.5, servers 5.1.8, Android and iPhone apps
+Windows and Linux apps 5.3.7, servers 5.1.8, Android and iPhone apps
 5.1.6, browser extension 5.2.1. If the code and this document disagree, the
 code is right and this document has a bug. Please report it.
 
@@ -45,7 +45,7 @@ with other people. There is no hosted service.
 
 | Threat | What protects you |
 |---|---|
-| A lost or stolen device, or a copy of its disk | Vault files are encrypted. Opening them needs your master password, slowed down with Argon2id. On Windows the Secret Key is also needed and is protected by Windows (DPAPI). See section 3. |
+| A lost or stolen device, or a copy of its disk | Vault files are encrypted. Opening them needs your master password, slowed down with Argon2id. On Windows the Secret Key is also needed and is protected by Windows (DPAPI); on Linux by a key in the login keyring, where there is one. See section 3. |
 | A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making (section 5). |
 | Someone on the network | Use HTTPS with the server's own certificate (section 7). Even over plain HTTP, vault data stays encrypted, but an attacker could take over your account on that server. |
 | Other users of the same computer | Account folders are private to your operating-system user (folder mode 0700 on Linux; your own profile folder on Windows). Local "doors" for the browser and AI agents need a random key kept in a file only you can read. |
@@ -64,7 +64,8 @@ with other people. There is no hosted service.
 - Anything a person already saw. Someone you share a vault with can copy or
   export what they can read. Removing them does not undo that.
 - A weak master password on a device where the Secret Key is stored under that
-  same password (Linux, Android, iPhone; see section 3). There, a stolen copy
+  same password (Android, iPhone, and Linux without a login keyring; see
+  section 3). There, a stolen copy
   of the device's files is only as strong as your master password and Argon2id.
 
 ## 3. Keys and encryption
@@ -127,11 +128,54 @@ after you enter it once (`SecretSpace-Client-Windows/sourceFiles/secret_store.py
 
 - **Windows**: protected with DPAPI, bound to your Windows user. A copy of the
   account folder on another PC or another Windows user cannot read it.
-- **Linux, Android, iPhone**: encrypted under the master password (Argon2id
-  with its own salt, then AES-GCM). The phone apps use this same scheme
-  (`PasswordSecretStore`). This means that on these systems a copy of the
+- **Linux**: encrypted under the master password (Argon2id with its own salt)
+  and 32 random bytes in the login keyring (GNOME Keyring, KWallet), then
+  AES-GCM (`SecretSpace-Client-Linux/sourceFiles/device_key.py`, since 5.3.6).
+  Without a login keyring that can be used: as on the phones.
+- **Android, iPhone**: encrypted under the master password (Argon2id
+  with its own salt, then AES-GCM; `PasswordSecretStore`). This means that on
+  these systems, and on Linux without a login keyring, a copy of the
   device's files is only as strong as the master password. The Secret Key
   still protects everything on the server.
+
+### What an account folder shows
+
+`account.json` (`SecretSpace-Client-Windows/sourceFiles/accounts.py`) is
+needed before the account is open, so a part of it is readable. Since 5.3.7
+(file format 3) everything else is one AES-256-GCM blob. Its key is
+HKDF-SHA256 of the personal vault key with a label of its own, and its
+associated data is a marker and the username (`seal_account_info`).
+
+| Readable | Why |
+|---|---|
+| file format | to know how to read the file |
+| username | shown on the unlock screen, and goes into the key derivation |
+| the personal vault's id | names its file |
+| the stored Secret Key record | needed to unlock; protected as above |
+| the server's address, certificate fingerprint and account state | the unlock screen says "On a server"; recovery needs it |
+| a damaged earlier blob, if you chose to go on without it | still encrypted; it may hold the key of a vault that is on no server |
+
+**Sealed**: vault names, ids and wrapped keys, contacts with their keys and
+whether you checked them, roles, sync state, and the settings for AI agents,
+the browser and Windows Hello. The list above is an allow list: a new field is
+sealed unless someone adds it there.
+
+- **Moving over**: the first unlock with 5.3.7 seals the file. The new content
+  is opened again and compared before it replaces the file, in one step, and
+  no readable copy is kept. If anything fails, the old file stays, the account
+  opens, and the next unlock or change tries again.
+- **Damage is said, not hidden**: a blob that is missing, changed or another
+  account's stops the unlock with a message. Going on without it is your
+  choice in a dialog that says what is lost: the contacts you checked, vaults
+  that are on no server, and the settings.
+- **Older versions** (5.3.6 and before) refuse the file as made by a newer
+  SecretSpace. They would otherwise have opened it as an account without
+  contacts.
+- **What it does not do**: someone who can *write* to the folder can put back
+  an older copy of the file, also a readable one from before 5.3.7, and the app
+  cannot tell. The number of vaults is visible from the vault files, the
+  rough amount of data from the blob's size. Backups made before 5.3.7 stay
+  readable.
 
 ### Post-quantum protection
 
@@ -169,12 +213,21 @@ Since 5.0, post-quantum protection is always on.
   already considered safe. The Secret Key and the recovery phrase are 128
   bits, which is about 64 bits against a quantum search (the class of
   AES-128).
-- **Linux**: Ubuntu 22.04 and 24.04 ship a `cryptography` without ML-KEM and
-  ML-DSA. The .deb then uses bundled, hash-pinned pure-Python libraries
+- **Linux**: Ubuntu 22.04, 24.04 and 26.04 ship a `cryptography` without
+  ML-KEM and ML-DSA. The .deb then uses bundled, hash-pinned pure-Python libraries
   (kyber-py, dilithium-py; `SecretSpace-Client-Linux/sourceFiles/pq_fallback.py`,
   `SecretSpace-Client-Linux/deb/vendor.txt`). They give the same results but
-  are slower and **not constant-time**. A timing attack would need code running
-  on your own PC, which is out of scope anyway.
+  are slower and **not constant-time**: the time a step takes depends on the
+  secret key. They use one when a vault's key is opened (ML-KEM, after an
+  unlock and at a sync), when something is signed (ML-DSA, at a sync and when
+  sharing), and each time the keys are made again from the keyset. Timing this
+  well mostly needs code running on your own PC, which is out of scope; the
+  sync server sees response times too, with network noise. No attack is known
+  to us, and none was measured or ruled out. The X25519 and Ed25519 beside
+  them are always native, so a leaked post-quantum key alone opens and forges
+  nothing today. The app takes each of the two from `cryptography` where it
+  has it, and says in Settings and in `secretspace-cli status` which code is
+  in use.
 - **iPhone before iOS 26**: the personal vault works; other vaults are skipped
   at sync with a message, because they need ML-KEM.
 - **TLS**: the servers and the Python apps do not choose key-exchange groups.
@@ -416,8 +469,13 @@ web page -- content script -- extension background
   filled (`SecretSpace-Browser/src/content.js`).
 - **Which site**: the address comes from the browser (the frame's
   `sender.url` or the tab's URL), never from the page's content. Matching
-  (`SecretSpace-Client-Windows/sourceFiles/site_match.py`): the same host, or
-  one is a subdomain of the other; `www.` ignored; `http://` pages only for
+  (`SecretSpace-Client-Windows/sourceFiles/site_match.py`): the page's
+  host is the entry's host or a subdomain of it, never the other way round; a
+  leading `www.` of the entry's host is ignored. An entry for a public suffix
+  (`github.io`, `co.uk`), or for a parent of one, is not offered on hosts below
+  that suffix. The suffixes, with the list's private section, are a bundled
+  copy of the Public Suffix List; if it cannot be read, only equal hosts match.
+  `http://` pages only for
   entries whose address is `http://`; an IP address matches only itself;
   entries with ssh/sftp/rdp addresses are never offered on web pages.
 - **What a browser can get**: a list of names and usernames for the site (no
@@ -442,15 +500,21 @@ web page -- content script -- extension background
   asks for the master password. Only vaults you mark are ever offered.
 - `secretspace-cli mcp` is an MCP server that an AI tool starts. It opens no
   vault. It asks the unlocked app over a local pipe.
-- `list_entries` gives entry names, usernames, web addresses and which fields
-  exist. **This does reach the AI tool**, and through it possibly the AI
-  provider. Secrets are not included.
+- `list_entries` gives entry names, usernames, web addresses, vault names, ids
+  and which fields exist. **This does reach the AI tool**, and through it
+  possibly the AI provider. Secrets are not included. The app asks **every
+  time** in a window that names these fields and the number of entries (since
+  5.3.7; before, it answered without asking). *Names only* leaves out usernames
+  and web addresses. It is off until you tick it, and then remembered. A
+  search is done by the app, and with *Names only* it looks in the names only,
+  so it cannot be used to guess the rest.
 - `run_with_secrets` runs one command with chosen fields (password, username,
   address, notes, 2FA code) as environment variables. The app shows the command
   and what it would get in a window, **every time**. Allow can only be pressed
   after 1.5 seconds. Nothing is remembered between runs.
 - Secrets go to the command, not to the model. The command's output is
-  returned with the secret values removed, also in common encodings. This is a
+  returned with the secret values removed, also in common encodings, and with
+  *Names only* the usernames and addresses it was given too. This is a
   help against accidents, not a wall: an allowed command can do anything with
   what it gets, including send it elsewhere. Read the command before you
   allow it.
@@ -544,7 +608,8 @@ Said plainly, so nobody is surprised:
 - **Memory**: the apps are written in Python, Kotlin and Swift. While an account
   is open, its keys and entries are in the app's memory. These languages do
   not reliably erase secrets from memory.
-- **Linux, Android, iPhone**: the stored Secret Key is protected only by the
+- **Android, iPhone, and Linux without a login keyring**: the stored Secret
+  Key is protected only by the
   master password. A stolen copy of the files there is as strong as your
   master password and Argon2id (64 MiB, 3 passes). Use a strong master
   password.
@@ -564,13 +629,17 @@ Said plainly, so nobody is surprised:
   locally, until it syncs.
 - **Server metadata** (who, when, from where, how much) is visible to whoever
   runs or breaks into the server (section 4).
-- **Subdomains**: an entry for `example.com` is offered on any subdomain of it,
-  and the other way round. If others control subdomains of a site you use,
-  check where you are before you fill.
+- **Subdomains**: an entry for `example.com` is offered on any subdomain of it.
+  If others control subdomains of a site you use, and the Public Suffix List
+  does not know that, save the entry with the full host. The phone apps still
+  match in both directions (Android and iPhone 5.1.6).
+- **The account folder** shows your username, your server's address and how many
+  vaults you have, and an old copy of `account.json` can be put back
+  (section 3).
 - **The browser and AI doors** trust any program running as your user.
-- **AI agents** see entry names, usernames and web addresses of the vaults you
-  mark; an allowed command gets real secrets.
-- **The Linux post-quantum fallback** is not constant-time.
+- **AI agents** see the entry names, usernames and web addresses of a list you
+  allow (or the names only); an allowed command gets real secrets.
+- **The Linux post-quantum fallback** is not constant-time (section 3).
 - **TLS key exchange** is post-quantum only where the system's OpenSSL offers
   it.
 - **Windows installers are not code-signed.**

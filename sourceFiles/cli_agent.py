@@ -142,7 +142,8 @@ def opened(username: str):
             stop(username)              # the password was changed since
             return None
         account = accounts.Account(
-            username, accounts._read_info(username), kept["keyset"],
+            username, accounts._read_info(username, kept["keyset"]),
+            kept["keyset"],
             account_crypto._unb64(kept["secret"], "Secret Key"),
             account_crypto._unb64(kept["login_key"], "login key")
             if kept["login_key"] else None)

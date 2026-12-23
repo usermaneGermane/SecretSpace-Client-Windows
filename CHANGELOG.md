@@ -2,6 +2,22 @@
 
 Every released version of SecretSpace-Client-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases). From 5.3.6 on, a release's text is its file in [`release-notes/`](release-notes/). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## [5.3.7](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v5.3.7) - 2026-12-24
+
+### New in 5.3.7: autofill, AI agents and names in the account file
+
+- **Browser autofill no longer offers a subdomain's login on the parent site** (SEC-55). A login saved for `login.example.com` was also offered on `example.com`. Now it is offered on `login.example.com` and the sites under it only. A login saved for `example.com` or `www.example.com` is still offered on every site under `example.com`. **If a login you expect is missing on a site,** open the entry and change its address to the shorter one, for example `example.com`.
+- **Sites that share an ending are kept apart.** A login saved for `github.io`, `co.uk` or `herokuapp.com` itself is not offered on the sites under it, which belong to different people. SecretSpace carries the Public Suffix List for this and looks nothing up online.
+- **AI agents: you are asked before the list of your entries is sent** (SEC-53). Until now an agent you had set up got the names, usernames and web addresses of the vaults you chose without a question. Now a window says exactly what is sent, for how many entries. Tick **Names only** to leave out the usernames and web addresses; SecretSpace remembers it. You also find it in *Settings → AI agents (MCP)*. Passwords were never in the list.
+- **Vault names and contacts are now encrypted in the account folder** (SEC-48). The file `account.json` showed the names of your vaults, the people you share with and your settings to anyone who could read the folder. Your next unlock encrypts them; there is nothing to do. Your username, the server's address and the number of vaults can still be seen.
+- **If that part of the file is damaged,** SecretSpace says so and asks, instead of opening as if you had checked no contacts.
+
+**You cannot simply go back to an older version.** 5.3.6 and older do not open an account that 5.3.7 has opened: they say it was made by a newer SecretSpace. If you want to be able to go back, copy the account folder before you update (*Settings → Backup and export*). The account on your server and your other devices are not affected.
+
+Old backups of the account folder still show the names. Keep them private, or delete the ones you do not need.
+
+*Works with:* Server 5.0 and 5.1, and every 5.x app. No change to the vault format or the sync.
+
 ## [5.3.6](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v5.3.6) - 2026-12-23
 
 ### New in 5.3.6: update news as a Windows notification

@@ -16,3 +16,6 @@ The source code: https://github.com/usermaneGermane/SecretSpace-Client-Windows
 
 The Manrope font is under the SIL Open Font License 1.1, whose text
 (Manrope-OFL.txt) is installed with the program.
+
+The Public Suffix List (public_suffix_list.dat, https://publicsuffix.org)
+is under the Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/

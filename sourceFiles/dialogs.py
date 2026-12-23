@@ -275,6 +275,45 @@ def _phrase_check_dialog(app, new, password):
     boxes[CHECK_WORDS[0]].focus()
 
 
+def ask_forget_sealed(app, username) -> bool:
+    """
+    The sealed part of account.json did not open (accounts.SealedInfoDamaged):
+    say so, and what going on without it means. True only when the user
+    chose that; closing the window changes nothing.
+    """
+    top = app._modal("Account file damaged", 540, 500)
+    shell = dialog_shell(
+        top, "Part of this account's file is damaged",
+        f"The file of “{username}” on this PC has a sealed part: the vault "
+        "names, your contacts and the fingerprints you compared. It does not "
+        "open. The file is damaged, or something other than SecretSpace "
+        "changed it.")
+    wrap = shell.body
+    note(wrap, "Your password was right, and your entries are not in that "
+         "part. If you have a backup of this account's folder, press Cancel "
+         "and put its account.json back.", shell.text_width, pady=(0, SP.m))
+    note(wrap, "If you open the account without it:\n"
+         "•  your contacts are forgotten. Compare their fingerprints again "
+         "before you share with them;\n"
+         "•  vaults on your server come back when you sync. A vault that is "
+         "only on this PC cannot be opened;\n"
+         "•  sync at unlock, browser autofill and AI agents are off until "
+         "you turn them on again.", shell.text_width, pady=(0, SP.m))
+    out = {"go": False}
+
+    def go():
+        out["go"] = True
+        top.destroy()
+
+    app._ghost_button(shell.buttons, "Open without it", go,
+                      width=160).pack(side="left")
+    app._accent_button(shell.buttons, "Cancel", top.destroy,
+                       width=120).pack(side="right")
+    top.bind("<Escape>", lambda e: top.destroy())
+    app.root.wait_window(top)
+    return out["go"]
+
+
 def ask_secret_key(app, username):
     """
     The Secret Key, for a PC that has not opened this account before. The

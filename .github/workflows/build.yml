@@ -84,6 +84,7 @@ jobs:
             '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', '/TASKS="clipath"'
           foreach ($f in 'SecretSpace.exe', 'installed', 'LICENSE.txt',
                          'SecretSpace-logo.png', 'Manrope-Regular.ttf',
+                         'public_suffix_list.dat',
                          'cli\secretspace-cli.exe') {
             if (-not (Test-Path "$app\$f")) { throw "not installed: $f" }
           }

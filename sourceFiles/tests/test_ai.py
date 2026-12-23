@@ -292,6 +292,20 @@ def app(acc, vaults, monkeypatch):
             app.root_later.start()
         return decided
     monkeypatch.setattr(ai_ui, "request_window", window)
+
+    # The window about a list: what the user picks there, or the box as it is.
+    app.lists, app.list_answers = [], []
+
+    def list_window(app_, wanted, counts, names, decided):
+        app.lists.append((wanted, counts, names))
+        answer = app.list_answers.pop(0) if app.list_answers else \
+            ai_ui.NAMES if names else ai_ui.EVERYTHING
+        if callable(answer):
+            answer(decided)
+        else:
+            threading.Timer(0.1, decided, (answer,)).start()
+        return decided
+    monkeypatch.setattr(ai_ui, "list_window", list_window)
     app.ai_guard = ai_ui.Guard(app)
     app.ai_guard.refresh()
     yield app
@@ -306,7 +320,8 @@ def last(acc):
 def test_the_user_decides_every_time(app, acc, vaults):
     app.answers = [True, False, True]
     request = use(vaults, client="agent")
-    assert ai_access.ask("alice", request) == {"values": {"TOKEN": SECRET}}
+    assert ai_access.ask("alice", request) == {
+        "values": {"TOKEN": SECRET}, "names_only": False}
     assert last(acc)[1] == "allowed" and "prog arg" in last(acc)[0]
     with pytest.raises(Refused, match="did not allow"):
         ai_access.ask("alice", request)
@@ -316,10 +331,118 @@ def test_the_user_decides_every_time(app, acc, vaults):
     assert SECRET not in json.dumps(ai_access.read_log(acc), ensure_ascii=False)
 
 
-def test_list_is_not_asked_about_but_noted(app, acc):
+def test_every_list_is_asked_about_and_noted(app, acc):
+    app.list_answers = [ai_ui.EVERYTHING, None, False, True, "junk"]
+    question = {"ask": "list", "client": "agent"}
+    assert ai_access.ask("alice", question)["entries"] == [
+        dict(ai_access.describe(acc, app.vaults)[0], username="bot",
+             url="https://github.com")]
+    assert last(acc) == ("listed 1 entry: names, usernames, addresses",
+                         "allowed")
+    for _ in range(4):                              # anything else is a no
+        with pytest.raises(Refused, match="did not allow"):
+            ai_access.ask("alice", question)
+        assert last(acc) == ("list the entries", "refused")
+    assert len(app.lists) == 5 and not app.windows
+    assert app.lists[0] == ({"search": "", "client": "agent"},
+                            {False: 1, True: 1}, False)
+    assert not ai_access.names_only(acc)            # still the default
+
+
+def test_names_only_is_sent_and_remembered(app, acc):
+    app.list_answers = [ai_ui.NAMES]
+    found = ai_access.ask("alice", {"ask": "list"})["entries"]
+    assert [sorted(e) for e in found] == [["fields", "id", "name", "vault"]]
+    assert "bot" not in json.dumps(found) and "github.com" not in \
+        json.dumps(found)
+    assert last(acc) == ("listed 1 entry: names only", "allowed")
+    assert ai_access.names_only(accounts.unlock("alice", PW))
+    ai_access.ask("alice", {"ask": "list"})
+    assert app.lists[1][2] is True                  # ticked the next time
+    app.list_answers = [None]
+    with pytest.raises(Refused):
+        ai_access.ask("alice", {"ask": "list"})
+    assert ai_access.names_only(acc)                # a no changes nothing
+    app.list_answers = [ai_ui.EVERYTHING]
+    assert ai_access.ask("alice", {"ask": "list"})["entries"][0][
+        "username"] == "bot"
+    assert not ai_access.names_only(accounts.unlock("alice", PW))
+
+
+def test_a_search_with_names_only_finds_nothing_else_out(app, acc, vaults):
+    data = vaults[ai_access.allowed_vaults(acc)[0]]
+    vault.add_account(data, "Botany", "u", "p")
+
+    def names(found):
+        return [e["name"] for e in found]
+    # "bot": one entry's name, the other's username.
+    assert names(ai_access.describe(acc, vaults, search="BOT")) == \
+        ["GitHub", "Botany"]
+    assert names(ai_access.describe(acc, vaults, True, "BOT")) == ["Botany"]
+    assert ai_access.describe(acc, vaults, True, "github.com") == []
+    app.list_answers = [ai_ui.NAMES]
+    assert names(ai_access.ask("alice", {"ask": "list", "search": "bot"})[
+        "entries"]) == ["Botany"]
+    assert app.lists[0][1] == {False: 2, True: 1}   # each choice's own count
+
+
+def test_what_comes_while_the_list_is_asked_about_is_not_sent(app, acc,
+                                                              vaults):
+    marked = ai_access.allowed_vaults(acc)[0]
+
+    def added(decided):
+        vault.add_account(vaults[marked], "Newer", "n", "p")
+        threading.Timer(0.1, decided, (ai_ui.EVERYTHING,)).start()
+
+    def unmarked(decided):
+        ai_access.allow_vault(acc, marked, False)
+        threading.Timer(0.1, decided, (ai_ui.EVERYTHING,)).start()
+    app.list_answers = [added, unmarked]
     assert [e["name"] for e in ai_access.ask(
         "alice", {"ask": "list"})["entries"]] == ["GitHub"]
-    assert not app.windows and "listed 1" in last(acc)[0]
+    assert ai_access.ask("alice", {"ask": "list"})["entries"] == []
+
+
+def test_a_choice_that_cannot_be_kept_still_counts(app, acc, monkeypatch):
+    def full(*a):
+        raise OSError("disk full")
+    monkeypatch.setattr(ai_access, "set_names_only", full)
+    app.list_answers = [ai_ui.NAMES]
+    assert "username" not in ai_access.ask("alice", {"ask": "list"})[
+        "entries"][0]
+    assert app.toasts and "Names only" in app.toasts[0]
+
+
+@pytest.mark.parametrize("search", [5, ["x"],
+                                    "x" * (ai_access.SEARCH_CHARS + 1)])
+def test_a_bad_search_is_refused_unasked(app, search):
+    with pytest.raises(Refused, match="search"):
+        ai_access.ask("alice", {"ask": "list", "search": search})
+    assert not app.lists
+
+
+def test_a_lock_ends_a_list_too(app):
+    held, said = [], []
+    app.list_answers = [held.append]
+
+    def ask():
+        try:
+            said.append(ai_access.ask("alice", {"ask": "list"}))
+        except Refused as e:
+            said.append(str(e))
+    t = threading.Thread(target=ask)
+    t.start()
+    for _ in range(100):
+        if held:
+            break
+        time.sleep(0.05)
+    with pytest.raises(Refused, match="another request"):     # one at a time
+        ai_access.ask("alice", {"ask": "list"})
+    app.account = None
+    app.ai_guard.close()
+    held[0](ai_ui.EVERYTHING)
+    t.join(10)
+    assert said and isinstance(said[0], str)
 
 
 def test_what_cannot_be_given_is_not_asked_about(app, vaults):
@@ -392,7 +515,7 @@ def test_another_account_is_not_answered_for(app, vaults):
     for request in (use(vaults), {"ask": "list"}):
         with pytest.raises(Refused, match="locked"):
             ai_access.ask("alice", request)
-    assert not app.windows
+    assert not app.windows and not app.lists
 
 
 def test_turning_it_off_closes_the_door(app, acc):
@@ -464,6 +587,23 @@ def test_run_with_secrets(app, vaults, tmp_path):
         ("Robot", "why", str(tmp_path))
 
 
+def test_names_only_keeps_usernames_and_addresses_out_of_the_output(
+        app, acc, vaults, tmp_path):
+    vault.update_entry(vaults[ai_access.allowed_vaults(acc)[0]]["accounts"][0],
+                       username="robot-user")
+    env = {"TOKEN": {"entry": eid(vaults, "GitHub"), "field": "url"},
+           "USERNAME_": {"entry": eid(vaults, "GitHub"), "field": "username"}}
+    call_it = lambda: text_of(call(mcp_server.Server(), "run_with_secrets", {
+        "command": [sys.executable, "-X", "utf8", "-c", PRINT], "env": env,
+        "cwd": str(tmp_path)}))[0]
+    app.answers = [True, True]
+    text = call_it()
+    assert "T=https://github.com" in text and "robot-user" in text
+    ai_access.set_names_only(acc, True)
+    text = call_it()
+    assert "T=[hidden]" in text and "robot-user" not in text
+
+
 def test_nothing_runs_when_refused(app, vaults, tmp_path):
     app.answers = [False]
     text, wrong = text_of(call(mcp_server.Server(), "run_with_secrets", {
@@ -504,6 +644,17 @@ def test_list_entries_tool(app):
         "name"] == "GitHub"
     assert json.loads(text_of(call(server, "list_entries",
                                    {"search": "zzz"}))[0]) == []
+    assert app.lists[1][0]["search"] == "zzz"       # the app searched
+    assert app.lists[1][1] == {False: 0, True: 0}
+    app.list_answers = [ai_ui.NAMES]
+    assert "username" not in json.loads(text_of(call(
+        server, "list_entries", {"search": "hub"}))[0])[0]
+    app.list_answers = [None]
+    text, wrong = text_of(call(server, "list_entries", {}))
+    assert wrong and "did not allow" in text
+    for bad in (5, "x" * 201):
+        assert call(server, "list_entries", {"search": bad})["error"][
+            "code"] == -32602
 
 
 def test_a_locked_app(acc):
@@ -741,6 +892,13 @@ def ask(tk_root):
         end = ai_ui.request_window(app, wanted, found, said.append)
         made.append(app)
         return app.tops[0], said, end
+
+    def open_list(wanted, counts, names):
+        app, said = Stub(), []
+        end = ai_ui.list_window(app, wanted, counts, names, said.append)
+        made.append(app)
+        return app.tops[0], said, end
+    open_.list = open_list
     yield open_
     for app in made:
         for top in app.tops:
@@ -882,3 +1040,102 @@ def test_closing_or_refusing_is_a_no_and_counts_once(ask, how):
      "end": lambda: end(False)}[how]()
     end(True)                                  # too late: it was decided
     assert said == [False] and not top.winfo_exists()
+
+
+# --- the window about a list (5.3.7) -------------------------------------------
+def _box(top):
+    return next(w for w in _all(top) if isinstance(w, ai_ui.ctk.CTkCheckBox))
+
+
+def _ready(top):
+    """The moment is over: Allow can be pressed."""
+    for ms, work in list(top.timers):
+        if ms == ai_ui.WAIT_MS:
+            work()
+
+
+LIST = {"client": "claude-code", "search": ""}
+
+
+def test_the_words_are_what_describe_gives(acc, vaults):
+    """The window names every field that is sent, and no other."""
+    words = {"name": "name", "username": "username", "url": "web address",
+             "vault": "vault", "id": " id", "fields": "which fields"}
+    for names in (False, True):
+        sent = ai_ui.list_sent(1, names)
+        given = ai_access.describe(acc, vaults, names)[0]
+        assert set(given) <= set(words)
+        for key, word in words.items():
+            said = word in (sent.replace("username", "") if key == "name"
+                            else sent)
+            assert said == (key in given), (names, key)
+
+
+def test_the_list_window_says_what_for_how_many(ask):
+    top, said, _ = ask.list(LIST, {False: 57, True: 57}, False)
+    texts = _texts(top)
+    assert "claude-code" in texts
+    assert " asks for the list of your entries." in texts
+    full = ("Sent for 57 entries: name, username, web address, the vault it "
+            "is in, an id, and which fields are filled in.")
+    assert full in texts
+    assert "Not sent: passwords, notes and 2FA secrets." in texts
+    for text in (ai_ui.LIST_ONCE, ai_ui.LIST_WARNING, ai_ui.NAMES_ONLY_HINT,
+                 "Refused in", "60 s"):
+        assert text in texts, text
+    box = _box(top)
+    assert box.cget("text") == "Names only" and not box.get()
+    box.toggle()
+    texts = _texts(top)
+    assert full not in texts
+    assert ("Sent for 57 entries: name, the vault it is in, an id, and which "
+            "fields are filled in.") in texts
+    assert ("Not sent: usernames, web addresses, passwords, notes and 2FA "
+            "secrets.") in texts
+    assert said == []
+
+
+def test_the_list_window_with_a_search(ask):
+    wanted = dict(LIST, search="git\n\u202ehub", client="evil\nname")
+    top, _, _ = ask.list(wanted, {False: 1, True: 0}, False)
+    text = "\n".join(_texts(top))
+    assert "with “git\\u000a\\u202ehub” in them" in text
+    assert "evil\\u000aname" in text and "\u202e" not in text
+    assert "Sent for 1 entry:" in text
+    _box(top).toggle()
+    assert "no entry's name fits" in "\n".join(_texts(top))
+    assert ai_ui.list_sent(0, False) == \
+        "Nothing is sent but that no entry fits."
+
+
+@pytest.mark.parametrize("ticked", [False, True])
+@pytest.mark.parametrize("toggled", [False, True])
+def test_allow_gives_what_the_box_says(ask, ticked, toggled):
+    top, said, end = ask.list(LIST, {False: 2, True: 2}, ticked)
+    allow = _button(top, "Allow once")
+    assert allow.cget("state") == "disabled"
+    if toggled:
+        _box(top).toggle()
+    allow.invoke()
+    assert said == []
+    _ready(top)
+    allow.invoke()
+    end(None)
+    assert said == [ai_ui.NAMES if ticked != toggled else ai_ui.EVERYTHING]
+    assert not top.winfo_exists()
+
+
+@pytest.mark.parametrize("how", ["close", "refuse", "end", "time"])
+def test_every_other_way_out_of_the_list_window_is_a_no(ask, how):
+    top, said, end = ask.list(LIST, {False: 2, True: 2}, True)
+    _ready(top)
+    if how == "time":
+        for _ in range(ai_access.DECIDE_SECONDS):
+            ticks = [w for ms, w in top.timers if ms == 1000]
+            top.timers.clear()
+            ticks[0]()
+    else:
+        {"close": lambda: top.closer(), "end": lambda: end(None),
+         "refuse": lambda: _button(top, "Refuse").invoke()}[how]()
+    end(ai_ui.EVERYTHING)
+    assert said == [None] and not top.winfo_exists()
