@@ -140,6 +140,16 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.3.6: update news as a Windows notification
+
+With *Settings → About → Check when SecretSpace starts* on, news of a
+newer version is now a Windows notification: bottom right, above the
+clock, and kept in the notification centre. Clicking it opens the
+version's download page in the browser; nothing is downloaded or
+installed. Where Windows can't show it (a copy that was not installed
+with the installer), the window's small message says it, as before.
+*Settings → About → Check now* is unchanged.
+
 ## New in 5.3.5: entries without a password
 
 An entry can now be saved without a password: only its name is

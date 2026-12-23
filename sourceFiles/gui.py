@@ -44,6 +44,7 @@ import recovery_ui
 import totp
 import update_check
 import weblink
+import win_notify
 from theme import (T, SP, R, F, BG, CARD, CARD_HOVER, SELECTED, INPUT_BG,
                    BORDER, TEXT, MUTED, GREEN, GREEN_HOVER, DANGER,
                    ON_ACCENT, WARN, MONO, CARD_LINE, apply_appearance,
@@ -2291,6 +2292,10 @@ if __name__ == "__main__":
     # First of all, before anything is read: an installed copy's data folder
     # from before the rename gets its current name.
     home = vault.settle_home()
+    # Before the first window: the installed app takes its Start menu
+    # shortcut's app id, so its taskbar button and its new-version
+    # notification belong to that shortcut (SEC-46).
+    win_notify.use_app_id()
     apply_appearance(appconfig.appearance())
     root = ctk.CTk()
     app = PasswordManagerGUI(root)

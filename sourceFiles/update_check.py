@@ -7,7 +7,9 @@ SecretSpace starts. A check is one HTTPS request to
 api.github.com for this app's newest release; it sends nothing about the
 user or their vaults (GitHub sees the PC's address, as any web page would).
 Nothing is downloaded or installed: a newer version opens its download page
-in the browser, and installing stays the user's choice.
+in the browser, and installing stays the user's choice. At start, news
+of a newer version is a Windows notification in the installed app
+(win_notify, SEC-46), else the window's small toast.
 """
 
 import json
@@ -195,23 +197,49 @@ class CheckWindow:
 
 def check_now(app):
     """Settings -> About -> Check now: a small window that always says what
-    it found (SEC-42). check_at_start stays a quiet toast."""
+    it found (SEC-42). check_at_start stays quiet: a Windows
+    notification or a toast, only when there is news (SEC-46)."""
     return CheckWindow(app)
 
 
-def check_at_start(app):
-    """The switch is on: check quietly; say something only if there is news."""
+def news_text(release):
+    """The new-version notification's title and text (SEC-46)."""
+    return (f"SecretSpace {release.version} is out",
+            f"You have {__version__}. Click to open the download page.")
+
+
+def check_at_start(app, notifier=None):
+    """
+    The switch is on: check quietly; say something only if there is news.
+
+    News is a Windows notification in the installed app (SEC-46): bottom
+    right, and a click opens the release's download page. It is shown in
+    the background, after the check. Where that cannot work, or Windows
+    did not take it, the window's own small toast says it instead.
+    ``notifier`` (win_notify) is the tests' to replace.
+    """
     import appconfig
     if not appconfig.check_updates():
         return
     from sync_ui import _in_background
+    if notifier is None:
+        import win_notify as notifier
 
-    def done(release):
-        if is_newer(release.version):
+    def work():
+        release = latest()
+        shown = False
+        if is_newer(release.version) and notifier.available():
+            title, body = news_text(release)
+            shown = notifier.notify(title, body, release.page)
+        return release, shown
+
+    def done(result):
+        release, shown = result
+        if is_newer(release.version) and not shown:
             app.toast(f"SecretSpace {release.version} is out — "
                       "Settings → Updates")
 
-    _in_background(app, latest, done, lambda error: None)
+    _in_background(app, work, done, lambda error: None)
 
 
 #: The new-version box's buttons (SEC-43).

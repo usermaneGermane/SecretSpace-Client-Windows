@@ -106,3 +106,90 @@ def test_at_start_does_nothing_when_off(tmp_path, monkeypatch):
     monkeypatch.setattr(update_check, "latest", lambda *a, **k: called.append(1))
     update_check.check_at_start(app=None)          # would fail on app if it ran
     assert called == []
+
+
+# ---------------------------------------------------------------------------
+# News at start: a Windows notification, else the window's toast (SEC-46)
+# ---------------------------------------------------------------------------
+PAGE = ("https://github.com/usermaneGermane/SecretSpace-Client-Windows/"
+        "releases/tag/v9.1.0")
+
+
+class FakeNotifier:
+    def __init__(self, available=True, shows=True):
+        self._available, self._shows, self.shown = available, shows, []
+
+    def available(self):
+        return self._available
+
+    def notify(self, title, body, url):
+        self.shown.append((title, body, url))
+        return self._shows
+
+
+class FakeApp:
+    def __init__(self):
+        self.toasts = []
+
+    def toast(self, message, kind="info"):
+        self.toasts.append(message)
+
+
+@pytest.fixture
+def at_start(tmp_path, monkeypatch):
+    """The switch on, GitHub answering ``version``, the background run
+    right away; returns a function that runs check_at_start."""
+    import sync_ui
+    monkeypatch.setattr(appconfig, "config_file", lambda: str(tmp_path / "c.json"))
+    appconfig.save_config(check_updates=True)
+    monkeypatch.setattr(sync_ui, "_in_background",
+                        lambda app, work, done, on_error: done(work()))
+
+    def start(notifier, version="9.1.0"):
+        monkeypatch.setattr(update_check, "latest",
+                            lambda *a, **k: update_check.Release(version, PAGE))
+        app = FakeApp()
+        update_check.check_at_start(app, notifier=notifier)
+        return app
+    return start
+
+
+def test_news_is_a_windows_notification_when_it_can_be(at_start):
+    notifier = FakeNotifier()
+    app = at_start(notifier)
+    assert notifier.shown == [(
+        "SecretSpace 9.1.0 is out",
+        f"You have {update_check.__version__}. Click to open the download page.",
+        PAGE)]
+    assert app.toasts == []                       # not said twice
+
+
+def test_the_toast_when_windows_did_not_take_it(at_start):
+    notifier = FakeNotifier(shows=False)
+    app = at_start(notifier)
+    assert len(notifier.shown) == 1
+    assert app.toasts == ["SecretSpace 9.1.0 is out — Settings → Updates"]
+
+
+def test_the_toast_where_a_notification_cannot_work(at_start):
+    notifier = FakeNotifier(available=False)
+    app = at_start(notifier)
+    assert notifier.shown == []
+    assert app.toasts == ["SecretSpace 9.1.0 is out — Settings → Updates"]
+
+
+@pytest.mark.parametrize("version", [update_check.__version__, "0.0.1"])
+def test_nothing_when_there_is_no_news(at_start, version):
+    notifier = FakeNotifier()
+    app = at_start(notifier, version)
+    assert notifier.shown == [] and app.toasts == []
+
+
+def test_the_real_notifier_is_win_notify(at_start, monkeypatch):
+    import win_notify
+    seen = []
+    monkeypatch.setattr(win_notify, "available", lambda: True)
+    monkeypatch.setattr(win_notify, "notify",
+                        lambda *a: seen.append(a) or True)
+    app = at_start(None)
+    assert len(seen) == 1 and seen[0][2] == PAGE and app.toasts == []
