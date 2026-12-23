@@ -1076,10 +1076,27 @@ runs `builder\build.py`, the same script as above. The same run then:
 2. starts SecretSpace and checks it is still running 15 seconds later;
 3. uninstalls it.
 
-A tag `v<version>` makes a draft release with the installer and
-`SHA256SUMS.txt`, which is published once its notes are written. Every
-pull request builds and checks the installer the same way and keeps it as
-a workflow artifact.
+Every pull request and every push to `main` builds and checks the installer
+the same way and keeps it as a workflow artifact; nothing is released.
+
+A release is made by GitHub too, from a tag:
+
+1. In the pull request, bump `sourceFiles/version.py` and write the
+   release's text in `release-notes/<version>.md` (see
+   [`release-notes/README.md`](release-notes/README.md)).
+2. Merge it.
+3. Push the tag `v<version>` on that commit of `main`
+   (`git tag v5.3.6 origin/main && git push origin v5.3.6`).
+
+The tag's run checks that the tag is `version.py`'s version, that the notes
+exist, that the commit is on `main` and that its tests on `main` passed
+(it waits up to 40 minutes for them), and that the installer and
+`SecretSpace.exe` carry the version. It makes a draft release with the
+installer and `SHA256SUMS.txt`, downloads them again and checks them, and
+only then publishes it with the notes as **Latest** (a pre-release version,
+`3.0.0-alpha.1`, is published as a pre-release instead). If any check
+fails, the release stays a draft. A published release is never changed:
+running the workflow again on its tag fails and leaves it as it is.
 
 ### Which files the build needs
 
