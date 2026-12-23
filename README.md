@@ -1,5 +1,53 @@
 # SecretSpace for Windows
 
+[![Latest release](https://img.shields.io/github/v/release/usermaneGermane/SecretSpace-Client-Windows?label=release)](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/latest)
+[![Licence](https://img.shields.io/github/license/usermaneGermane/SecretSpace-Client-Windows?label=licence)](LICENSE)
+[![tests](https://img.shields.io/github/actions/workflow/status/usermaneGermane/SecretSpace-Client-Windows/tests.yml?branch=main&label=tests)](https://github.com/usermaneGermane/SecretSpace-Client-Windows/actions/workflows/tests.yml)
+[![build](https://img.shields.io/github/actions/workflow/status/usermaneGermane/SecretSpace-Client-Windows/build.yml?branch=main&label=build)](https://github.com/usermaneGermane/SecretSpace-Client-Windows/actions/workflows/build.yml)
+![Platform: Windows 10 | 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue)
+
+**SecretSpace is an open-source password manager, and this is its app for
+Windows.** Your vaults are encrypted on your own PC and it works offline,
+with no online account; if you want your devices in step, or a vault shared
+with other people, it syncs through a SecretSpace server you run yourself.
+Vault keys are protected with post-quantum encryption, and the same account
+opens on Windows, Linux, Android and iPhone.
+
+| | |
+|---|---|
+| ![The main window, dark, with made-up test data](docs/screenshots/main-dark.png) | ![Browser autofill on a demo page: the SecretSpace list in a login field](docs/images/browser-autofill.png) |
+
+**Install:** download `SecretSpace-Client-Installer.exe` from the
+[latest release](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/latest) and run it.
+Windows 10 or 11 (64-bit), no admin rights needed. More in [Running it](#running-it).
+
+| SecretSpace app | Repository | How you get it |
+|---|---|---|
+| **Windows** | **SecretSpace-Client-Windows** (this one) | installer from Releases |
+| Linux | [SecretSpace-Client-Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux) | apt, or a .deb from Releases |
+| Android | [SecretSpace-Android](https://github.com/usermaneGermane/SecretSpace-Android) | APK from Releases |
+| iPhone | [SecretSpace-iOS](https://github.com/usermaneGermane/SecretSpace-iOS) | work in progress: build it yourself |
+| Browser extension (Chrome, Edge, Brave, Firefox) | [SecretSpace-Browser](https://github.com/usermaneGermane/SecretSpace-Browser) | fills from the Windows or Linux app |
+| Sync server for Windows | [SecretSpace-Server-Windows](https://github.com/usermaneGermane/SecretSpace-Server-Windows) | installer from Releases (optional) |
+| Sync server for Linux | [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) | apt, or a .deb from Releases (optional) |
+
+## SecretSpace and other password managers
+
+A rough guide to a few facts side by side (December 2026). They
+change, so check each project's own website before you choose.
+
+| | SecretSpace | Bitwarden | KeePassXC | 1Password |
+|---|---|---|---|---|
+| Open source | yes (GPL-3.0) | yes (GPL-3.0 and AGPL-3.0; some parts under its own licence) | yes (GPL) | no |
+| Sync between devices | optional, through a server you run yourself | Bitwarden's cloud, or a server you host yourself | no server: you sync the database file yourself | 1Password's cloud |
+| Online account needed | no: the account lives on your device | yes | no | yes |
+| Platforms | Windows, Linux, Android, iPhone (in progress), browser extension | Windows, macOS, Linux, Android, iOS, browser extensions, web | Windows, macOS, Linux, browser extension; phones through other KeePass apps | Windows, macOS, Linux, Android, iOS, browser extensions, web |
+| Price | free | free plan and paid plans | free | paid subscription |
+
+**Help and contributing:** [questions and ideas (Discussions)](https://github.com/usermaneGermane/SecretSpace-Client-Windows/discussions) · [reporting a security problem](SECURITY.md) · [contributing](CONTRIBUTING.md) · [what changed in each version](CHANGELOG.md).
+
+## In more detail
+
 A desktop password manager for Windows that you run entirely yourself. Your
 passwords are in encrypted vaults on your own PC (AES-256-GCM; the key comes
 from your master password and a Secret Key, through Argon2id). There is no
@@ -28,15 +76,6 @@ user, last release
 [2.13.0](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v2.13.0) —
 is finished; its README is on the branch
 [`release-2.x`](https://github.com/usermaneGermane/SecretSpace-Client-Windows/tree/release-2.x).
-
-**Formerly PassMan.** The project was renamed to SecretSpace in November
-2026, because another password manager already uses the name PassMan. The
-names you see changed then; SecretSpace 3 still carried the old name where
-nobody looks — in the labels its keys are made with, in the markers at the
-start of its files, in the name of its data folder. **Since 4.0.0 nothing
-the app makes carries the old name.** That is why 4.0.0 has a new file
-format and converts an account from SecretSpace 3; the cryptography itself
-is unchanged.
 
 SecretSpace lives in four repositories:
 
@@ -1714,6 +1753,17 @@ copy was cleared. Its screenshots are kept as the run's `screenshots-windows`
 artifact (CI passes `--screenshots`; without it no screen is grabbed).
 `python tools/smoke_gui.py OUT_DIR --no-clipboard` does the same on a PC
 without touching its clipboard or taking screenshots.
+
+## Formerly PassMan
+
+**Formerly PassMan.** The project was renamed to SecretSpace in November
+2026, because another password manager already uses the name PassMan. The
+names you see changed then; SecretSpace 3 still carried the old name where
+nobody looks — in the labels its keys are made with, in the markers at the
+start of its files, in the name of its data folder. **Since 4.0.0 nothing
+the app makes carries the old name.** That is why 4.0.0 has a new file
+format and converts an account from SecretSpace 3; the cryptography itself
+is unchanged.
 
 ## License
 
