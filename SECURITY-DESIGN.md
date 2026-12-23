@@ -3,7 +3,7 @@
 This document is for people who want to judge SecretSpace's security: users
 who care, reviewers, and anyone thinking of reporting a problem. It describes
 the code as it is on the `main` branch of each repository in December 2026:
-Windows and Linux apps 5.3.7, servers 5.1.8, Android and iPhone apps
+Windows app 5.3.8, Linux app 5.3.7, servers 5.1.8, Android and iPhone apps
 5.1.6, browser extension 5.2.1. If the code and this document disagree, the
 code is right and this document has a bug. Please report it.
 
@@ -148,7 +148,7 @@ for the Secret Key from the Emergency Kit.
 
 `account.json` (`SecretSpace-Client-Windows/sourceFiles/accounts.py`) is
 needed before the account is open, so a part of it is readable. Since 5.3.7
-(file format 3) everything else is one AES-256-GCM blob. Its key is
+(Windows 5.3.8, file format 3) everything else is one AES-256-GCM blob. Its key is
 HKDF-SHA256 of the personal vault key with a label of its own, and its
 associated data is a marker and the username (`seal_account_info`).
 
