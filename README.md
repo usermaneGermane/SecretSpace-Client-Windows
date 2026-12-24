@@ -1541,7 +1541,9 @@ Nobody — including whoever wrote this app — can open your account for you,
 and there is no backdoor. What opens it without the master password is the
 **12-word recovery phrase** you wrote down when you made the account:
 *Forgot your master password?* on the login screen. If you have lost the
-master password **and** the phrase, the passwords are gone.
+master password **and** the phrase, the passwords are gone. That is also so
+with a company's server: its admin cannot give you your account or your
+vaults back (recovery with an admin's approval is not built).
 
 A new PC also needs the **Secret Key** from your Emergency Kit (or the
 recovery phrase, which then makes a new one). Keep the kit and the phrase
@@ -1639,9 +1641,9 @@ Worth knowing about, in the interest of not overselling this:
 - **Card details, custom fields and attachments** in an export are not
   imported; SecretSpace warns when it sees them.
 - **The unlock delay is a speed bump, not a boundary.** It slows guessing at
-  the login screen and survives a restart, but anyone who can copy the vault
-  file can attack it offline with no limit at all. Deleting `config.json`
-  clears a penalty.
+  the login screen and survives a restart, but it does nothing for a copy of
+  the account folder. What protects a copy is the Secret Key, which Windows
+  ties to your Windows user. Deleting `config.json` clears a penalty.
 - **Archived entries still hold live passwords.** If you retire a login
   because the password leaked, archiving is not enough — use *Delete
   permanently* in the archive view.
@@ -1651,8 +1653,9 @@ Worth knowing about, in the interest of not overselling this:
   — it reaches your other PCs too. *Delete permanently* removes an entry's
   history with it.
 - **The server's token is the sign-up code.** Anyone holding it can make an
-  account on your server (and, for 2.x vaults kept there, read and
-  overwrite those blobs). It does not open anyone's SecretSpace account.
+  account on your server, until its admin sets another code. It does not open
+  anyone's SecretSpace account. (On a server older than 5.1.9 it can also
+  read and overwrite 2.x vaults kept there.)
 - **The sync server is not a backup.** It holds one copy of a file your PCs
   also hold, and it will happily store a vault you damaged. It does keep the
   last 20 revisions, which is a safety net, not a backup strategy.
@@ -1682,7 +1685,7 @@ of the version shown **or newer**, for Windows or Linux alike.
 | 4.3 | – | 2.1.0 | no Linux release |
 | 4.0 – 4.2 | 2.0 – 2.2 | 2.1.0 | the current account format |
 | 3.x | 1.x | 2.0.0 | the format before it; newer servers keep serving it |
-| 2.x | 0.x | any | one vault file per user; finished |
+| 2.x | 0.x | up to 5.1.8 | one vault file per user; finished. Server 5.1.9 and newer no longer syncs it |
 
 Before 5.0 the Android app had its own numbers too. It uses the same
 accounts as the Windows and Linux apps, side by side with them:

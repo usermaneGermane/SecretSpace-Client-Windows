@@ -1,15 +1,20 @@
 """
-Rate limiting for master-password attempts at the unlock screen.
+Rate limiting for wrong master passwords, at the unlock screen and on the
+command line.
 
-What this does: makes repeated guessing through the UI slow, and survives the
-app being closed and reopened (the counters live in config.json).
+What this does: makes repeated guessing through SecretSpace slow, and survives
+it being closed and reopened (the counters, one per account name, live in
+config.json).
 
-What this does NOT do, and cannot: protect the vault file itself. Anyone who
-can copy ``<user>.vault.enc`` can attack it offline with no rate limit at all
-— that is what the KDF cost in crypto_utils is for. Deleting config.json or
-moving the system clock backwards also clears a penalty. Treat this as a
-speed bump against someone sitting at the keyboard, not as a security
-boundary.
+What this does NOT do, and cannot: protect the account's files. Whoever can
+copy the account folder can work on the copy with no rate limit at all. What
+stands against that is the cryptography: the keyset opens only with the
+master password AND the Secret Key (account_crypto), and the stored Secret
+Key is locked to this device as well (secret_store). Where it cannot be --
+Linux without a login keyring -- the copy is as strong as the master password
+and Argon2id. Deleting config.json or moving the system clock forwards also
+ends a penalty. Treat this as a speed bump against someone sitting at the
+keyboard, not as a security boundary.
 """
 
 import time

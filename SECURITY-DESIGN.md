@@ -3,8 +3,8 @@
 This document is for people who want to judge SecretSpace's security: users
 who care, reviewers, and anyone thinking of reporting a problem. It describes
 the code as it is on the `main` branch of each repository in December 2026:
-Windows app 5.3.8, Linux app 5.3.7, servers 5.1.8, Android and iPhone apps
-5.1.6, browser extension 5.2.1. If the code and this document disagree, the
+Windows app 5.3.8, Linux app 5.3.7, servers 5.1.9, Android and iPhone apps
+5.1.8, browser extension 5.2.1. If the code and this document disagree, the
 code is right and this document has a bug. Please report it.
 
 File paths are given as `<repository>/<path>`. All repositories are public at
@@ -147,10 +147,11 @@ for the Secret Key from the Emergency Kit.
 ### What an account folder shows
 
 `account.json` (`SecretSpace-Client-Windows/sourceFiles/accounts.py`) is
-needed before the account is open, so a part of it is readable. Since 5.3.7
-(Windows 5.3.8, file format 3) everything else is one AES-256-GCM blob. Its key is
-HKDF-SHA256 of the personal vault key with a label of its own, and its
-associated data is a marker and the username (`seal_account_info`).
+needed before the account is open, so a part of it is readable. Since Linux
+5.3.7, Windows 5.3.8 and phones 5.1.8 (file format 3) everything else is one
+AES-256-GCM blob, the same in every app. Its key is HKDF-SHA256 of the
+personal vault key with a label of its own, and its associated data is a
+marker and the username (`seal_account_info`).
 
 | Readable | Why |
 |---|---|
@@ -166,22 +167,23 @@ whether you checked them, roles, sync state, and the settings for AI agents,
 the browser and Windows Hello. The list above is an allow list: a new field is
 sealed unless someone adds it there.
 
-- **Moving over**: the first unlock with 5.3.7 seals the file. The new content
-  is opened again and compared before it replaces the file, in one step, and
-  no readable copy is kept. If anything fails, the old file stays, the account
-  opens, and the next unlock or change tries again.
+- **Moving over**: the first unlock with such a version seals the file. The
+  new content is opened again and compared before it replaces the file, in one
+  step, and no readable copy is kept. If anything fails, the old file stays,
+  the account opens, and the next unlock or change tries again.
 - **Damage is said, not hidden**: a blob that is missing, changed or another
-  account's stops the unlock with a message. Going on without it is your
-  choice in a dialog that says what is lost: the contacts you checked, vaults
-  that are on no server, and the settings.
-- **Older versions** (5.3.6 and before) refuse the file as made by a newer
-  SecretSpace. They would otherwise have opened it as an account without
-  contacts.
+  account's stops the unlock with a message on the desktop. On a phone only
+  the Personal vault opens, and nothing syncs. Going on without the blob is
+  your choice in a dialog that says what is lost: the contacts you checked,
+  vaults that are on no server, and the settings.
+- **Older versions** (desktop 5.3.6, phones 5.1.7 and before) refuse the file
+  as made by a newer SecretSpace. They would otherwise have opened it as an
+  account without contacts.
 - **What it does not do**: someone who can *write* to the folder can put back
-  an older copy of the file, also a readable one from before 5.3.7, and the app
-  cannot tell. The number of vaults is visible from the vault files, the
-  rough amount of data from the blob's size. Backups made before 5.3.7 stay
-  readable.
+  an older copy of the file, also a readable one from an older version, and
+  the app cannot tell. The number of vaults is visible from the vault files,
+  the rough amount of data from the blob's size. Backups made by an older
+  version stay readable.
 
 ### Post-quantum protection
 
@@ -233,7 +235,10 @@ Since 5.0, post-quantum protection is always on.
   them are always native, so a leaked post-quantum key alone opens and forges
   nothing today. The app takes each of the two from `cryptography` where it
   has it, and says in Settings and in `secretspace-cli status` which code is
-  in use.
+  in use (since 5.3.7). This is an accepted risk: without the bundled code
+  there would be no post-quantum protection there. It ends by itself when the
+  system has `cryptography` 49 or newer. The Linux README says the same for
+  users ("Post-quantum on Ubuntu's cryptography").
 - **iPhone before iOS 26**: the personal vault works; other vaults are skipped
   at sync with a message, because they need ML-KEM.
 - **TLS**: the servers and the Python apps do not choose key-exchange groups.
@@ -326,7 +331,11 @@ entry was changed.
   server's token). Sign-up can be closed.
 - The server refuses apps older than 5.0.0.
 - The old SecretSpace 2.x route (`/vault/<name>`, one shared token for all)
-  still exists for 2.x apps. 5.x apps do not use it.
+  is gone since 5.1.9: it answers 410 to everyone, whatever token is sent. The
+  server's token is now only the sign-up code, until an admin sets another.
+- Vault files that 2.x apps stored are kept beside `_v2/` and are not served.
+  They are protected by their 2.x master password alone (PBKDF2, no Secret
+  Key). Whoever runs the server can delete them after they were imported.
 - A deleted vault or account is moved to `<store>/_v2/deleted/`, not erased.
   Whoever runs the server can restore it or empty that folder.
 
@@ -413,9 +422,11 @@ by design.
   share keeps working.
 - Treat the phrase like a passport: anyone who has it can take over the
   account.
-- There is no company recovery (admin approval) and no "forgot my password"
-  without the phrase. If you lose the master password and the phrase, the
-  personal vault is gone. Shared vaults can be shared with you again.
+- There is no company recovery: a server's admin cannot give a member back
+  their account or their access to a vault. It is planned, not built. There is
+  also no "forgot my password" without the phrase. If you lose the master
+  password and the phrase, the personal vault is gone. Shared vaults can be
+  shared with you again.
 
 ## 7. Trusting the server: certificates and HTTPS
 
@@ -510,10 +521,10 @@ web page -- content script -- extension background
   and which fields exist. **This does reach the AI tool**, and through it
   possibly the AI provider. Secrets are not included. The app asks **every
   time** in a window that names these fields and the number of entries (since
-  5.3.7; before, it answered without asking). *Names only* leaves out usernames
-  and web addresses. It is off until you tick it, and then remembered. A
-  search is done by the app, and with *Names only* it looks in the names only,
-  so it cannot be used to guess the rest.
+  Linux 5.3.7 and Windows 5.3.8; before, it answered without asking). *Names
+  only* leaves out usernames and web addresses. It is off until you tick it,
+  and then remembered. A search is done by the app, and with *Names only* it
+  looks in the names only, so it cannot be used to guess the rest.
 - `run_with_secrets` runs one command with chosen fields (password, username,
   address, notes, 2FA code) as environment variables. The app shows the command
   and what it would get in a window, **every time**. Allow can only be pressed
@@ -563,6 +574,11 @@ files.
   read nothing from the vault until you tap "Fill from SecretSpace" (or pick
   SecretSpace on iOS), unlock, and pick an entry. The iPhone extension always
   asks for the master password.
+- **Which site**: on a web page the phones match hosts by the same rule as the
+  browser extension (section 8) since 5.1.8: the entry's own host and its
+  subdomains, never across a name on the Public Suffix List, which is bundled.
+  In an app, entries are suggested by the app's name, which proves nothing
+  about the app: check the entry you pick.
 - **Screenshots**: Android blocks screenshots and the recent-apps preview of
   SecretSpace's screens (`FLAG_SECURE`).
 - **Clipboard**: a copied password is marked as sensitive (Android) or
@@ -638,8 +654,7 @@ Said plainly, so nobody is surprised:
   runs or breaks into the server (section 4).
 - **Subdomains**: an entry for `example.com` is offered on any subdomain of it.
   If others control subdomains of a site you use, and the Public Suffix List
-  does not know that, save the entry with the full host. The phone apps still
-  match in both directions (Android and iPhone 5.1.6).
+  does not know that, save the entry with the full host.
 - **The account folder** shows your username, your server's address and how many
   vaults you have, and an old copy of `account.json` can be put back
   (section 3).

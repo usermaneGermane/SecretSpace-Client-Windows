@@ -19,10 +19,11 @@ An account replaces the 2.x "one vault file per user". It is a folder::
                             personal one, and any further vaults the account
                             has (account.json "vaults")
 
-That is format 2. An account made by SecretSpace 3 is format 1: the same
-folder with files named after the project's old name and sealed with its
-old labels (legacy_names). It is opened once more the old way and written
-again in the current format -- ``convert`` -- and never used unconverted.
+That is format 2 (account.json alone says 3 since it has a sealed part). An
+account made by SecretSpace 3 is format 1: the same folder with files named
+after the project's old name and sealed with its old labels (legacy_names).
+It is opened once more the old way and written again in the current format
+-- ``convert`` -- and never used unconverted.
 
 ``<home>`` is the folder that holds the 2.x ``vault`` folder (beside the app
 for a lab copy, %APPDATA%\\SecretSpace when installed). 2.x vault files are only

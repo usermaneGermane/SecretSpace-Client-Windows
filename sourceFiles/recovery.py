@@ -19,7 +19,7 @@ Key is made and a new Emergency Kit shown. Either way the phrase alone is
 enough, as it must be for someone who lost both password and kit.
 
 An account on a server is changed there first (POST /v2/recovery, proving
-with a key derived from the keyset that the phrase really opened it): if
+with a secret from the keyset that the phrase really opened it): if
 the server cannot be reached, nothing changes anywhere, so this PC and the
 server never disagree about the password. Other devices then sign in again
 with the new password (and the new kit, if one was made).

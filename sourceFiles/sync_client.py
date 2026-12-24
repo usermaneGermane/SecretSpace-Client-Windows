@@ -8,10 +8,23 @@ another package the build has to find and another way for the exe to fail on
 a machine that cannot be debugged remotely. There is nothing here requests
 would do better.
 
-What crosses the network is the vault blob exactly as it sits on disk --
-AES-256-GCM ciphertext. The master password is never sent, and the key is
-never derived anywhere but locally, so a compromised server yields ciphertext
-and an offline attack on the master password, nothing more.
+Two things live here:
+
+- :class:`SyncClient`, the transport under every sync: one kept connection,
+  the server's own certificate, errors worded for the user. The accounts of
+  SecretSpace 3 and later go over it (account_sync.AccountServer, /v2/), and
+  use a few of the helpers here (base_matches, same_server);
+- the sync of SecretSpace 2.x: one vault file per user, settings inside the
+  vault, one token shared by everyone (/vault/<user>, :class:`SyncSession`).
+  The app opens accounts only, so nothing starts it any more, and a server
+  from 5.1.9 on answers it with 410.
+
+What crosses the network is encrypted before it leaves (AES-256-GCM); the
+master password, the Secret Key and the vault keys are never sent. For an
+account the server gets a Login Key made from the master password AND the
+128-bit Secret Key, so what a compromised server holds cannot be attacked by
+guessing the password. A 2.x vault had no Secret Key: a copy of one is open
+to an offline attack on its master password.
 """
 
 import io
@@ -32,7 +45,7 @@ import version
 from crypto_utils import encrypt, decrypt
 from sync import merge_vaults, resolve, merged_vault
 
-#: Sync settings live inside the vault, under this key. The vault is
+#: 2.x: sync settings live inside the vault, under this key. The vault is
 #: encrypted and the token is a credential, so config.json -- which is plain
 #: JSON next to the vault -- is the wrong home for it. Syncing only happens
 #: while the vault is unlocked anyway, so the lifetimes match.

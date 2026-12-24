@@ -11,9 +11,15 @@ The pieces, from what the user types to what opens a vault::
                                       +--HKDF--> AUK (Account Unlock Key)
     Secret Key (128 bits) ------------+   \\----> Login Key (for the server)
 
-    AUK            --AES-GCM--> keyset {X25519 private key, personal vault key}
-    X25519 key     --unwraps--> a shared vault's key
+    AUK            --AES-GCM--> keyset {X25519 private key, personal vault key,
+                                        Ed25519 seed, recovery proof}
+    personal vault key --HKDF--> ML-KEM-768 and ML-DSA-65 seeds
+    X25519 + ML-KEM keys --unwrap--> the key of each further vault
     vault key      --AES-GCM--> the vault's entries
+
+The four secrets of a keyset are random, each on its own. (In an account that
+began in SecretSpace 3 the last two were once derived from the X25519 key,
+and stay what they were: :func:`complete_keyset`.)
 
 Recovery (personal accounts): a 12-word BIP39 phrase carries 128 random bits;
 they make a Recovery Key that seals a second copy of the keyset.
@@ -21,7 +27,8 @@ they make a Recovery Key that seals a second copy of the keyset.
 Libraries: ``cryptography`` for AES-GCM, HKDF and X25519 (all present in the
 old 3.4 that Ubuntu 22.04 ships); Argon2id from ``cryptography`` >= 44 where it
 exists (Windows), else from argon2-cffi (Ubuntu's python3-argon2). Both give
-the same bytes for the same inputs -- the tests hold them to it.
+the same bytes for the same inputs -- the tests hold them to it. ML-KEM-768
+and ML-DSA-65 come from ``cryptography`` >= 49.
 
 Two formats. Format 2 is what this version writes. Format 1 is what
 SecretSpace 3 wrote, when the project was still called PassMan and that name
@@ -1037,11 +1044,11 @@ def seal_recovery(phrase: str, username: str, keyset: dict) -> str:
 def recovery_proof(keyset: dict) -> bytes:
     """
     What a device shows the server to prove it opened the account's keyset
-    (with the recovery phrase) before it may set a new password there. From
-    the keyset's private key, under its own label, so it reveals nothing
-    about that key; the server keeps only its hash. (A random secret in the
-    keyset; for an account from SecretSpace 3, the value that version
-    derived, so the server's check still holds after a conversion.)
+    (with the recovery phrase) before it may set a new password there: a
+    random secret of its own in the keyset, so it reveals nothing about the
+    other keys. The server keeps only its hash. (For an account from
+    SecretSpace 3 it is the value that version derived from the private key,
+    so the server's check still holds after a conversion.)
     """
     return _unb64(complete_keyset(keyset)["recovery_proof"], "recovery proof")
 

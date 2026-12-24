@@ -1,8 +1,8 @@
 """
 The vault file of SecretSpace 2.x: one file per user, under the master
 password alone. SecretSpace 3 and later keep vaults in accounts
-(account_crypto); this container is read to import a 2.x vault, and written
-for the encrypted backup that 2.x can restore.
+(account_crypto); the app only reads this container, to import a 2.x vault.
+Writing it is left for the 2.x code the app no longer starts, and its tests.
 
 Container format::
 
