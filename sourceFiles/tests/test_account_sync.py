@@ -233,14 +233,15 @@ def test_a_vault_changed_during_the_sync_is_not_overwritten(server, alice):
 
 
 def test_the_server_never_holds_anything_readable(server, alice):
-    alice.save_vault({"accounts": [entry("bank", "s3cret-entry-password")]})
+    alice.save_vault({"accounts": [entry("bank-entry-title", "s3cret-entry-password")]})
     sync_once(alice, alice.load_vault())
     everything = b""
     for folder, _, files in os.walk(server.store.root):
         for name in files:
             with open(os.path.join(folder, name), "rb") as f:
                 everything += f.read()
-    for secret in (b"s3cret-entry-password", b"bank", PW.encode(),
+    # The title has a "-", which random base64 cannot hold by chance.
+    for secret in (b"s3cret-entry-password", b"bank-entry-title", PW.encode(),
                    alice.kit.encode(), alice.kit.replace("-", "").encode()):
         assert secret not in everything
 

@@ -1,21 +1,25 @@
 """
-SecretSpace 3 accounts on a sync server (API v2) -- phase 2.
+Accounts on a sync server (API v2, SecretSpace 3 and later).
 
-What 2.x does with one shared token and a vault per username, an account
-does with its own login: the server keeps the account (its sealed keyset,
-recovery copy and public key) and its personal vault, and lets in only that
-account. Nothing secret leaves this device: the server gets the Login Key
-(derived from master password + Secret Key, and useless for opening
-anything) and blobs it cannot decrypt.
+Where 2.x had one shared token and a vault per username, an account has its
+own login: the server keeps the account (its sealed keyset, recovery copy and
+public keys) and its vaults, and lets into a vault only the accounts that are
+members of it. Nothing secret leaves this device in a form the server can
+read: it gets the Login Key (derived from master password + Secret Key, and
+useless for opening anything), the recovery proof (which it keeps as a hash)
+and blobs it cannot decrypt.
 
-Three things live here:
+What lives here:
 
 - :class:`AccountServer`, the HTTP calls, on sync_client's transport;
 - :class:`AccountSync`, one sync of one vault in two halves, with the same
   three-way merge, conflict choices and base rules as 2.x
   (sync.merge_vaults, sync_client.base_matches);
-- :func:`reconcile_vaults` (phase 3), which makes the account's list of
-  vaults the same here and on the server before they are synced;
+- :func:`reconcile_vaults`, which makes the account's list of vaults the
+  same here and on the server before they are synced;
+- whose key is this: :func:`check_key` takes a vault key from the server
+  only when it is signed, and says by whom it may be;
+- sharing: :func:`lookup_contact`, :func:`share_vault`, :func:`change_key`;
 - the account lifecycle around them: :func:`connect` (an account made here
   goes onto a server), :func:`sign_in` (a new device, or one catching up
   with a password changed elsewhere) and :func:`change_password`.

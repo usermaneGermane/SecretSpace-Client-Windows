@@ -12,9 +12,9 @@ here afterwards, so unlocking needs only the master password (as in
 * **Elsewhere -- under the master password**: Argon2id with its own salt,
   then AES-GCM. A stolen account folder is then as strong as the master
   password (and Argon2id), never weaker -- the Secret Key's extra 128 bits
-  protect what is on the *server*. The Linux keyring would do better, but it
-  needs a library and a running keyring daemon; it can be added later as a
-  third scheme without changing the others.
+  protect what is on the *server*. The Windows app never picks it (the tests
+  do). The Linux app has a third scheme, which also needs a key from the
+  login keyring; its record is refused here like any unknown one.
 
 A record is a small dict stored in ``account.json``; ``scheme`` says which
 of the two it is, so a file written on one OS is recognised (and refused

@@ -303,16 +303,46 @@ def test_a_shared_vault_arrives_at_the_other_account_with_its_entries(team, devi
     assert sites(bob, vault_id) == ["Router"]
 
 
+def spellings(secret: bytes) -> set:
+    """``secret`` as it could stand in a file: raw, in hex, and in base64 of
+    either alphabet, alone or anywhere inside something longer (three ways,
+    by where it starts; only the characters that are all its own)."""
+    out = {secret, secret.hex().encode(), secret.hex().upper().encode()}
+    for before in range(3):
+        text = base64.b64encode(bytes(before) + secret)
+        mine = text[(before * 8 + 5) // 6:(before + len(secret)) * 8 // 6]
+        out |= {mine, mine.translate(bytes.maketrans(b"+/", b"-_"))}
+    return out
+
+
 def test_the_server_never_holds_the_shared_vaults_key(team, server, device):
     alice, bob, vault_id = team
+    # Long names with a "-": the store is mostly random base64, which has any
+    # given word of four letters ("Team") in it once in a few hundred runs.
+    alice.rename_vault(vault_id, "Shared-Vault-Name-Marker")
+    add_entry(alice, vault_id, "Shared-Entry-Title-Marker",
+              "shared-entry-password-marker")
+    sync_all(alice)
+    device("b")
+    sync_all(bob)
+    assert bob.vault_file(vault_id).name == "Shared-Vault-Name-Marker"
+    assert "Shared-Entry-Title-Marker" in sites(bob, vault_id)
     key = alice.vault_file(vault_id)._key
+    assert key == bob.vault_file(vault_id)._key
     found = b""
     for folder, _, files in os.walk(server.store.root):
         for name in files:
+            found += name.encode("utf-8") + b"\n"
             with open(os.path.join(folder, name), "rb") as f:
-                found += f.read()
-    assert key not in found and base64.b64encode(key) not in found
-    assert b"Router" not in found and b"Team" not in found
+                found += f.read() + b"\n"
+    assert vault_id.encode() in found and b"bob" in found   # the right place
+    for secret in (key, b"Shared-Vault-Name-Marker",
+                   b"Shared-Entry-Title-Marker",
+                   b"shared-entry-password-marker"):
+        for spelling in spellings(secret):
+            assert spelling not in found, spelling
+    # The first name and title too, as whole values: base64 has no quotes.
+    assert b'"Router"' not in found and b'"Team"' not in found
 
 
 def test_each_members_wrapped_key_opens_only_for_them(team, device):

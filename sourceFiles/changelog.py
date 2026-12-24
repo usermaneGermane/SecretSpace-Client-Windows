@@ -17,7 +17,9 @@ password. This is accounting of changes, not surveillance.
 Every line is signed with its author's account key (Ed25519). All editors
 of a vault hold the vault's key, so without a signature any of them could
 write a line under someone else's name; with it, a line whose signature
-does not match its author's key is shown as such.
+does not match its author's key is shown as such. Each author's new lines
+are also covered by an ML-DSA-65 signature, one for a batch: a seal (see
+"Post-quantum seals" below).
 
 A line says which format it was signed in (``v``; none means 1, from
 SecretSpace 3). Lines are never signed again -- only their author could --
