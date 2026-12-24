@@ -61,6 +61,60 @@ def test_no_python_at_all():
     assert build.find_python(FakeRunner(default=build.Result(127, ""))) is None
 
 
+def python_folder(base, name):
+    exe = base / name / "python.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    return str(exe)
+
+
+def test_a_python_installed_a_moment_ago_is_found_without_the_path(tmp_path):
+    """Seen on a clean Windows (SEC-37): winget installed Python, and the
+    builder still said "not found": no "py", and its own PATH was the old one."""
+    base = tmp_path / "Programs" / "Python"
+    python_folder(base, "Python39")
+    newest = python_folder(base, "Python313")
+    python_folder(base, "Python312")
+    python_folder(base, "Launcher")
+    runner = FakeRunner({newest: build.Result(0, f"3.13.17\n{newest}")},
+                        default=build.Result(127, ""))
+    py = build.find_python(runner, environ={"LOCALAPPDATA": str(tmp_path)})
+    assert py.cmd == [newest] and py.version == "3.13.17"
+    assert [os.path.basename(os.path.dirname(e)) for e in
+            build.installed_pythons({"LOCALAPPDATA": str(tmp_path)})] == [
+                "Python313", "Python312", "Python39"]
+    assert build.installed_pythons({}) == []
+
+
+def test_install_missing_goes_on_until_everything_is_there(monkeypatch, capsys):
+    """Python first, then what only a Python can say is missing; one that
+    fails is not tried for ever."""
+    installed, built = [], []
+
+    def checks(project):
+        have = "py" in installed
+        return [build.Check("Python 3", have, "", None if have else "winget-python"),
+                build.Check("Nuitka", "nuitka" in installed, "",
+                            "pip" if have else None, ["nuitka"])]
+
+    def run(cmd, on_line=None):
+        installed.append("nuitka" if "nuitka" in cmd else "py")
+        return build.Result(0)
+    monkeypatch.setattr(build, "check_all", checks)
+    monkeypatch.setattr(build, "find_python", lambda: build.Python(
+        ["py"], "3.13.17", "x") if "py" in installed else None)
+    monkeypatch.setattr(build, "run", run)
+    monkeypatch.setattr(build, "build", lambda *a: built.append(a) or True)
+    assert build.main(["--install-missing"]) == 0
+    assert installed == ["py", "nuitka"] and len(built) == 1
+
+    installed.clear()
+    monkeypatch.setattr(build, "run",
+                        lambda cmd, on_line=None: build.Result(1))
+    assert build.main(["--install-missing"]) == 1
+    assert "Run again" not in capsys.readouterr().out
+
+
 def test_the_python_the_workflow_names_is_the_only_one_tried():
     exe = r"C:\hostedtoolcache\Python\3.13.5\x64\python.exe"
     runner = healthy()
