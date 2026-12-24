@@ -3,8 +3,8 @@
 This document is for people who want to judge SecretSpace's security: users
 who care, reviewers, and anyone thinking of reporting a problem. It describes
 the code as it is on the `main` branch of each repository in December 2026:
-Windows app 5.3.8, Linux app 5.3.7, servers 5.1.9, Android and iPhone apps
-5.1.8, browser extension 5.2.1. If the code and this document disagree, the
+Windows app 5.3.8, Linux app 5.3.7, servers 5.1.10, Android and iPhone apps
+5.1.9, browser extension 5.2.1. If the code and this document disagree, the
 code is right and this document has a bug. Please report it.
 
 File paths are given as `<repository>/<path>`. All repositories are public at
@@ -291,14 +291,19 @@ revisions; the sealed name; the key generation; each member's name, role
   server's output (on Linux, the system journal) or to a log file, and the
   last 500 lines are kept in memory for the admin page.
 - The audit logs are moved aside at 2 MB and a log file at 5 MB, keeping one
-  older file each. How long the system journal keeps lines is the system's
-  setting.
+  older file each.
+- Since 5.1.10 an admin can shorten the IP addresses in all of these to their
+  network, or leave them out, and have audit lines removed after a number of
+  days. The default is full addresses and no removal. Older lines are not
+  rewritten, and backups keep their copies. How long the system journal keeps
+  lines is the system's own setting.
 
 **So the server can see:** who has an account; when and from which IP address
-each account logs in and syncs; which accounts are members of which vaults,
-with which role; how large each vault is and when it changes; which app and
-version each device uses (the `X-SecretSpace-Client` header, for example
-`windows/5.3.6`). The admin web page shows much of this.
+(also when its logs leave it out) each account logs in and syncs; which
+accounts are members of which vaults, with which role; how large each vault is
+and when it changes; which app and version each device uses (the
+`X-SecretSpace-Client` header, for example `windows/5.3.6`). The admin web
+page shows much of this.
 
 **The server cannot see:** your master password, Secret Key, recovery phrase,
 any vault key, vault names, entries, the change log inside a vault, or which
@@ -318,12 +323,27 @@ entry was changed.
 
 **Other server facts:**
 
-- Anyone who can reach the server can ask for any username's Argon2id salt and
-  recovery copy. For names that do not exist, the server answers with made-up
-  data that is the same every time, so the answers do not reveal which names
-  exist. The recovery copy opens only with the 128-bit phrase.
-- Wrong logins: after 10 failures in 15 minutes a username is paused for one
-  minute. This is about noise; the Login Key cannot be guessed.
+- **Calls without a login**: anyone who can reach the server can ask for the
+  start of a login (a username's Argon2id salt and cost), ask for a recovery
+  copy, and try to log in, recover or sign up. A name with no account gets a
+  made-up answer of the same shape, the same every time, after the same work,
+  and a failed login or recovery reads the same for every name. The recovery
+  copy opens only with the 128-bit phrase.
+- **Limits on trying**: 10 wrong tries in 15 minutes pause a username for one
+  minute, whether or not it has an account. Since 5.1.10 each address is
+  limited as well: 300 failed tries, then 20 a minute, and 120 questions about
+  names, then 12 a minute. Successful logins and syncing are not counted. This
+  is about noise and collecting names; the Login Key cannot be guessed.
+- **What still tells that a name has an account**:
+  - the server answers with a name as it was made, because the apps need it for
+    the keys, so an unusual spelling (`McDonald`) shows that the account exists;
+  - an answer that changes over time, or a recovery copy still in the
+    SecretSpace 3 format;
+  - "already an account", for someone with the sign-up code;
+  - a login by the owner clears the name's count of wrong tries, which a patient
+    observer can notice.
+- **Behind a reverse proxy** on the same machine all devices share the address
+  127.0.0.1, which has no limit. The proxy must then limit addresses.
 - Sessions last 12 hours. They are stored under their SHA-256 hash, so a copy
   of the store logs nobody in. Changing the master password ends the other
   sessions.
@@ -577,8 +597,15 @@ files.
 - **Which site**: on a web page the phones match hosts by the same rule as the
   browser extension (section 8) since 5.1.8: the entry's own host and its
   subdomains, never across a name on the Public Suffix List, which is bundled.
-  In an app, entries are suggested by the app's name, which proves nothing
-  about the app: check the entry you pick.
+  Since 5.1.9 the scheme counts too: on an `http://` page only an entry whose
+  own address starts with `http://` is suggested, and an address without a
+  scheme counts as https. Sometimes the system does not say the scheme:
+  Android 8.0 and 8.1 never do, and iOS may give a bare domain (mostly for an
+  app's form). It is then never taken for https: the host alone decides, and
+  the window says that it is not known. The search in the autofill window
+  still finds every entry, with a warning on an `http://` page; the desktop
+  app refuses that fill. In an app, entries are suggested by the app's name,
+  which proves nothing about the app: check the entry you pick.
 - **Screenshots**: Android blocks screenshots and the recent-apps preview of
   SecretSpace's screens (`FLAG_SECURE`).
 - **Clipboard**: a copied password is marked as sensitive (Android) or
@@ -647,7 +674,10 @@ Said plainly, so nobody is surprised:
 - **Whoever holds an unlocked keyset** (or the recovery phrase) can reset the
   account's password on the server.
 - **Lock-out is cheap**: someone who can reach the server can keep a username
-  paused with wrong logins.
+  they know paused with wrong logins. Devices that are logged in keep syncing
+  until their session ends (12 hours).
+- **Usernames can leak**: the server tells strangers little about which names
+  have an account, but not nothing (section 4).
 - **A device that has not synced** still accepts an old recovery phrase
   locally, until it syncs.
 - **Server metadata** (who, when, from where, how much) is visible to whoever
