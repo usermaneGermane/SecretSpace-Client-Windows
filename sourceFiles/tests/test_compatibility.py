@@ -107,11 +107,16 @@ def test_this_app_is_in_the_table_with_the_server_it_asks_for():
 @pytest.mark.skipif(CLIENT, reason="a server's check")
 def test_this_server_serves_every_row_of_the_table():
     own = _own_version()
-    needs = [tuple(map(int, r[2].split("."))) for r in _rows()
-             if r[2] != "any"]
+    needs = [r[2] for r in _rows()]
+    ended = [n[len("up to "):] for n in needs if n.startswith("up to ")]
+    needs = [tuple(map(int, n.split("."))) for n in needs
+             if not n.startswith("up to ")]
     assert needs and max(needs) <= own
+    # A row this server no longer serves ended before it.
+    assert all(tuple(map(int, n.split("."))) < own for n in ended)
     sys.path.insert(0, SOURCE)
     import secretspace_server
     assert secretspace_server.LEGACY_VAULT_MAGIC == b"PMV3"   # 3.x / 1.x
     code = _read(SOURCE, "secretspace_server.py")
-    assert '"api": [1, 2]' in code and '"format-2"' in code
+    # [1, 2] up to 5.1.8; 5.1.9 ended the 2.x routes (1).
+    assert re.search(r'"api": \[(1, )?2\]', code) and '"format-2"' in code
