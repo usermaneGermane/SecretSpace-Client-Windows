@@ -207,9 +207,31 @@ class Python:
     executable: str
 
 
+def installed_pythons(environ=os.environ) -> list:
+    """
+    Every python.exe in the folders python.org's installer uses, newest
+    first. A Python installed while the builder runs is not on its PATH (a
+    program keeps the PATH it was started with), and winget's per-user
+    install brings no "py": on a new PC only this finds the Python that
+    "Install missing" has just installed.
+    """
+    found = []
+    for base in (os.path.join(environ.get("LOCALAPPDATA") or "", "Programs",
+                              "Python"), environ.get("ProgramFiles") or ""):
+        if not os.path.isabs(base) or not os.path.isdir(base):
+            continue
+        for name in os.listdir(base):
+            m = re.fullmatch(r"Python3(\d+)", name)
+            exe = os.path.join(base, name, "python.exe")
+            if m and os.path.isfile(exe):
+                found.append((int(m.group(1)), exe))
+    return [exe for _, exe in sorted(found, key=lambda f: -f[0])]
+
+
 def find_python(runner=run, environ=os.environ):
     chosen = environ.get(PYTHON_ENV)
-    for cmd in ([chosen],) if chosen else PYTHON_CANDIDATES:
+    for cmd in ([chosen],) if chosen else (
+            *PYTHON_CANDIDATES, *([exe] for exe in installed_pythons(environ))):
         res = runner(cmd + ["-c", _PROBE])
         lines = res.output.strip().splitlines()
         if res.code == 0 and len(lines) >= 2 and lines[0].startswith("3."):
@@ -493,22 +515,27 @@ def main(argv=None) -> int:
             print("Python 3 was not found.")
             return 1
         return 0 if build_builder(project, py) else 1
-    checks = check_all(project)
-    for c in checks:
-        print(f"  [{'x' if c.ok else ' '}] {c.name}: {c.detail}")
-    if not can_build(checks):
+    tried = set()
+    while True:
+        checks = check_all(project)
+        for c in checks:
+            print(f"  [{'x' if c.ok else ' '}] {c.name}: {c.detail}")
         fixes = fix_commands(checks, project, find_python())
-        if "--install-missing" in argv and fixes:
-            for label, cmd in fixes:
-                print(f"\n{label}...")
-                run(cmd, on_line=print)
-            return main([a for a in argv if a != "--install-missing"])
+        # Each once: a new Python only then shows which libraries it lacks.
+        new = [f for f in fixes if f[0] not in tried]
+        if "--install-missing" not in argv or not new:
+            break
+        for label, cmd in new:
+            tried.add(label)
+            print(f"\n{label}...")
+            run(cmd, on_line=print)
+    if not can_build(checks):
         print("\nNot everything the build needs is here.")
         for label, cmd in fixes:
             print(f"  {label}:  {subprocess.list2cmdline(cmd)}")
         for step in manual_steps(checks):
             print(f"  {step}")
-        if fixes:
+        if fixes and not tried:
             print("\nRun again with --install-missing to install them.")
         return 1
     return 0 if build(project, find_python(), find_iscc()) else 1
