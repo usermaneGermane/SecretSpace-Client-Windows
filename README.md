@@ -360,17 +360,14 @@ messaging*), and passwords never leave the PC.
 1. In the app: *Settings → Browser autofill → Configure…*, turn on *Let
    browsers fill* (asks your master password) and press *Connect browsers*.
    The installer already tells Chrome, Edge, Brave, Chromium and Firefox where SecretSpace's helper is (registry keys under HKEY_CURRENT_USER, removed again by the uninstaller); *Connect browsers* does the same for a copy that is not installed, or repairs it. Restart a browser that was open.
-2. Add the extension. Until it is in the browsers' stores, load it by hand
-   from the [SecretSpace-Browser releases](https://github.com/usermaneGermane/SecretSpace-Browser/releases/latest)
-   (or build it from that project with `python build.py`):
-   - Chrome, Edge, Brave: download `SecretSpace-Browser-<version>-chromium.zip`
-     and unzip it to a folder you keep, then chrome://extensions (Edge:
-     edge://extensions, Brave: brave://extensions) → *Developer mode* →
-     *Load unpacked* → that folder.
-   - Firefox: download `SecretSpace-Browser-<version>-firefox.zip`, then
-     about:debugging → *This Firefox* → *Load Temporary Add-on* → the zip
-     (gone when Firefox closes, until the extension is signed for Firefox),
-     then allow it on all websites in the add-on's permissions.
+2. Add the extension:
+   - Firefox (142 or newer): [add it from Firefox Add-ons](https://addons.mozilla.org/firefox/addon/secretspace/).
+   - Chrome, Brave: [add it from the Chrome Web Store](https://chromewebstore.google.com/detail/secretspace/nmgbfjeaalhmapaagdhcfhjodihjmohh).
+     It needs SecretSpace 5.3.3 or newer.
+   - Edge: not in its store yet, so load it by hand from the [SecretSpace-Browser releases](https://github.com/usermaneGermane/SecretSpace-Browser/releases/latest)
+     (or build it from that project with `python build.py`): download `SecretSpace-Browser-<version>-chromium.zip`
+     and unzip it to a folder you keep, then edge://extensions →
+     *Developer mode* → *Load unpacked* → that folder.
 3. Pair: press the SecretSpace button in the browser's toolbar, then *Pair*.
    The app shows "*Chrome wants to fill from SecretSpace*" with a four-digit
    code; press *Allow* only if the extension shows the same code. Each
