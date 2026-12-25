@@ -493,8 +493,12 @@ def test_fill_otp_asks_the_master_password_every_time(ext, ui, acc):
     ref = ext.ask({"type": "list", "origin": SITE})["entries"][0]["ref"]
     ui.passwords = [PW, PW, "wrong"]
     for _ in range(2):
+        asked_at = time.time()
         reply = ext.ask({"type": "fill_otp", "origin": SITE, "ref": ref})
-        assert reply["code"] == totp.code(totp.parse(OTP_SECRET))
+        # The code may change between the question and this check.
+        params = totp.parse(OTP_SECRET)
+        assert reply["code"] in {totp.code(params, asked_at),
+                                 totp.code(params)}
         assert "password" not in reply
     reply = ext.ask({"type": "fill_otp", "origin": SITE, "ref": ref})
     assert reply["error"] == "refused" and "code" not in reply
