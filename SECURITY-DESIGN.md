@@ -3,8 +3,8 @@
 This document is for people who want to judge SecretSpace's security: users
 who care, reviewers, and anyone thinking of reporting a problem. It describes
 the code as it is on the `main` branch of each repository in December 2026:
-Windows app 5.3.9, Linux app 5.3.8, servers 5.1.10, Android and iPhone apps
-5.1.9, browser extension 5.2.1. If the code and this document disagree, the
+Windows app 5.3.10, Linux app 5.3.9, servers 5.1.10, Android app 5.1.12,
+iPhone app 5.1.11, browser extension 5.2.1. If the code and this document disagree, the
 code is right and this document has a bug. Please report it.
 
 File paths are given as `<repository>/<path>`. All repositories are public at

@@ -2,6 +2,18 @@
 
 Every released version of SecretSpace-Client-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases). From 5.3.6 on, a release's text is its file in [`release-notes/`](release-notes/). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## [5.3.10](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v5.3.10) - 2026-12-27
+
+### New in 5.3.10: one vault that fails no longer stops the sync
+
+- **The other vaults are still synced when one cannot be** (SEC-64). Until now a sync ended at the first vault with a problem, for example one whose key on the server is not to be trusted, and the vaults after it were not synced. Now SecretSpace leaves that vault alone, syncs the rest and tells you at the end which vault was not synced and why.
+- **The same at unlock.** With *Sync when I unlock*, a vault that was changed here and on another device no longer holds up the others. It waits until you press **Sync** and choose what to keep.
+- **`secretspace-cli sync` does the same.** It names each vault that was not synced, and its exit code still says that not everything was synced.
+
+Nothing is sent for a vault whose key is not trusted, as before. A server that cannot be reached, or that refuses the login, still ends the sync.
+
+*Works with:* Server 5.0 and 5.1, and every 5.x app. No change to the vault format or the encryption. SecretSpace for Linux 5.3.9, Android 5.1.12 and iPhone 5.1.11 have the same change.
+
 ## [5.3.9](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v5.3.9) - 2026-12-27
 
 ### New in 5.3.9: the entry list scrolls cleanly
