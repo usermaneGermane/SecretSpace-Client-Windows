@@ -1210,6 +1210,17 @@ def test_a_box_too_small_for_what_was_reckoned_is_noticed(ask, monkeypatch):
     assert _button(top, "Allow once").cget("state") == "disabled"
 
 
+def test_a_short_command_needs_no_look(ask, monkeypatch):
+    wanted, found = request([("P", SERVER, "password", "v1")])
+    top, said, _ = ask(wanted, found)
+    _waited(top)
+    _seen(top, monkeypatch, 0.0, 1.0)
+    _look(top)
+    _look(top)
+    assert ai_ui.UNSEEN not in _texts(top)
+    assert _button(top, "Allow once").cget("state") == "normal"
+
+
 def test_no_warning_when_it_fits_after_all(ask, monkeypatch):
     wanted, found = request([("P", SERVER, "password", "v1")], command=LONG)
     top, said, _ = ask(wanted, found)

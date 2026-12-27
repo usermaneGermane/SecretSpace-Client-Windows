@@ -451,7 +451,7 @@ def request_window(app, wanted, found, decided):
 
     def look():
         """Is the end of the command in sight, or was it?"""
-        if state["seen"] or not top.winfo_exists():
+        if state["seen"] is not False or not top.winfo_exists():
             return
         top_, bottom = command.yview()
         state["seen"] = bottom >= 1.0

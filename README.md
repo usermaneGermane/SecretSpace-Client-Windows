@@ -809,6 +809,13 @@ vaults, and copy the configuration into the MCP settings of your AI tool.
 - Agents can ask for a list of the entries in the chosen vaults
   (`list_entries`) and to run a command (`run_with_secrets`). They cannot
   add or change anything. Both are noted in an encrypted log on this device.
+- **Which program:** since 5.4.0 the window names the very file that will
+  run. A name like `git` is looked up on PATH only, never in the project's
+  own folder, and nothing else is started than what was shown. A command too
+  long for its box can be allowed only after its end was in sight or the
+  details were opened.
+- **Batch files** such as `npm.cmd` run, but not with an argument that
+  Windows could read as a command (one with `" % ! ^ & | < >` in it).
 - **What it is not:** an allowed command can do anything with what it gets,
   also send it away or write it down in a form that is not recognised. And,
   as with any password manager, a program that already runs as you is not
