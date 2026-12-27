@@ -9,7 +9,7 @@ password is not kept, and the keys are never written to disk.
 Commands find it through a small file beside the account's folder, readable
 by this user only: the address (a Unix socket, on Windows a named pipe) and
 a random key both sides prove they know (multiprocessing.connection's HMAC
-handshake). Like the memory of the app itself, the session is open to
+handshake). Nobody but this user can open it (local_door.listen). Like the memory of the app itself, the session is open to
 anything that already runs as the same user; it is not a wall against that.
 """
 
@@ -24,10 +24,11 @@ import tempfile
 import threading
 import time
 from multiprocessing import AuthenticationError
-from multiprocessing.connection import Client, Listener
+from multiprocessing.connection import Client
 
 import account_crypto
 import accounts
+import local_door
 import vault
 
 DEFAULT_MINUTES = 10
@@ -185,14 +186,13 @@ def serve() -> None:
     folder = None
     if os.name == "nt":
         address = r"\\.\pipe\SecretSpace-cli-" + secrets.token_hex(16)
-        listener = Listener(address, "AF_PIPE", authkey=key)
     else:
         # A short path (a socket's may not be longer than 107 bytes), in a
         # folder only this user can enter.
         folder = tempfile.mkdtemp(prefix="secretspace-cli-",
                                   dir=os.environ.get("XDG_RUNTIME_DIR") or None)
         address = os.path.join(folder, "s")
-        listener = Listener(address, "AF_UNIX", authkey=key)
+    listener = local_door.listen(address)
     # mkstemp inside: the file is this user's only from the start.
     vault._write_file_atomic(path, json.dumps(
         {"address": address, "key": key.hex(), "until": until}).encode())
@@ -226,7 +226,8 @@ def serve() -> None:
 
     def handle(connection):
         try:
-            if connection.poll(ANSWER_SECONDS):
+            if local_door.proven(connection, key) and \
+                    connection.poll(ANSWER_SECONDS):
                 question = connection.recv_bytes(64)
                 if question == b"keys":
                     connection.send_bytes(answer)
@@ -245,8 +246,8 @@ def serve() -> None:
     while True:
         try:
             connection = listener.accept()
-        except (OSError, EOFError, AuthenticationError, ValueError):
-            time.sleep(0.05)            # a stranger, or one that hung up
+        except (OSError, EOFError, ValueError):
+            time.sleep(0.05)            # one that hung up
             continue
         threading.Thread(target=handle, args=(connection,),
                          daemon=True).start()
