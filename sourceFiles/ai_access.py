@@ -40,6 +40,7 @@ DECIDE_SECONDS = 60
 ASK_SECONDS = local_door.ASK_SECONDS
 MESSAGE_BYTES = local_door.MESSAGE_BYTES
 COMMAND_CHARS = 4000
+PROGRAM_CHARS = 1000
 MAX_VARIABLES = 20
 #: How long the text an AI looks for may be: it is shown whole.
 SEARCH_CHARS = 200
@@ -205,7 +206,16 @@ def check_request(request: dict) -> dict:
                           + ", ".join(FIELDS) + ".")
         clean[name] = {"entry": what["entry"],
                        "field": what.get("field", "password")}
-    return {"command": command, "cwd": cwd, "env": clean,
+    # The file it comes to (run_program): the MCP server settles it before it
+    # asks. One from before 5.4 did not, and would look again after the yes.
+    program = request.get("program")
+    if program is None:
+        raise Refused("This AI tool still runs SecretSpace's MCP server of an "
+                      "earlier version. Restart the AI tool.")
+    if not isinstance(program, str) or "\0" in program or \
+            not os.path.isabs(program) or len(program) > PROGRAM_CHARS:
+        raise Refused("program must be a full path.")
+    return {"command": command, "program": program, "cwd": cwd, "env": clean,
             "client": str(request.get("client") or "unknown")[:60],
             "reason": str(request.get("reason") or "")[:300]}
 
