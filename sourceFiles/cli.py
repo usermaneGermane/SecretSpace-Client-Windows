@@ -748,16 +748,34 @@ def cmd_sync(term, args):
         account.reload_info()
         server = account_sync.logged_in(account)
         try:
-            changes = account_sync.reconcile_vaults(account, server)
+            changes = account_sync.reconcile_vaults(account, server,
+                                                    keep_going=True)
+            # Left alone from here on: such a vault's key may not be one to
+            # trust, so nothing of it is sent.
+            failed = {v: account_sync.not_synced(name, why)
+                      for v, name, why in changes.failed}
             vaults = Vaults(account, term)
             # One that cannot be read here is left alone: an empty stand-in
             # would look like every entry had been deleted.
             ids = [v for v in account_sync.syncable_vaults(account, server)
-                   if v in vaults.data]
-            said = {v: sync_vault(vaults, server, v) for v in ids}
+                   if v in vaults.data and v not in failed]
+            said = {}
+
+            def one(vault_id):
+                try:
+                    said[vault_id] = sync_vault(vaults, server, vault_id)
+                except sync_client.SyncError as e:
+                    if account_sync.ends_sync(e) or len(ids) + len(failed) < 2:
+                        raise
+                    said[vault_id] = account_sync.not_synced(
+                        vaults.name(vault_id), str(e))
+
+            for vault_id in ids:
+                one(vault_id)
             for vault_id in vaults.settle_moves():
                 if vault_id in said and said[vault_id] in ("", "updated"):
-                    said[vault_id] = sync_vault(vaults, server, vault_id)
+                    one(vault_id)
+            said.update(failed)
         finally:
             server.logout()
     updated = [v for v in said if said[v] == "updated"]

@@ -179,6 +179,13 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.3.10: one vault that fails no longer stops the sync
+
+A sync used to end at the first vault with a problem, and the vaults after
+it were not synced. Now that vault is left alone, the others are synced, and
+SecretSpace says which vault was not synced and why. A sync at unlock and
+`secretspace-cli sync` do the same.
+
 ## New in 5.3.9: the entry list scrolls cleanly
 
 Turning the mouse wheel quickly or dragging the scrollbar drew pieces of

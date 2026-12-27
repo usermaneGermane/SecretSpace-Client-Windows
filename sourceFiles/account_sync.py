@@ -43,7 +43,8 @@ import vault
 import version
 from account_crypto import CryptoError
 from sync import merge_vaults, resolve, merged_vault
-from sync_client import SyncClient, SyncError, Conflict409
+from sync_client import (Conflict409, ServerUnreachable, SyncClient,
+                         SyncError)
 
 #: The server API this module speaks. A server lists the ones it has in
 #: /health; a 1.x server answers without "api" and has only the 2.x one.
@@ -1106,14 +1107,34 @@ class VaultChanges:
         self.rekeyed = []        # names: the vault got a new key
         self.roles = []          # (name, role): what this account may do changed
         self.server_too_old = False
+        self.failed = []         # (vault id, name, why): left alone this time
 
     def __bool__(self):
         return bool(self.added or self.uploaded or self.gone or self.removed
                     or self.renamed
-                    or self.rekeyed or self.roles or self.server_too_old)
+                    or self.rekeyed or self.roles or self.server_too_old
+                    or self.failed)
 
 
-def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultChanges:
+def ends_sync(error) -> bool:
+    """
+    Whether an error met at one vault ends the whole sync. A server that
+    cannot be reached or refuses the login does: the other vaults would fail
+    too. So does anything that is no SyncError. All else is about that one
+    vault, and the others are still synced (SEC-64).
+    """
+    return not isinstance(error, SyncError) \
+        or isinstance(error, (ServerUnreachable, LoginFailed))
+
+
+def not_synced(name: str, why: str) -> str:
+    """The line that tells the user a vault was left out, and why."""
+    vault = f"“{name}”" if name else "A new vault on the server"
+    return f"{vault} was not synced: {why}"
+
+
+def reconcile_vaults(account: accounts.Account, server: AccountServer,
+                     keep_going: bool = False) -> VaultChanges:
     """
     Make the list of vaults the same on this device and on the server.
     ``server`` is logged in. Vault *contents* are not touched here; the
@@ -1134,6 +1155,11 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
 
     A server older than 2.0.0-alpha.2 keeps only the personal vault; the
     others then simply stay on this device.
+
+    With ``keep_going`` a vault that fails (:func:`ends_sync` says no) is
+    put in ``changes.failed`` and the rest go on. The caller must then leave
+    that vault alone for the whole sync: its key may not be one to trust.
+    Without it the first failure is raised.
     """
     changes = VaultChanges()
     extra_here = [v for v in account.vault_ids() if v != account.personal_id]
@@ -1162,144 +1188,164 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer) -> VaultC
         # that goes with it, so the old phrase opens nothing here either.
         account.set_recovery(sealed)
 
-    for vault_id in extra_here:
-        record = account.vault_record(vault_id)
-        file = account.vault_file(vault_id)
-        there = listed.get(vault_id)
-        if there is None:
-            if record.get("on_server") \
-                    and account.vault_role(vault_id) != accounts.ROLE_OWNER:
-                # Someone else's vault, no longer listed for this account:
-                # it was removed from it, or an owner deleted the vault. Its
-                # copy goes from this device too (owner, 2026-11-28). An
-                # owner's copy is kept below, so a server that lost a vault
-                # cannot take it from everyone.
-                account.delete_vault(vault_id)
-                changes.removed.append(file.name)
-                continue
-            if record.get("on_server"):
-                if not record.get("gone_from_server"):
-                    account.mark_vault(vault_id, gone_from_server=True)
-                    changes.gone.append(file.name)
-                continue
-            record = _own_wrap_for_server(account, server, vault_id, record)
-            try:
-                server.create_vault(
-                    vault_id, file.sealed_name(), record["wrapped_key"],
-                    sign_key(account, vault_id, file.generation,
-                             account.username, record["wrapped_key"]),
-                    sign_key_pq(account, server, vault_id, file.generation,
-                                account.username, record["wrapped_key"]))
-            except Conflict409:
-                # The server still has this vault, but not for this account:
-                # it was removed from it, and its copy was put back (as
-                # SecretSpace before 4.13 / 2.11 allowed). A vault deleted on
-                # the server frees its id, so this is no owner's lost vault.
-                # It goes, as a removed member's copy does (owner, 2026-11-29:
-                # it blocked every sync with "already has another vault").
-                account.delete_vault(vault_id)
-                changes.removed.append(file.name)
-                continue
-            account.mark_vault(vault_id, on_server=True, gone_from_server=False,
-                               key_signer=account.username,
-                               wrap_kinds={account.username: account_crypto.wrap_kind(
-                                   record["wrapped_key"])})
-            changes.uploaded.append(file.name)
-            continue
-        if not record.get("on_server") or record.get("gone_from_server"):
-            account.mark_vault(vault_id, on_server=True, gone_from_server=False)
-        generation = int(there.get("key_generation", 0) or 0)
-        held = int(record.get("key_generation", 0) or 0)
-        if generation < held:
-            # An older key can only come back from a server that lies (or a
-            # restored backup): the people removed since could read again.
-            raise KeyNotTrusted(
-                f"The server offers an older key for the vault “{file.name}” "
-                "than this PC holds. Nothing was changed, and nothing of "
-                "this vault was sent.")
-        if generation > held:
-            # The key was changed (someone was removed). Before anything
-            # else: is it a key an owner made? Then the name and the entries
-            # are under it now.
-            signer = check_key(account, server, there, file.name,
-                               held_from=record.get("key_signer") or "",
-                               own_pq_known=own_pq_known)
-            try:
-                account.rekey_vault(vault_id, there.get("wrapped_key", ""),
-                                    generation)
-            except (CryptoError, ValueError) as e:
-                raise SyncError(f"The new key of “{file.name}” cannot be "
-                                f"opened by this account ({e}). Nothing was "
-                                "changed.") from e
-            account.mark_vault(vault_id, key_signer=signer)
-            changes.rekeyed.append(file.name)
-            file = account.vault_file(vault_id)
-        elif there.get("wrapped_key", "") != record.get("wrapped_key", ""):
-            # The same generation with another key: nothing honest does that.
-            raise KeyNotTrusted(
-                f"The server's key for the vault “{file.name}” is not the "
-                "one this PC holds, though the vault's key was not changed. "
-                "Nothing was changed, and nothing of this vault was sent.")
-        elif not there.get("key_sig"):
-            # A vault from before keys were signed: this device vouches for
-            # the key it already holds, so the account's other devices take it.
-            try:
-                server.put_key_sig(vault_id, sign_key(
-                    account, vault_id, held, account.username,
-                    record["wrapped_key"]), sign_key_pq(
-                    account, server, vault_id, held, account.username,
-                    record["wrapped_key"]))
-            except SyncError:
-                pass                    # signed meanwhile: nothing to add
-            if not record.get("key_signer"):
-                account.mark_vault(vault_id, key_signer=account.username)
-        # A key this account signed before it had PQ keys gets its ML-DSA
-        # signature now (every sync; one without key_sig gets none).
-        backfill_key_sig_pq(account, server, vault_id, there)
-        role = there.get("role") if there.get("role") in accounts.ROLES \
-            else accounts.ROLE_OWNER
-        if role != account.vault_role(vault_id):
-            account.mark_vault(vault_id, role=role)
-            changes.roles.append((file.name, role))
-        count = int(there.get("members", 1) or 1)
-        if count != int(record.get("members", 1) or 1):
-            account.mark_vault(vault_id, members=count)
-        if record.get("rename_pending") and role != accounts.ROLE_OWNER:
-            account.mark_vault(vault_id, rename_pending=False)   # not theirs to name
-            record = account.vault_record(vault_id)
-        if record.get("rename_pending"):
-            server.rename_vault(vault_id, file.sealed_name())
-            account.mark_vault(vault_id, rename_pending=False)
-            continue
+    def one_vault(step, vault_id):
+        """Run one vault's step; note its failure, or raise it."""
         try:
-            name = accounts.clean_vault_name(file.open_name(there.get("name", "")))
-        except (CryptoError, ValueError):
-            continue                    # an unreadable name changes nothing
-        if name != file.name:
-            try:
-                account.rename_vault(vault_id, name, pending=False)
-                changes.renamed.append((file.name, name))
-            except ValueError:
-                pass                    # taken here: keep this device's name
+            step(account, server, changes, vault_id, listed.get(vault_id),
+                 own_pq_known)
+        except SyncError as e:
+            if not keep_going or ends_sync(e):
+                raise
+            name = account.vault_file(vault_id).name \
+                if vault_id in account.vault_ids() else ""
+            changes.failed.append((vault_id, name, str(e)))
 
-    for vault_id, there in listed.items():
-        if vault_id in extra_here:
-            continue
-        signer = check_key(account, server, there, "(new on the server)",
+    for vault_id in extra_here:
+        one_vault(_reconcile_here, vault_id)
+    for vault_id in listed:
+        if vault_id not in extra_here:
+            one_vault(_reconcile_new, vault_id)
+    return changes
+
+
+def _reconcile_here(account, server, changes, vault_id, there, own_pq_known):
+    """reconcile_vaults for one vault this device has; ``there`` is how the
+    server lists it, or None."""
+    record = account.vault_record(vault_id)
+    file = account.vault_file(vault_id)
+    if there is None:
+        if record.get("on_server") \
+                and account.vault_role(vault_id) != accounts.ROLE_OWNER:
+            # Someone else's vault, no longer listed for this account:
+            # it was removed from it, or an owner deleted the vault. Its
+            # copy goes from this device too (owner, 2026-11-28). An
+            # owner's copy is kept below, so a server that lost a vault
+            # cannot take it from everyone.
+            account.delete_vault(vault_id)
+            changes.removed.append(file.name)
+            return
+        if record.get("on_server"):
+            if not record.get("gone_from_server"):
+                account.mark_vault(vault_id, gone_from_server=True)
+                changes.gone.append(file.name)
+            return
+        record = _own_wrap_for_server(account, server, vault_id, record)
+        try:
+            server.create_vault(
+                vault_id, file.sealed_name(), record["wrapped_key"],
+                sign_key(account, vault_id, file.generation,
+                         account.username, record["wrapped_key"]),
+                sign_key_pq(account, server, vault_id, file.generation,
+                            account.username, record["wrapped_key"]))
+        except Conflict409:
+            # The server still has this vault, but not for this account:
+            # it was removed from it, and its copy was put back (as
+            # SecretSpace before 4.13 / 2.11 allowed). A vault deleted on
+            # the server frees its id, so this is no owner's lost vault.
+            # It goes, as a removed member's copy does (owner, 2026-11-29:
+            # it blocked every sync with "already has another vault").
+            account.delete_vault(vault_id)
+            changes.removed.append(file.name)
+            return
+        account.mark_vault(vault_id, on_server=True, gone_from_server=False,
+                           key_signer=account.username,
+                           wrap_kinds={account.username: account_crypto.wrap_kind(
+                               record["wrapped_key"])})
+        changes.uploaded.append(file.name)
+        return
+    if not record.get("on_server") or record.get("gone_from_server"):
+        account.mark_vault(vault_id, on_server=True, gone_from_server=False)
+    generation = int(there.get("key_generation", 0) or 0)
+    held = int(record.get("key_generation", 0) or 0)
+    if generation < held:
+        # An older key can only come back from a server that lies (or a
+        # restored backup): the people removed since could read again.
+        raise KeyNotTrusted(
+            f"The server offers an older key for the vault “{file.name}” "
+            "than this PC holds. Nothing was changed, and nothing of "
+            "this vault was sent.")
+    if generation > held:
+        # The key was changed (someone was removed). Before anything
+        # else: is it a key an owner made? Then the name and the entries
+        # are under it now.
+        signer = check_key(account, server, there, file.name,
+                           held_from=record.get("key_signer") or "",
                            own_pq_known=own_pq_known)
         try:
-            file = account.adopt_vault(vault_id, there.get("wrapped_key", ""),
-                                       there.get("name", ""),
-                                       there.get("role", accounts.ROLE_OWNER),
-                                       there.get("key_generation", 0),
-                                       there.get("members", 1))
+            account.rekey_vault(vault_id, there.get("wrapped_key", ""),
+                                generation)
         except (CryptoError, ValueError) as e:
-            raise SyncError(f"The server lists a vault this account cannot "
-                            f"open ({e}). Nothing was changed.") from e
+            raise SyncError(f"The new key of “{file.name}” cannot be "
+                            f"opened by this account ({e}). Nothing was "
+                            "changed.") from e
         account.mark_vault(vault_id, key_signer=signer)
-        backfill_key_sig_pq(account, server, vault_id, there)
-        changes.added.append(file.name)
-    return changes
+        changes.rekeyed.append(file.name)
+        file = account.vault_file(vault_id)
+    elif there.get("wrapped_key", "") != record.get("wrapped_key", ""):
+        # The same generation with another key: nothing honest does that.
+        raise KeyNotTrusted(
+            f"The server's key for the vault “{file.name}” is not the "
+            "one this PC holds, though the vault's key was not changed. "
+            "Nothing was changed, and nothing of this vault was sent.")
+    elif not there.get("key_sig"):
+        # A vault from before keys were signed: this device vouches for
+        # the key it already holds, so the account's other devices take it.
+        try:
+            server.put_key_sig(vault_id, sign_key(
+                account, vault_id, held, account.username,
+                record["wrapped_key"]), sign_key_pq(
+                account, server, vault_id, held, account.username,
+                record["wrapped_key"]))
+        except SyncError:
+            pass                    # signed meanwhile: nothing to add
+        if not record.get("key_signer"):
+            account.mark_vault(vault_id, key_signer=account.username)
+    # A key this account signed before it had PQ keys gets its ML-DSA
+    # signature now (every sync; one without key_sig gets none).
+    backfill_key_sig_pq(account, server, vault_id, there)
+    role = there.get("role") if there.get("role") in accounts.ROLES \
+        else accounts.ROLE_OWNER
+    if role != account.vault_role(vault_id):
+        account.mark_vault(vault_id, role=role)
+        changes.roles.append((file.name, role))
+    count = int(there.get("members", 1) or 1)
+    if count != int(record.get("members", 1) or 1):
+        account.mark_vault(vault_id, members=count)
+    if record.get("rename_pending") and role != accounts.ROLE_OWNER:
+        account.mark_vault(vault_id, rename_pending=False)   # not theirs to name
+        record = account.vault_record(vault_id)
+    if record.get("rename_pending"):
+        server.rename_vault(vault_id, file.sealed_name())
+        account.mark_vault(vault_id, rename_pending=False)
+        return
+    try:
+        name = accounts.clean_vault_name(file.open_name(there.get("name", "")))
+    except (CryptoError, ValueError):
+        return                          # an unreadable name changes nothing
+    if name != file.name:
+        try:
+            account.rename_vault(vault_id, name, pending=False)
+            changes.renamed.append((file.name, name))
+        except ValueError:
+            pass                    # taken here: keep this device's name
+
+
+def _reconcile_new(account, server, changes, vault_id, there, own_pq_known):
+    """reconcile_vaults for one vault only the server has."""
+    signer = check_key(account, server, there, "(new on the server)",
+                       own_pq_known=own_pq_known)
+    try:
+        file = account.adopt_vault(vault_id, there.get("wrapped_key", ""),
+                                   there.get("name", ""),
+                                   there.get("role", accounts.ROLE_OWNER),
+                                   there.get("key_generation", 0),
+                                   there.get("members", 1))
+    except (CryptoError, ValueError) as e:
+        raise SyncError(f"The server lists a vault this account cannot "
+                        f"open ({e}). Nothing was changed.") from e
+    account.mark_vault(vault_id, key_signer=signer)
+    backfill_key_sig_pq(account, server, vault_id, there)
+    changes.added.append(file.name)
 
 
 def check_membership(account: accounts.Account) -> list:

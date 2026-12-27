@@ -412,7 +412,7 @@ def run_account_sync(monkeypatch, error=None, conflicts=(), **options):
         done(got)
     monkeypatch.setattr(account_sync, "logged_in", logged_in)
     monkeypatch.setattr(account_sync, "reconcile_vaults",
-                        lambda a, s: account_sync.VaultChanges())
+                        lambda a, s, **k: account_sync.VaultChanges())
     monkeypatch.setattr(account_sync, "syncable_vaults", lambda a, s: ["p"])
     monkeypatch.setattr(account_sync, "AccountSync", One)
     monkeypatch.setattr(account_sync_ui, "_in_background", at_once)

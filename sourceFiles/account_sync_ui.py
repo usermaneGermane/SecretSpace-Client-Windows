@@ -35,6 +35,9 @@ def run_sync(app, offline_hint=""):
     ``offline_hint``: started by itself at unlock, not by the user. It is
     shown instead of the error when the server cannot be reached, and a
     conflict is left for a press of Sync: nobody asked for a question.
+
+    A vault that fails does not stop the others (SEC-64): it is left alone
+    for the rest of this sync, and named with the reason at the end.
     """
     if app.account is None or app.vault is None:
         return
@@ -52,7 +55,8 @@ def run_sync(app, offline_hint=""):
     def work():
         server = account_sync.logged_in(account)
         try:
-            changes = account_sync.reconcile_vaults(account, server)
+            changes = account_sync.reconcile_vaults(account, server,
+                                                    keep_going=True)
             return server, changes, account_sync.syncable_vaults(account, server)
         except BaseException:
             server.logout()
@@ -63,9 +67,15 @@ def run_sync(app, offline_hint=""):
         if not _still_open(app, attempt):
             return _logout_in_background(server)
         app.load_vaults()               # vaults that just arrived, or left
-        run = {"server": server, "changes": changes, "queue": list(vault_ids),
-               "many": len(vault_ids) > 1, "updated": [], "summary": None,
-               "too_new": [], "synced": set(vault_ids), "moves_done": False,
+        # "skip": vaults nothing more is done with in this sync. One whose key
+        # is not to be trusted must not have anything sent under it.
+        skip = {vault_id for vault_id, _, _ in changes.failed}
+        queue = [v for v in vault_ids if v not in skip]
+        run = {"server": server, "changes": changes, "queue": queue,
+               "many": len(set(vault_ids) | skip) > 1, "updated": [],
+               "summary": None, "skip": skip, "undecided": [],
+               "failed": [(name, why) for _, name, why in changes.failed],
+               "too_new": [], "synced": set(queue), "moves_done": False,
                "account": account}
         _next_vault(app, run, attempt)
 
@@ -118,7 +128,8 @@ def _next_vault(app, run, attempt):
         # Entries moved to a vault the server now has: the originals go, and
         # the vaults they were in are synced once more.
         run["moves_done"] = True
-        run["queue"] = [v for v in app.finish_moves() if v in run["synced"]]
+        run["queue"] = [v for v in app.finish_moves()
+                        if v in run["synced"] and v not in run["skip"]]
     if not run["queue"]:
         return _convert_step(app, run, attempt)
     _sync_step(app, run, attempt, run["queue"].pop(0), retry_allowed=True)
@@ -134,6 +145,7 @@ def _convert_step(app, run, attempt):
     account = run["account"]
     waiting = [v for v in account.vault_ids()
                if v != account.personal_id and v in app.vaults
+               and v not in run["skip"]
                and account.vault_format(v) is not account_crypto.NOW
                and account.vault_role(v) == accounts.ROLE_OWNER]
     if not waiting:
@@ -165,6 +177,7 @@ def _upgrade_step(app, run, attempt):
     account = run["account"]
     waiting = [v for v in account.vault_ids()
                if v != account.personal_id and v in app.vaults
+               and v not in run["skip"]
                and account.vault_role(v) == accounts.ROLE_OWNER
                and account.vault_record(v).get("on_server")
                and not account.vault_record(v).get("gone_from_server")]
@@ -196,6 +209,10 @@ def _sync_step(app, run, attempt, vault_id, retry_allowed):
         if isinstance(error, account_sync.NeedsNewerApp):
             run["too_new"].append(app.vault_name(vault_id))    # on with the rest
             return _next_vault(app, run, attempt)
+        if run["many"] and not account_sync.ends_sync(error):
+            run["skip"].add(vault_id)
+            run["failed"].append((app.vault_name(vault_id), str(error)))
+            return _next_vault(app, run, attempt)
         _logout_in_background(run["server"])
         app.refresh_account_list()
         _failed(app, attempt, error)
@@ -212,11 +229,9 @@ def _sync_step(app, run, attempt, vault_id, retry_allowed):
             return _next_vault(app, run, attempt)
         choices = None
         if result.conflicts and attempt.get("offline_hint"):
-            _logout_in_background(run["server"])
-            app.refresh_account_list()
-            return _finish(
-                app, f"“{app.vault_name(vault_id)}” was changed here and on "
-                "another device — press Sync to choose what to keep", "warn")
+            run["skip"].add(vault_id)               # on with the rest
+            run["undecided"].append(app.vault_name(vault_id))
+            return _next_vault(app, run, attempt)
         if result.conflicts:
             choices = conflict_dialog(
                 app, result, app.vault_name(vault_id) if run["many"] else "")
@@ -256,8 +271,12 @@ def _all_done(app, run):
     changes, updated = run["changes"], run["updated"]
     converted = run.get("converted") or []
     upgraded = run.get("upgraded") or []
+    # What was left out, each as its own sentence after the rest.
+    left = [f"“{name}” was changed here and on another device — press Sync "
+            "to choose what to keep" for name in run["undecided"]]
+    left += [account_sync.not_synced(name, why) for name, why in run["failed"]]
     if not run["many"] and not changes and not converted and not upgraded \
-            and not run["too_new"]:
+            and not run["too_new"] and not left:
         # An account with only its personal vault: what phase 2 said.
         return _finish(app, run["summary"] or "Already up to date")
     parts = []
@@ -296,6 +315,10 @@ def _all_done(app, run):
         parts.append("this server keeps only the Personal vault — the others "
                      "need SecretSpace Server 2.0.0 or newer")
         kind = "warn"
+    if left:
+        done = ["Synced — " + "; ".join(parts)] if parts else []
+        return _finish(app, ". ".join(s.rstrip(".") for s in done + left),
+                       "error" if run["failed"] else "warn")
     _finish(app, "Synced — " + "; ".join(parts) if parts else "Already up to date",
             kind)
 
