@@ -33,7 +33,8 @@ APP_PACKAGES = (("cryptography", "cryptography"), ("pyperclip", "pyperclip"),
 
 #: Files the build reads. If one is missing, the folder is incomplete.
 REQUIRED_FILES = (
-    "requirements.txt",
+    "requirements-build.txt",
+    "requirements-nuitka.txt",
     os.path.join("sourceFiles", "gui.py"),
     os.path.join("sourceFiles", "version.py"),
     os.path.join("sourceFiles", "SecretSpace-logo.png"),
@@ -341,13 +342,17 @@ def fix_commands(checks, project: str, py: "Python" = None) -> list:
         elif c.fix == "winget-inno":
             out.append(("Install Inno Setup 6", winget + [WINGET_INNO]))
         elif c.fix == "pip" and py is not None:
-            if c.name == "SecretSpace's libraries":
-                cmd = py.cmd + ["-m", "pip", "install", "-r",
-                                os.path.join(project, "requirements.txt")]
-                out.append(("Install SecretSpace's libraries", cmd))
-            else:
-                out.append((f"Install {', '.join(c.packages)}",
-                            py.cmd + ["-m", "pip", "install"] + c.packages))
+            # The locked versions, by hash, as the release is built with.
+            pip = py.cmd + ["-m", "pip", "install"]
+            libs = ("Install SecretSpace's libraries",
+                    pip + ["-r", os.path.join(project,
+                                              "requirements-build.txt")])
+            if libs not in out:
+                out.append(libs)
+            if c.name == "Nuitka":          # after what builds it
+                out.append(("Install Nuitka", pip + [
+                    "--no-build-isolation", "-r",
+                    os.path.join(project, "requirements-nuitka.txt")]))
     return out
 
 

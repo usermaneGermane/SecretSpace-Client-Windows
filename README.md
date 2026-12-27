@@ -1106,8 +1106,9 @@ the build needs:
 
 - the SecretSpace source files
 - Python 3 and its `tkinter`
-- SecretSpace's libraries (`requirements.txt`)
-- Nuitka (its first build also downloads a C compiler, zig, by itself)
+- SecretSpace's libraries (`requirements-build.txt`: exact versions, by hash)
+- Nuitka (`requirements-nuitka.txt`, the same way; its first build also
+  downloads a C compiler, zig, by itself)
 - that the app imports cleanly
 - Inno Setup 6, for the installer
 
@@ -1193,7 +1194,7 @@ the first one also downloads Nuitka's C compiler, so it needs the internet.
 Copy the **whole project folder** to the other PC. The build needs:
 
 ```
-requirements.txt
+requirements-build.txt, requirements-nuitka.txt
 sourceFiles\    (all of it)
 installer\      (for SecretSpace-Client-Installer.exe)
 LICENSE         (installed beside the program)
