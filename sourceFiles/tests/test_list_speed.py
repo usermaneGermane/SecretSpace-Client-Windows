@@ -113,6 +113,10 @@ def settle(lst):
     assert lst._job is None
 
 
+#: How far one notch of the wheel scrolls.
+NOTCH_PX = 20 if entry_list.WINDOWS else 30
+
+
 def wheel(lst, notches):
     """Turn the mouse wheel, down for a positive number of notches."""
     for _ in range(abs(notches)):
@@ -328,7 +332,8 @@ def test_a_scroll_moves_the_sheet_and_not_the_rows_still_shown(app, placed):
         settle(lst)
         stayed = [row for _, eid, row in on_screen(app)
                   if before.get(eid) is row]
-        assert len(stayed) >= len(before) - 2
+        gone = abs(step) * NOTCH_PX // lst._slot_height() + 1
+        assert len(stayed) >= len(before) - gone > 0
         assert not [row for row in stayed if row in placed]
         assert placed.count(lst._sheet) == 1
         check_rows_match(app)
@@ -345,7 +350,7 @@ def test_scroll_steps_that_come_together_are_laid_out_once(
     if how == "wheel":
         wheel(lst, 40)
         wheel(lst, -10)
-        want = 30 * (20 if entry_list.WINDOWS else 30)
+        want = 30 * NOTCH_PX
     else:
         for part in range(1, 41):
             lst._on_scrollbar("moveto", part / 80)
