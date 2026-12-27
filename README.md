@@ -1649,9 +1649,11 @@ Worth knowing about, in the interest of not overselling this:
 - **Locking does not clear a copied password.** It stays pasteable until
   the 30-second auto-clear, so you can lock and then paste. Closing SecretSpace
   still clears it at once, since nothing would be left to clear it later.
-- **Clipboard auto-clear only clears the live clipboard.** Windows clipboard
-  history (Win+V) and cloud clipboard sync keep copies no application can
-  reach. Turn them off if that matters to you.
+- **Clipboard auto-clear only clears the live clipboard.** Since 5.4.0 a
+  copied secret carries the marks that keep it out of Windows' clipboard
+  history (Win+V) and cloud clipboard sync, and that most clipboard managers
+  respect. One that ignores them keeps its own copy, which SecretSpace cannot
+  reach; so does any program that reads the clipboard in those 30 seconds.
 - **A 2FA code next to its password is one factor, not two.** Anyone who
   opens your vault has both. That is the trade-off for convenience; keep
   your most important accounts (email, bank) on a phone authenticator. The
