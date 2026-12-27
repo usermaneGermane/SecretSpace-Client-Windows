@@ -88,8 +88,8 @@ class _Sheet(ctk.CTkBaseClass):
 
     A part of a row that scrolls into view is first filled with its frame's
     own colour. CustomTkinter leaves that one as it was when the look is
-    switched (a dark box flashed in the light list), so the sheet sets it
-    for everything on it."""
+    switched or the row's colour changes (a dark box flashed in the light
+    list), so :meth:`recolour` sets it."""
 
     def cget(self, attribute_name):
         if attribute_name == "fg_color":     # asked by the rows on it
@@ -97,9 +97,12 @@ class _Sheet(ctk.CTkBaseClass):
         return super().cget(attribute_name)
 
     def _draw(self, no_color_updates=False):
-        if no_color_updates:
-            return
-        stack = [self]
+        if not no_color_updates:
+            self.recolour(self)
+
+    def recolour(self, widget):
+        """Give ``widget`` and all in it the colour they lie on."""
+        stack = [widget]
         while stack:
             w = stack.pop()
             if isinstance(w, ctk.CTkBaseClass):
@@ -416,11 +419,14 @@ class EntryList:
                 self._build(slot, acc)
             if slot.acc is not acc or slot.index != index:
                 slot.index, slot.acc, slot.eid = index, acc, acc["id"]
+                was_selected = slot.row.selected
                 site, subtitle, when, where, show_where, dot = _described(
                     self.describe, acc)
                 fill_entry_row(slot.row, site, subtitle, when, where,
                                show_where, selected=slot.eid == self.selected,
                                dot=dot)
+                if slot.row.selected != was_selected:
+                    self._sheet.recolour(slot.row)
             else:
                 self._paint(slot)
             place = (index * slot_h + gap - self._base, row_h)
@@ -448,6 +454,7 @@ class EntryList:
         if row is not None and slot.eid is not None and row.selected != selected:
             row.configure(fg_color=SELECTED if selected else ROW_BG)
             row.selected = selected
+            self._sheet.recolour(row)
 
     def _screen_y(self, eid):
         """Where the row of ``eid`` is on screen, or None if it is not."""

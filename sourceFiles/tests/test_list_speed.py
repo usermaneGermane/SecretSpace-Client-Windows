@@ -172,6 +172,11 @@ def check_rows_match(app):
         assert screen_y(lst, row) == (index * slot_h + lst._slot_h[2]
                                       - lst.offset)
         assert int(row.place_info()["height"]) == lst._slot_h[1]
+        # The frames behind the parts, seen while a row scrolls in.
+        for part in (row, row.name.master, row.name, row.line,
+                     row.dot.master, row.stamp, row.where_label):
+            assert (gui.tk.Frame.cget(part, "bg")
+                    == part._apply_appearance_mode(part._bg_color))
     # ... and every place on screen has its row.
     first = lst.offset // slot_h
     last = min(len(lst.items) - 1,
@@ -758,9 +763,10 @@ def test_a_theme_switch_recolours_the_kept_rows(app):
     lst.scroll_to(lst._slot_height() * 100)
     mode = ctk.get_appearance_mode()
     try:
-        for name, n in (("light", 0), ("dark", 1)):
+        for name, n in (("dark", 1), ("light", 0), ("dark", 1)):
             ctk.set_appearance_mode(name)
             pump(app)
+            check_rows_match(app)
             assert (gui.tk.Frame.cget(lst._sheet, "bg").lower()
                     == lst.view._canvas.cget("bg").lower()
                     == theme.BG[n].lower())
@@ -769,11 +775,6 @@ def test_a_theme_switch_recolours_the_kept_rows(app):
                         else widgets_module.ROW_BG)[n]
                 assert fill_of(row).lower() == want.lower()
                 assert row.name._label.cget("fg") .lower() == theme.TEXT[n].lower()
-                # The frames behind the parts, seen while a row scrolls in.
-                for part in (row, row.name.master, row.name, row.line,
-                             row.dot.master, row.stamp, row.where_label):
-                    assert (gui.tk.Frame.cget(part, "bg").lower()
-                            == part._bg_color[n].lower())
             # Rows that show other entries later are filled in that mode.
             lst.scroll_to(lst.offset + 7 * lst._slot_height())
             check_rows_match(app)
