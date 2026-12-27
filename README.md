@@ -1326,8 +1326,10 @@ SecretSpace-Client-Windows/
     ├── dialogs.py       the modal dialogs
     ├── cli.py           the command line (cli_agent.py: its unlock session,
     │                    cli_clipboard.py: its clipboard)
+    ├── clipboard.py     the clipboard (Linux has its own): marks a secret
     ├── mcp_server.py    AI agents: the MCP server (ai_access.py: what the app
-    │                    answers and its log, ai_ui.py: its windows)
+    │                    answers and its log, ai_ui.py: its windows,
+    │                    run_program.py: which file a command runs)
     ├── browser_access.py  browser autofill: what the app answers, the pairing
     │                    and the log (browser_ui.py: its windows,
     │                    browser_host.py: the helper a browser starts,
