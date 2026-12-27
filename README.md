@@ -179,6 +179,13 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.3.9: the entry list scrolls cleanly
+
+Turning the mouse wheel quickly or dragging the scrollbar drew pieces of
+the rows over each other until the list stood still. It now moves as one
+piece. After a change between the light and the dark look, the old colour no
+longer shows behind rows that scroll into view.
+
 ## New in 5.3.8: autofill, AI agents and names in the account file
 
 - **Autofill** offers a login on its own site and the sites under it, no

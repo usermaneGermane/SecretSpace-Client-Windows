@@ -4,7 +4,8 @@ and show whatever entries are scrolled to, so the list costs the same for
 20 entries or 2000, and nothing fills in chunk after chunk. What 5.1.3 made
 fast stays fast: a refresh changes only the rows whose entry changed, a
 click paints only the two rows whose selection changed. An entry's history
-is built when asked for.
+is built when asked for. A scroll moves the sheet the rows lie on, not the
+rows, once per frame (SEC-61: rows were drawn over each other).
 
 The real window on a withdrawn Tk root: nothing is shown. A withdrawn
 window is never laid out at its size, so the list is given the height it
@@ -12,6 +13,7 @@ would have (LIST_PX).
 """
 
 import math
+import time
 
 import pytest
 
@@ -102,6 +104,29 @@ def pump(window):
     window.root.update_idletasks()
 
 
+def settle(lst):
+    """Run the event loop until the list has laid out the scroll steps it
+    was given."""
+    end = time.monotonic() + 5
+    while lst._job is not None and time.monotonic() < end:
+        lst.view.update()
+    assert lst._job is None
+
+
+def wheel(lst, notches):
+    """Turn the mouse wheel, down for a positive number of notches."""
+    for _ in range(abs(notches)):
+        lst._on_wheel(type("E", (), {
+            "delta": -120 if notches > 0 else 120,
+            "num": 5 if notches > 0 else 4})())
+
+
+def screen_y(lst, widget):
+    """Where a row is in the list's view: its place on the sheet, and the
+    sheet's."""
+    return sum(int(w.place_info()["y"]) for w in (lst._sheet, widget))
+
+
 def many(app, count):
     """``count`` entries in the personal vault (in memory only), listed."""
     personal = app.account.personal_id
@@ -144,8 +169,9 @@ def check_rows_match(app):
         assert row.selected == (eid == app._selected_id)
         assert row.cget("fg_color") == (theme.SELECTED if row.selected
                                         else widgets_module.ROW_BG)
-        y = int(row.place_info()["y"])
-        assert y == index * slot_h + lst._slot_h[2] - lst.offset
+        assert screen_y(lst, row) == (index * slot_h + lst._slot_h[2]
+                                      - lst.offset)
+        assert int(row.place_info()["height"]) == lst._slot_h[1]
     # ... and every place on screen has its row.
     first = lst.offset // slot_h
     last = min(len(lst.items) - 1,
@@ -231,6 +257,8 @@ def test_a_scroll_step_changes_one_row_at_most(app):
     assert lst.offset == lst._slot_height() * 50 + moved
     # Each entry that comes into view is shown in a row that left it.
     came_in = moved // lst._slot_height() + 1
+    settle(lst)
+    assert changed
     assert len({id(p) for p in changed}) <= came_in * 4
     check_rows_match(app)
 
@@ -250,7 +278,7 @@ def test_the_wheel_scrolls_as_the_scrolled_frame_did(app):
     # Every part of a row, and the empty space under the rows, scrolls.
     seq = "<MouseWheel>" if entry_list.WINDOWS else "<Button-4>"
     row = rows(app)[0]
-    for part in (lst.view, lst.view._canvas, row._canvas, row.name._label,
+    for part in (lst.view, lst.view._canvas, lst._sheet, row._canvas, row.name._label,
                  row.dot._canvas, row.where_label._label):
         assert gui.tk.Misc.bind(part, seq), part
 
@@ -262,12 +290,174 @@ def test_the_scrollbar_follows_and_drives_the_list(app):
     assert first == 0 and abs(last - lst._view_height() / total) < 1e-6
     lst._on_scrollbar("moveto", 0.5)           # dragging the scrollbar
     assert lst.offset == int(0.5 * total)
+    settle(lst)
     assert abs(lst.scrollbar.get()[0] - 0.5) < 1e-3
     check_rows_match(app)
     lst._on_scrollbar("scroll", 3, "units")    # the wheel over the scrollbar
     assert lst.offset == int(0.5 * total) + 3 * entry_list.UNIT_PX
     lst._on_scrollbar("moveto", 0)
     assert lst.offset == 0
+
+
+# ---------------------------------------------------------------------------
+# A scroll moves the sheet, once per frame (SEC-61)
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def placed(monkeypatch):
+    """Every widget the list places, in order."""
+    calls = []
+    real = gui.tk.Place.place_configure
+    monkeypatch.setattr(
+        gui.tk.Place, "place_configure",
+        lambda self, *a, **kw: calls.append(self) or real(self, *a, **kw))
+    return calls
+
+
+def test_a_scroll_moves_the_sheet_and_not_the_rows_still_shown(app, placed):
+    lst = many(app, 464)
+    lst.scroll_to(lst._slot_height() * 50 + 3)
+    for step in (1, 1, 4, -2, -5):
+        before = {eid: row for _, eid, row in on_screen(app)}
+        placed.clear()
+        wheel(lst, step)
+        settle(lst)
+        stayed = [row for _, eid, row in on_screen(app)
+                  if before.get(eid) is row]
+        assert len(stayed) >= len(before) - 2
+        assert not [row for row in stayed if row in placed]
+        assert placed.count(lst._sheet) == 1
+        check_rows_match(app)
+
+
+@pytest.mark.parametrize("how", ["wheel", "scrollbar"])
+def test_scroll_steps_that_come_together_are_laid_out_once(
+        app, monkeypatch, how):
+    lst = many(app, 464)
+    layouts = []
+    real = entry_list.EntryList._layout
+    monkeypatch.setattr(entry_list.EntryList, "_layout",
+                        lambda self: layouts.append(1) or real(self))
+    if how == "wheel":
+        wheel(lst, 40)
+        wheel(lst, -10)
+        want = 30 * (20 if entry_list.WINDOWS else 30)
+    else:
+        for part in range(1, 41):
+            lst._on_scrollbar("moveto", part / 80)
+        want = int(0.5 * 464 * lst._slot_height())
+    assert lst.offset == want and layouts == []
+    settle(lst)
+    assert lst.offset == want and layouts == [1]
+    check_rows_match(app)
+
+
+def test_scroll_steps_past_an_end_do_not_add_up(app):
+    lst = many(app, 464)
+    end = 464 * lst._slot_height() - lst._view_height()
+    lst.scroll_to(end - 10)
+    wheel(lst, 30)
+    assert lst.offset == end
+    wheel(lst, -1)                             # moves at once, not after 30
+    assert lst.offset < end
+    settle(lst)
+    check_rows_match(app)
+
+
+def test_the_first_step_after_a_pause_does_not_wait(app, monkeypatch):
+    lst = many(app, 464)
+    waits = []
+    real = lst.view.after
+    monkeypatch.setattr(lst.view, "after",
+                        lambda ms, f: waits.append(ms) or real(ms, f))
+    lst._laid_out = time.perf_counter() - 1
+    wheel(lst, 1)
+    settle(lst)
+    lst._laid_out = time.perf_counter() + 0.001     # just now
+    wheel(lst, 1)
+    assert waits[0] == 0 and waits[1] >= entry_list.FRAME_MS
+
+
+@pytest.mark.parametrize("count", [2500])
+def test_the_rows_are_right_far_down_a_long_list(app, count):
+    lst = many(app, count)
+    slot_h = lst._slot_height()
+    end = count * slot_h - lst._view_height()
+    assert end > 32767 * 2                     # more than a window can be
+    span = entry_list.SHEET_RANGE
+    bases = set()
+    for offset in (0, span - 1, span, span + 1, span + 2, span, span // 2,
+                   60000, 60000 + span // 2, 60000 + span, 60000 - span,
+                   end, end - 1, 40000, 1, 0, end):
+        lst.scroll_to(offset)
+        assert lst.offset == offset
+        check_rows_match(app)
+        bases.add(lst._base)
+        # The sheet covers the whole view and stays within what a window's
+        # coordinates can be.
+        sheet = lst._sheet.place_info()
+        y, height = int(sheet["y"]), int(sheet["height"])
+        assert y <= 0 and y + height >= lst._view_height()
+        assert -y < 32767 and height < 32767
+        for _, _, row in on_screen(app):
+            assert 0 <= int(row.place_info()["y"]) <= height - slot_h
+    assert len(bases) > 4
+    # Step by step over the end of a stretch, down and up again.
+    lst.scroll_to(lst._base - 3 * slot_h)
+    base = lst._base
+    lst.scroll_to(base + span - 30)
+    for notches in (1, 1, 1, 1, -1, -1, -1, -1):
+        wheel(lst, notches)
+        settle(lst)
+        check_rows_match(app)
+    assert lst._base != base
+
+
+def test_a_list_destroyed_with_a_scroll_waiting_is_quiet(root):
+    import customtkinter as ctk
+    frame = ctk.CTkFrame(root)
+    lst = entry_list.EntryList(frame, lambda a: (a["id"], "", "", "", False),
+                               lambda eid: None)
+    lst.set_items([{"id": str(i)} for i in range(500)], "0")
+    errors = []
+    before = root.tk.call("interp", "bgerror", "")
+    root.tk.call("interp", "bgerror", "",
+                 root.register(lambda *a: errors.append(a[0])))
+    try:
+        wheel(lst, 3)
+        assert lst._job is not None
+        frame.destroy()
+        assert lst._job is None
+        end = time.monotonic() + 0.1
+        while time.monotonic() < end:
+            root.update()
+        assert errors == []
+    finally:
+        root.tk.call("interp", "bgerror", "", before)
+
+
+def test_a_refresh_during_a_scroll_keeps_the_place(app, monkeypatch):
+    lst = many(app, 464)
+    lst.scroll_to(lst._slot_height() * 100)
+    _, eid, _ = on_screen(app)[6]
+    app._select(eid)
+    wheel(lst, 5)
+    at = lst._screen_y(eid)
+    offset = lst.offset
+    # Two entries less above it: its row stays where the wheel took it.
+    lst.set_items(lst.items[2:], eid)
+    assert lst._job is None
+    assert lst.offset == offset - 2 * lst._slot_height()
+    row = next(r for _, e, r in on_screen(app) if e == eid)
+    assert screen_y(lst, row) == at + lst._slot_h[2]
+    check_rows_match(app)
+    lst.view.update()
+    assert lst.offset == offset - 2 * lst._slot_height()
+    # A key pressed during a scroll is answered at once, too.
+    wheel(lst, 60)
+    lst.move_selection(1)
+    assert lst._job is None and app._selected_id in [
+        e for _, e, _ in on_screen(app)]
+    check_rows_match(app)
 
 
 def test_a_short_list_does_not_scroll(app, list_height):
@@ -543,6 +733,12 @@ def test_an_empty_search_shows_the_empty_box_and_no_rows(app):
     texts = [w.cget("text") for w in lst.empty_box.winfo_children()
              if isinstance(w, gui.ctk.CTkLabel)]
     assert texts[0] == "No matching accounts"
+    # The box is above the sheet (Tk lists the lowest first).
+    parts = gui.tk.Misc.winfo_children(lst.view)
+    order = [str(w) for w in lst.view.tk.splitlist(
+        lst.view.tk.call("winfo", "children", lst.view._w))]
+    assert lst._sheet in parts
+    assert order.index(str(lst._sheet)) < order.index(str(lst.empty_box))
     app.search_query = ""
     refresh(app)
     assert lst.empty_box is None
@@ -565,11 +761,19 @@ def test_a_theme_switch_recolours_the_kept_rows(app):
         for name, n in (("light", 0), ("dark", 1)):
             ctk.set_appearance_mode(name)
             pump(app)
+            assert (gui.tk.Frame.cget(lst._sheet, "bg").lower()
+                    == lst.view._canvas.cget("bg").lower()
+                    == theme.BG[n].lower())
             for row in rows(app):
                 want = (theme.SELECTED if row.selected
                         else widgets_module.ROW_BG)[n]
                 assert fill_of(row).lower() == want.lower()
                 assert row.name._label.cget("fg") .lower() == theme.TEXT[n].lower()
+                # The frames behind the parts, seen while a row scrolls in.
+                for part in (row, row.name.master, row.name, row.line,
+                             row.dot.master, row.stamp, row.where_label):
+                    assert (gui.tk.Frame.cget(part, "bg").lower()
+                            == part._bg_color[n].lower())
             # Rows that show other entries later are filled in that mode.
             lst.scroll_to(lst.offset + 7 * lst._slot_height())
             check_rows_match(app)
@@ -587,6 +791,9 @@ def test_the_rows_follow_the_displays_scaling(app):
         lst._layout()
         assert abs(lst._slot_height() - one * 1.5) <= 3
         check_rows_match(app)
+        lst.scroll_to(lst._slot_height() * 300 + 9)
+        check_rows_match(app)
+        lst.scroll_to(0)
     finally:
         ctk.set_widget_scaling(1.0)
         pump(app)

@@ -9,6 +9,15 @@ each the entry that is now at its place (:func:`widgets.fill_entry_row`
 changes only what differs). The scrollbar is driven by the number of
 entries, so 2000 entries cost what 20 do.
 
+The rows lie on one tall frame, the sheet, and scrolling moves the sheet
+alone (SEC-61). Moved one by one, a dozen windows were drawn over each
+other during a fast scroll: Windows copies a moved window's old pixels and
+draws it properly only when no input is waiting. A window cannot be as tall
+as a long list, so the sheet covers a stretch of it that starts at ``_base``
+and is laid somewhere else when the scrolling leaves that stretch. For the
+same reason the wheel and the scrollbar lay the list out once per frame
+(FRAME_MS), however many steps came in between.
+
 The rows behave as the rows of the scrolled frame before: the same scroll
 steps for the mouse wheel, the same scrollbar. Since 5.3.0 they are a dense
 list, edge to edge, a hairline under each (widgets.entry_row), with no gap
@@ -17,6 +26,7 @@ between them.
 
 import math
 import sys
+import time
 import tkinter as tk
 
 import customtkinter as ctk
@@ -42,6 +52,14 @@ SPARE_ROWS = 1
 ROW_GAP = 0
 ROW_INSET = 0
 
+#: How far the list scrolls on one stretch of the sheet, in pixels. The sheet
+#: is this and the list's height tall: far below the 32767 a window's
+#: coordinates can be.
+SHEET_RANGE = 8000
+
+#: The least time between two layouts while scrolling: about one frame.
+FRAME_MS = 16
+
 
 def _described(describe, acc):
     """What a row shows, as (site, subtitle, when, where, show_where, dot):
@@ -54,14 +72,40 @@ def _described(describe, acc):
 
 class _Slot:
     """One kept row and the entry it shows now."""
-    __slots__ = ("row", "index", "acc", "eid", "y")
+    __slots__ = ("row", "index", "acc", "eid", "place")
 
     def __init__(self):
         self.row = None
         self.index = None       # the position in the list it shows, or None
         self.acc = None         # the entry dict it was last filled from
         self.eid = None
-        self.y = None           # where it is placed, None while hidden
+        self.place = None       # (y on the sheet, height), None while hidden
+
+
+class _Sheet(ctk.CTkBaseClass):
+    """The frame the rows lie on: the colour behind it, in light and dark.
+    Not a CTkFrame, which would draw a canvas as tall as the sheet.
+
+    A part of a row that scrolls into view is first filled with its frame's
+    own colour. CustomTkinter leaves that one as it was when the look is
+    switched (a dark box flashed in the light list), so the sheet sets it
+    for everything on it."""
+
+    def cget(self, attribute_name):
+        if attribute_name == "fg_color":     # asked by the rows on it
+            return "transparent"
+        return super().cget(attribute_name)
+
+    def _draw(self, no_color_updates=False):
+        if no_color_updates:
+            return
+        stack = [self]
+        while stack:
+            w = stack.pop()
+            if isinstance(w, ctk.CTkBaseClass):
+                tk.Frame.configure(
+                    w, bg=self._apply_appearance_mode(w._bg_color))
+                stack.extend(tk.Misc.winfo_children(w))
 
 
 class EntryList:
@@ -87,6 +131,10 @@ class EntryList:
         self._slot_h = None             # (scaling, row height, gap) measured
         self.empty_box = None
         self._bar = None
+        self._base = 0                  # the offset the sheet starts at
+        self._sheet_place = None        # (y, height) of the sheet
+        self._job = None                # the layout a scroll step waits for
+        self._laid_out = 0.0            # when the last layout ended
 
         # The same parts as a CTkScrollableFrame(fg_color="transparent",
         # corner_radius=0): a frame with the view and the scrollbar in it.
@@ -97,14 +145,18 @@ class EntryList:
         self.view = ctk.CTkFrame(self.frame, width=200, height=200,
                                  corner_radius=0, fg_color="transparent")
         self.view.grid(row=0, column=0, sticky="nsew")
+        self._sheet = _Sheet(self.view)
         self.scrollbar = ctk.CTkScrollbar(self.frame, orientation="vertical",
                                           command=self._on_scrollbar)
         self.scrollbar.grid(row=0, column=1, sticky="nsew", padx=(0, BAR_EDGE))
 
         tk.Misc.bind(self.view, "<Configure>", lambda e: self._layout(),
                      add="+")
+        tk.Misc.bind(self.view, "<Destroy>", lambda e: self._cancel_job(),
+                     add="+")
         self._bind_wheel(self.view)
         self._bind_wheel(self.view._canvas)
+        self._bind_wheel(self._sheet)
         # The keyboard, while the list has it (a click on a row gives it).
         for seq, move in (("<Up>", -1), ("<Down>", 1),
                           ("<Prior>", "page-up"), ("<Next>", "page-down"),
@@ -185,21 +237,40 @@ class EntryList:
         self.offset = int(offset)
         self._layout()
 
+    def _scroll_soon(self, offset):
+        """A step of the wheel or the scrollbar: laid out in a moment,
+        together with the steps that follow within the same frame. The first
+        step after a pause waits for nothing but the event loop."""
+        self.offset = self._clamped(int(offset))
+        if self._job is None:
+            since = (time.perf_counter() - self._laid_out) * 1000
+            self._job = self.view.after(max(0, math.ceil(FRAME_MS - since)),
+                                        self._layout)
+
+    def _cancel_job(self):
+        if self._job is not None:
+            self.view.after_cancel(self._job)
+            self._job = None
+
+    def _clamped(self, offset):
+        total = len(self.items) * self._slot_height()
+        return max(0, min(offset, total - self._view_height()))
+
     def _on_scrollbar(self, how, amount, what=None):
         """The scrollbar's command, as a canvas's yview takes it."""
         total = len(self.items) * self._slot_height()
         if how == "moveto":
-            self.scroll_to(float(amount) * total)
+            self._scroll_soon(float(amount) * total)
         elif how == "scroll":
             step = (self._view_height() if what == "pages" else UNIT_PX)
-            self.scroll_to(self.offset + int(amount) * step)
+            self._scroll_soon(self.offset + int(amount) * step)
 
     def _on_wheel(self, event):
         if WINDOWS or event.num not in (4, 5):
             steps = -int(event.delta / 6)
         else:
             steps = -1 if event.num == 4 else 1
-        self.scroll_to(self.offset + steps * UNIT_PX)
+        self._scroll_soon(self.offset + steps * UNIT_PX)
 
     def _bind_wheel(self, widget):
         if WINDOWS:
@@ -295,7 +366,7 @@ class EntryList:
         an empty row afterwards would draw it twice)."""
         site, subtitle, when, where, show_where, dot = _described(
             self.describe, acc)
-        slot.row = entry_row(self.view, site, subtitle, when, where,
+        slot.row = entry_row(self._sheet, site, subtitle, when, where,
                              selected=acc is not None
                              and acc["id"] == self.selected,
                              on_click=lambda s=slot: self._clicked(s),
@@ -309,10 +380,11 @@ class EntryList:
     def _layout(self):
         """Put a kept row at every place on screen and show in it the
         entry of that place; hide the rest."""
+        self._cancel_job()               # this is the layout it waited for
         slot_h = self._slot_height()
         view_h = self._view_height()
         total = len(self.items) * slot_h
-        self.offset = max(0, min(self.offset, total - view_h))
+        self.offset = self._clamped(self.offset)
         bar = ((0.0, 1.0) if total <= view_h else
                (self.offset / total, (self.offset + view_h) / total))
         if bar != self._bar:             # each set() draws the scrollbar
@@ -331,6 +403,10 @@ class EntryList:
         last = min(len(self.items), (self.offset + view_h - 1) // slot_h + 1)
         _, row_h, gap = self._slot_h
         hair = self._scaled(ROW_INSET)
+        if not 0 <= self.offset - self._base <= SHEET_RANGE:
+            # Off this stretch: another one, with the offset in its middle.
+            self._base = (max(0, self.offset - SHEET_RANGE // 2)
+                          // slot_h * slot_h)
         used = set()
         for index in range(first, last):
             slot = self.slots[index % pool]
@@ -347,17 +423,24 @@ class EntryList:
                                dot=dot)
             else:
                 self._paint(slot)
-            y = index * slot_h + gap - self.offset
-            if slot.y != y:
+            place = (index * slot_h + gap - self._base, row_h)
+            if slot.place != place:
                 # Placed by Tk itself: CustomTkinter's place() takes no
                 # height and would scale the pixels a second time.
-                tk.Place.place_configure(slot.row, x=hair, y=y, relwidth=1,
-                                         width=-2 * hair, height=row_h)
-                slot.y = y
+                tk.Place.place_configure(slot.row, x=hair, y=place[0],
+                                         relwidth=1, width=-2 * hair,
+                                         height=row_h)
+                slot.place = place
         for slot in self.slots:
-            if id(slot) not in used and slot.y is not None:
+            if id(slot) not in used and slot.place is not None:
                 tk.Place.place_forget(slot.row)
-                slot.y, slot.index, slot.acc, slot.eid = None, None, None, None
+                slot.place = slot.index = slot.acc = slot.eid = None
+        sheet = (self._base - self.offset, SHEET_RANGE + view_h + slot_h)
+        if self._sheet_place != sheet:
+            tk.Place.place_configure(self._sheet, x=0, y=sheet[0], relwidth=1,
+                                     height=sheet[1])
+            self._sheet_place = sheet
+        self._laid_out = time.perf_counter()
 
     def _paint(self, slot):
         row = slot.row
@@ -378,4 +461,4 @@ class EntryList:
     def rows_on_screen(self):
         """(position, entry id, row) of every row shown, top first."""
         return sorted((s.index, s.eid, s.row) for s in self.slots
-                      if s.y is not None)
+                      if s.place is not None)

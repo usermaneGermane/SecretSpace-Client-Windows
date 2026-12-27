@@ -2,6 +2,15 @@
 
 Every released version of SecretSpace-Client-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases). From 5.3.6 on, a release's text is its file in [`release-notes/`](release-notes/). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## [5.3.9](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v5.3.9) - 2026-12-27
+
+### New in 5.3.9: the entry list scrolls cleanly
+
+- **Scrolling the entry list fast no longer smears it** (SEC-61). While you turned the mouse wheel quickly or dragged the scrollbar, pieces of the rows were drawn over each other until the list stood still. The list now moves as one piece. In a very fast scroll the rows that are just coming in at the edge can still take a moment to appear.
+- **Changing between the light and the dark look no longer leaves the old colour behind the rows.** It showed as a dark box for a moment when you scrolled in the light look, or a light one in the dark look.
+
+*Works with:* Server 5.0 and 5.1, and every 5.x app. No change to the vault format, the encryption or the sync. SecretSpace for Linux 5.3.8 has the same change.
+
 ## [5.3.8](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v5.3.8) - 2026-12-24
 
 ### New in 5.3.8: autofill, AI agents and names in the account file
