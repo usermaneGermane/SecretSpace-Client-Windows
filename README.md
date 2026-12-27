@@ -179,6 +179,13 @@ to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
 
+## New in 5.3.11: the entry list scrolls cleanly, however fast
+
+The whole entry list is now drawn as one picture instead of many small
+windows, so a fast scroll no longer leaves pieces of rows behind. A thin line
+separates the rows. A vault whose file on this computer is damaged no longer
+stops the sync of the others.
+
 ## New in 5.3.10: one vault that fails no longer stops the sync
 
 A sync used to end at the first vault with a problem, and the vaults after

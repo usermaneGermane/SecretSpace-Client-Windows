@@ -70,16 +70,27 @@ def entry_with_totp(app):
 # The list: no letter tiles
 # ---------------------------------------------------------------------------
 def test_the_list_rows_have_no_letter_tile(app):
-    rows = [row for _, _, row in app.entry_list.rows_on_screen()]
-    assert rows
-    tiles = {bg for bg, _, _ in theme.TILE_PALETTE}
-    for row in rows:
-        assert not hasattr(row, "tile")
-        assert not [w for w in labels(row) if len(w.cget("text")) == 1]
-        assert not [w for w in everything(row)
-                    if isinstance(w, (gui.ctk.CTkFrame, gui.ctk.CTkLabel))
-                    and w.cget("fg_color") in tiles]
-        assert row.name.cget("font").cget("weight") == "bold"
+    """No pastel letter tile; the name is bold and larger than the quiet
+    line under it; a hairline closes the row."""
+    lst = app.entry_list
+    get = lst.canvas.itemcget
+    colour = lst.view._apply_appearance_mode
+    tiles = {colour(bg) for bg, _, _ in theme.TILE_PALETTE}
+    shown = [row for _, _, row in lst.rows_on_screen()]
+    assert shown
+    for row in shown:
+        items = lst.canvas.find_withtag(row.tag)
+        assert not [i for i in items if i not in row.dots
+                    and lst.canvas.type(i) == "text"
+                    and len(get(i, "text")) == 1]
+        assert not {get(i, "fill") for i in items} & tiles
+        top, bottom = lst.canvas.coords(row.rule)[1::2]
+        assert bottom - top == lst._scaled(1)
+        assert get(row.rule, "fill") == colour(theme.HAIRLINE)
+    name, line = lst._fonts["name"].actual(), lst._fonts["line"].actual()
+    assert name["weight"] == "bold" and line["weight"] == "normal"
+    assert (lst._fonts["name"].metrics("linespace")
+            > lst._fonts["line"].metrics("linespace"))
 
 
 def test_the_list_is_dense(app):
@@ -87,15 +98,19 @@ def test_the_list_is_dense(app):
     66-px cards of 5.2 plus their gaps (74 px a slot)."""
     lst = app.entry_list
     scale = lst.view._get_widget_scaling()
-    assert lst._slot_h[2] == 0                       # no gap between rows
     assert lst._slot_height() <= 60 * scale
 
 
 def test_each_row_shows_its_vaults_dot(app):
-    for _, eid, row in app.entry_list.rows_on_screen():
+    lst = app.entry_list
+    get = lst.canvas.itemcget
+    for _, eid, row in lst.rows_on_screen():
         home = app._vault_id_of(eid)
-        assert row.dot.cget("fg_color") == app.vault_colour(home)
-        assert row.where_label.cget("text") == app.vault_name(home)
+        for dot in row.dots:
+            assert get(dot, "state") == "normal"
+            assert get(dot, "fill") == lst.view._apply_appearance_mode(
+                app.vault_colour(home))
+        assert get(row.where, "text") == app.vault_name(home)
     assert app.vault_colour(app.account.personal_id) == theme.VAULT_DOTS[0]
 
 

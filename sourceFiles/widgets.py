@@ -16,10 +16,10 @@ from types import SimpleNamespace
 
 import customtkinter as ctk
 
-from theme import (WARN, SELECTED, T, SP, R, ON_DANGER, TOOLTIP_BG, TOOLTIP_TEXT,
+from theme import (WARN, T, SP, R, ON_DANGER, TOOLTIP_BG, TOOLTIP_TEXT,
                    tile_colors, strength_color, F, FONT, BG, HEADER_BG, CARD,
                    TEXT, MUTED, GREEN, GREEN_HOVER, DANGER, DANGER_HOVER,
-                   INPUT_BG, BORDER, CARD_HOVER, ON_ACCENT, HAIRLINE, CARD_LINE)
+                   INPUT_BG, BORDER, CARD_HOVER, ON_ACCENT, CARD_LINE)
 from password_generator import estimate_strength
 
 
@@ -565,8 +565,7 @@ def confirm(root, title, message, danger=True, icon_path=None,
 
 
 # ---------------------------------------------------------------------------
-# A toast and a list row: the main window's, here so the Lab gallery shows
-# the real ones
+# A toast: the main window's, here so the Lab gallery shows the real one
 # ---------------------------------------------------------------------------
 #: A toast's height (a main button's), and its gap above the bottom edge.
 TOAST_HEIGHT = 40
@@ -600,96 +599,3 @@ def toast_pill(parent, message, kind="info", on_card=False, room=0):
     if width % 2:
         pill.configure(width=(width + 1) / pill._get_widget_scaling())
     return pill
-
-
-#: An entry's row when it is not the selected one: the window's colour.
-#: Rows are a list with a hairline under each, not cards (5.3.0).
-ROW_BG = BG
-
-
-def set_where_shown(row, shown):
-    """Show or hide the vault's dot and name on a row of :func:`entry_row`."""
-    if shown:
-        row.dot.grid(row=1, column=0, sticky="e", padx=(0, SP.xs + SP.hair))
-        row.where_label.grid(row=1, column=1, sticky="e")
-    else:
-        row.dot.grid_remove()
-        row.where_label.grid_remove()
-
-
-def entry_row(parent, site, subtitle, when, where="", selected=False,
-              on_click=None, show_where=True, dot=None):
-    """
-    One entry in the main window's list: the site in bold, the line under
-    it, and on the right when it changed (and, with several vaults showing,
-    the vault's dot and name). A hairline closes it at the bottom. The
-    texts come ready to show; the caller places the row. A click anywhere
-    on it calls on_click().
-
-    ``row.where_label`` is the vault's name, shown only with ``where`` and
-    ``show_where``; ``row.dot`` its colour (``dot``). The list keeps a few
-    rows and shows other entries in them with :func:`fill_entry_row`
-    instead of building new ones.
-    """
-    row = ctk.CTkFrame(parent, corner_radius=0,
-                       fg_color=SELECTED if selected else ROW_BG)
-    row.grid_columnconfigure(0, weight=1)
-    # A row given more height than it asks for keeps its parts centred.
-    row.grid_rowconfigure(0, weight=1)
-    info = ctk.CTkFrame(row, fg_color="transparent")
-    info.grid(row=0, column=0, sticky="ew", padx=(SP.l, SP.s), pady=SP.s)
-    row.name = ctk.CTkLabel(info, text=site, anchor="w", height=20,
-                            font=F(T.lead, "bold"), text_color=TEXT)
-    row.name.pack(anchor="w", fill="x")
-    row.line = ctk.CTkLabel(info, text=subtitle, anchor="w", height=18,
-                            font=F(T.label), text_color=MUTED)
-    row.line.pack(anchor="w", fill="x")
-    side = ctk.CTkFrame(row, fg_color="transparent")
-    side.grid(row=0, column=1, sticky="e", padx=(SP.s, SP.l))
-    row.stamp = ctk.CTkLabel(side, text=when, font=F(T.small), height=18,
-                             text_color=MUTED)
-    row.stamp.grid(row=0, column=0, columnspan=2, sticky="e")
-    row.dot = ctk.CTkFrame(side, width=8, height=8, corner_radius=R.dot,
-                           fg_color=dot or MUTED)
-    row.where_label = ctk.CTkLabel(side, text=where, font=F(T.small),
-                                   text_color=MUTED, height=18)
-    show_where = bool(where and show_where)
-    set_where_shown(row, show_where)
-    row.rule = ctk.CTkFrame(row, height=1, corner_radius=0, fg_color=HAIRLINE)
-    row.rule.grid(row=1, column=0, columnspan=2, sticky="ew")
-    row.selected = selected
-    row.shown = (site, subtitle, when, where, show_where, dot)
-    if on_click:
-        for w in (row, info, row.name, row.line, side, row.stamp, row.dot,
-                  row.where_label, row.rule):
-            w.bind("<Button-1>", lambda e=None: on_click())
-    return row
-
-
-def fill_entry_row(row, site, subtitle, when, where="", show_where=True,
-                   selected=None, dot=None):
-    """
-    Show another entry (or a changed one) in a row made by
-    :func:`entry_row`. Only what differs from what the row shows now is
-    changed: each change redraws a part of the row (a few ms), so a row
-    that shows the same thing costs nothing. ``selected`` None leaves the
-    row's colour as it is.
-    """
-    shown = (site, subtitle, when, where, bool(where and show_where), dot)
-    old = row.shown
-    if old[0] != site:
-        row.name.configure(text=site)
-    if old[1] != subtitle:
-        row.line.configure(text=subtitle)
-    if old[2] != when:
-        row.stamp.configure(text=when)
-    if old[3] != where:
-        row.where_label.configure(text=where)
-    if old[5] != dot:
-        row.dot.configure(fg_color=dot or MUTED)
-    if old[4] != shown[4]:
-        set_where_shown(row, shown[4])
-    row.shown = shown
-    if selected is not None and selected != row.selected:
-        row.configure(fg_color=SELECTED if selected else ROW_BG)
-        row.selected = selected

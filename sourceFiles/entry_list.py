@@ -1,38 +1,39 @@
 """
-The main window's list of entries, built for the rows on screen only (5.1.4).
+The main window's list of entries, drawn for the rows on screen only (5.1.4)
+and on one canvas (5.3.11).
 
-A row of the list is a dozen CustomTkinter widgets and takes 15-30 ms to
-build, so building one per entry made a long vault fill in chunk after chunk
-(464 entries: 8-17 s). Here a few rows -- as many as the list's height holds,
-and one more -- are built once and kept: scrolling moves them and shows in
-each the entry that is now at its place (:func:`widgets.fill_entry_row`
-changes only what differs). The scrollbar is driven by the number of
-entries, so 2000 entries cost what 20 do.
+A row used to be a dozen CustomTkinter widgets, each a window of its own.
+Windows moves a window by copying its old pixels and draws it properly only
+when no input is waiting, so a fast scroll left pieces of rows drawn over
+each other (SEC-61; 5.3.9 moved fewer windows, which made it rarer). Now a
+row is a few texts and shapes on one canvas. Tk draws a canvas into memory
+first and puts the finished picture on screen, so there is nothing to copy
+and never half a row.
 
-The rows lie on one tall frame, the sheet, and scrolling moves the sheet
-alone (SEC-61). Moved one by one, a dozen windows were drawn over each
-other during a fast scroll: Windows copies a moved window's old pixels and
-draws it properly only when no input is waiting. A window cannot be as tall
-as a long list, so the sheet covers a stretch of it that starts at ``_base``
-and is laid somewhere else when the scrolling leaves that stretch. For the
-same reason the wheel and the scrollbar lay the list out once per frame
-(FRAME_MS), however many steps came in between.
+A few rows -- as many as the list's height holds, and one more -- are made
+once and kept: scrolling moves them and shows in each the entry that is now
+at its place, changing only what differs. The scrollbar is driven by the
+number of entries, so 2000 entries cost what 20 do. The wheel and the
+scrollbar lay the list out once per frame (FRAME_MS), however many steps
+came in between.
 
-The rows behave as the rows of the scrolled frame before: the same scroll
-steps for the mouse wheel, the same scrollbar. Since 5.3.0 they are a dense
-list, edge to edge, a hairline under each (widgets.entry_row), with no gap
-between them.
+The rows are a dense list, edge to edge, a hairline under each (5.3.0): the
+site in bold, the line under it, and on the right when it changed and, with
+several vaults showing, the vault's dot and name.
 """
 
 import math
 import sys
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 
 import customtkinter as ctk
 
-from theme import SP, SELECTED
-from widgets import entry_row, fill_entry_row, set_where_shown, ROW_BG
+from theme import BG, F, HAIRLINE, MUTED, R, SELECTED, SP, T, TEXT
+
+#: An entry's row when it is not the selected one: the window's colour.
+ROW_BG = BG
 
 #: How far one step of the mouse wheel goes, as CTkScrollableFrame scrolls:
 #: on Windows the wheel's delta / 6 pixels (20 a notch), elsewhere 30 pixels
@@ -47,15 +48,12 @@ BAR_EDGE = 1
 #: one cut at the bottom are both on show).
 SPARE_ROWS = 1
 
-#: The space above and below each row, and at its sides (points): none,
-#: since the rows are a list (5.3.0).
-ROW_GAP = 0
-ROW_INSET = 0
-
-#: How far the list scrolls on one stretch of the sheet, in pixels. The sheet
-#: is this and the list's height tall: far below the 32767 a window's
-#: coordinates can be.
-SHEET_RANGE = 8000
+#: The height of a row's lines (points): the site, and each of the others.
+NAME_LINE = 20
+LINE = 18
+#: The vault's dot, and the space between it and the vault's name.
+DOT = 2 * R.dot
+DOT_GAP = SP.xs + SP.hair
 
 #: The least time between two layouts while scrolling: about one frame.
 FRAME_MS = 16
@@ -79,36 +77,24 @@ class _Slot:
         self.index = None       # the position in the list it shows, or None
         self.acc = None         # the entry dict it was last filled from
         self.eid = None
-        self.place = None       # (y on the sheet, height), None while hidden
+        self.place = None       # (y in the view, width), None while hidden
 
 
-class _Sheet(ctk.CTkBaseClass):
-    """The frame the rows lie on: the colour behind it, in light and dark.
-    Not a CTkFrame, which would draw a canvas as tall as the sheet.
+class _Row:
+    """The canvas items of one row, and what they show."""
+    __slots__ = ("tag", "back", "name", "line", "stamp", "dots", "where",
+                 "rule", "shown", "selected")
 
-    A part of a row that scrolls into view is first filled with its frame's
-    own colour. CustomTkinter leaves that one as it was when the look is
-    switched or the row's colour changes (a dark box flashed in the light
-    list), so :meth:`recolour` sets it."""
 
-    def cget(self, attribute_name):
-        if attribute_name == "fg_color":     # asked by the rows on it
-            return "transparent"
-        return super().cget(attribute_name)
+class _View(ctk.CTkFrame):
+    """The frame around the canvas; it hears of a change of the look (light
+    or dark) and of the display's scaling, and passes it on."""
+    restyle = None
 
     def _draw(self, no_color_updates=False):
-        if not no_color_updates:
-            self.recolour(self)
-
-    def recolour(self, widget):
-        """Give ``widget`` and all in it the colour they lie on."""
-        stack = [widget]
-        while stack:
-            w = stack.pop()
-            if isinstance(w, ctk.CTkBaseClass):
-                tk.Frame.configure(
-                    w, bg=self._apply_appearance_mode(w._bg_color))
-                stack.extend(tk.Misc.winfo_children(w))
+        super()._draw(no_color_updates)
+        if self.restyle is not None:
+            self.restyle()
 
 
 class EntryList:
@@ -131,11 +117,11 @@ class EntryList:
         self.selected = None
         self.offset = 0                 # pixels scrolled from the top
         self.slots = []
-        self._slot_h = None             # (scaling, row height, gap) measured
+        self._style = None              # (scaling, look) the rows are drawn in
+        self._fonts = {}
+        self._shown_offset = 0          # the offset of the last layout
         self.empty_box = None
         self._bar = None
-        self._base = 0                  # the offset the sheet starts at
-        self._sheet_place = None        # (y, height) of the sheet
         self._job = None                # the layout a scroll step waits for
         self._laid_out = 0.0            # when the last layout ended
 
@@ -145,10 +131,13 @@ class EntryList:
                                   fg_color="transparent")
         self.frame.grid_columnconfigure(0, weight=1)
         self.frame.grid_rowconfigure(0, weight=1)
-        self.view = ctk.CTkFrame(self.frame, width=200, height=200,
-                                 corner_radius=0, fg_color="transparent")
+        self.view = _View(self.frame, width=200, height=200,
+                          corner_radius=0, fg_color="transparent")
         self.view.grid(row=0, column=0, sticky="nsew")
-        self._sheet = _Sheet(self.view)
+        self.canvas = ctk.CTkCanvas(self.view, bd=0, highlightthickness=0,
+                                    takefocus=0, width=1, height=1)
+        self.canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        self.canvas.bind("<Button-1>", self._on_click)
         self.scrollbar = ctk.CTkScrollbar(self.frame, orientation="vertical",
                                           command=self._on_scrollbar)
         self.scrollbar.grid(row=0, column=1, sticky="nsew", padx=(0, BAR_EDGE))
@@ -159,7 +148,7 @@ class EntryList:
                      add="+")
         self._bind_wheel(self.view)
         self._bind_wheel(self.view._canvas)
-        self._bind_wheel(self._sheet)
+        self._bind_wheel(self.canvas)
         # The keyboard, while the list has it (a click on a row gives it).
         for seq, move in (("<Up>", -1), ("<Down>", 1),
                           ("<Prior>", "page-up"), ("<Next>", "page-down"),
@@ -167,6 +156,8 @@ class EntryList:
             tk.Misc.bind(self.view, seq,
                          lambda e, m=move: self.move_selection(m) or "break")
         tk.Misc.bind(self.view, "<KeyPress>", self._on_key, add="+")
+        self._restyle()
+        self.view.restyle = self._restyle
 
     # ------------------------------------------------------------------
     # What is listed
@@ -189,7 +180,7 @@ class EntryList:
         # What an entry's row shows may have changed with the entry left in
         # the same dict (an edit), or around it (a vault renamed or shared):
         # every row on screen is filled again -- a row whose texts are the
-        # same is not touched (fill_entry_row).
+        # same is not touched (_fill).
         for slot in self.slots:
             slot.acc = None
         if top:
@@ -248,7 +239,13 @@ class EntryList:
         if self._job is None:
             since = (time.perf_counter() - self._laid_out) * 1000
             self._job = self.view.after(max(0, math.ceil(FRAME_MS - since)),
-                                        self._layout)
+                                        self._on_frame)
+
+    def _on_frame(self):
+        """The layout the scroll steps waited for, drawn at once: left to
+        Tk it would wait until no more steps come in."""
+        self._layout()
+        self.canvas.update_idletasks()
 
     def _cancel_job(self):
         if self._job is not None:
@@ -316,10 +313,17 @@ class EntryList:
             self.on_type(event.char)
             return "break"
 
-    def _clicked(self, slot):
+    def _on_click(self, event):
+        """The row under the mouse, as the list is drawn (a scroll step may
+        be waiting)."""
+        index = (self._shown_offset + event.y) // self._slot_height()
+        if 0 <= index < len(self.items):
+            self._clicked(self.items[index]["id"])
+
+    def _clicked(self, eid):
         self.view.focus_set()
-        if slot.eid is not None and slot.eid != self.selected:
-            self.on_select(slot.eid)
+        if eid != self.selected:
+            self.on_select(eid)
 
     # ------------------------------------------------------------------
     # Laying the rows out
@@ -336,49 +340,155 @@ class EntryList:
     def _scaled(self, value):
         return round(self.view._apply_widget_scaling(value))
 
+    def _colour(self, pair):
+        return self.view._apply_appearance_mode(pair)
+
+    def _restyle(self):
+        """The look or the display's scaling changed: every row is drawn in
+        the new one."""
+        style = (self.view._get_widget_scaling(), ctk.get_appearance_mode())
+        if style == self._style:
+            return
+        self._style = style
+        self._fonts = {
+            part: tkfont.Font(self.canvas,
+                              font=self.view._apply_font_scaling(font))
+            for part, font in (("name", F(T.lead, "bold")),
+                               ("line", F(T.label)), ("side", F(T.small)))}
+        self.canvas.configure(bg=self._colour(ROW_BG))
+        self.canvas.delete("row")
+        for slot in self.slots:
+            slot.row = slot.place = slot.index = slot.acc = None
+        self._layout()
+
+    def _line_height(self, part, points):
+        """A line of text: its height by design, or the letters' if they
+        need more."""
+        return max(self._scaled(points),
+                   self._fonts[part].metrics("linespace"))
+
     def _slot_height(self):
-        """A row's height and the gap above and below it, in pixels. The
-        row is measured once (and again when the display's scaling
-        changes): every row is the same height."""
-        scaling = self.view._get_widget_scaling()
-        if self._slot_h is None or self._slot_h[0] != scaling:
-            if not self.slots or self.slots[0].row is None:
-                self._build(self._slot(0),
-                            self.items[0] if self.items else None)
-            row = self.slots[0].row
-            # Measured with the vault's name shown, the tallest a row is.
-            label = row.where_label
-            shown = bool(label.winfo_manager())
-            if not shown:
-                set_where_shown(row, True)
-            row.update_idletasks()
-            height = row.winfo_reqheight()
-            if not shown:
-                set_where_shown(row, False)
-            self._slot_h = (scaling, height, self._scaled(ROW_GAP))
-        _, height, gap = self._slot_h
-        return height + 2 * gap
+        """A row's height in pixels: its lines, the space around them and
+        the hairline. Every row is the same height."""
+        name = self._line_height("name", NAME_LINE)
+        line = self._line_height("line", LINE)
+        return name + line + 2 * self._scaled(SP.s) + self._scaled(1)
 
     def _slot(self, n):
         while len(self.slots) <= n:
             self.slots.append(_Slot())
         return self.slots[n]
 
-    def _build(self, slot, acc=None):
-        """Make the row of a slot, showing ``acc`` from the start (filling
-        an empty row afterwards would draw it twice)."""
-        site, subtitle, when, where, show_where, dot = _described(
-            self.describe, acc)
-        slot.row = entry_row(self._sheet, site, subtitle, when, where,
-                             selected=acc is not None
-                             and acc["id"] == self.selected,
-                             on_click=lambda s=slot: self._clicked(s),
-                             show_where=show_where, dot=dot)
-        stack = [slot.row]
-        while stack:
-            w = stack.pop()
-            self._bind_wheel(w)
-            stack.extend(tk.Misc.winfo_children(w))   # CTkFrame hides its canvas
+    def _set(self, item, **what):
+        """Change what an item shows."""
+        self.canvas.itemconfigure(item, **what)
+
+    def _build(self, slot):
+        """Make the items of a slot, hidden and empty."""
+        row = slot.row = _Row()
+        row.tag = f"row{self.slots.index(slot)}"
+        tags = ("row", row.tag)
+        make = self.canvas.create_text
+
+        def text(font, colour, anchor):
+            return make(0, 0, text="", anchor=anchor, tags=tags,
+                        font=self._fonts[font], fill=self._colour(colour))
+        row.back = self.canvas.create_rectangle(
+            0, 0, 0, 0, width=0, tags=tags, fill=self._colour(ROW_BG))
+        row.name = text("name", TEXT, "w")
+        row.line = text("line", MUTED, "w")
+        row.stamp = text("side", MUTED, "e")
+        row.where = text("side", MUTED, "e")
+        radius = self._scaled(DOT) / 2
+        if ctk.DrawEngine.preferred_drawing_method == "font_shapes":
+            # A smooth circle, as CustomTkinter draws one.
+            row.dots = [self.canvas.create_aa_circle(
+                0, 0, round(radius), angle=angle, tags=tags,
+                fill=self._colour(MUTED)) for angle in (0, 90)]
+        else:
+            row.dots = [self.canvas.create_oval(
+                0, 0, 0, 0, width=0, tags=tags, fill=self._colour(MUTED))]
+        row.rule = self.canvas.create_rectangle(
+            0, 0, 0, 0, width=0, tags=tags, fill=self._colour(HAIRLINE))
+        row.shown = ("", "", "", "", False, None)
+        row.selected = False
+
+    def _fit(self, part, text, room):
+        """``text``, or as much of its start as ``room`` pixels hold."""
+        measure = self._fonts[part].measure
+        if not text or measure(text) <= room:
+            return text
+        low, high = 0, len(text)
+        while low < high:
+            half = (low + high + 1) // 2
+            if measure(text[:half].rstrip() + "…") <= room:
+                low = half
+            else:
+                high = half - 1
+        return text[:low].rstrip() + "…" if low else ""
+
+    def _fill(self, row, shown, width, wide):
+        """Show an entry's texts in a row ``width`` pixels wide. ``wide``: the
+        width is not the one its texts were cut for."""
+        site, subtitle, when, where, show_where, dot = shown
+        old = row.shown
+        if shown == old and not wide:
+            return
+        side = self._side_width(shown)
+        room = width - side - 2 * self._scaled(SP.l) - self._scaled(SP.s)
+        refit = wide or side != self._side_width(old)
+        if refit or old[0] != site:
+            self._set(row.name, text=self._fit("name", site, room))
+        if refit or old[1] != subtitle:
+            self._set(row.line, text=self._fit("line", subtitle, room))
+        if old[2] != when:
+            self._set(row.stamp, text=when)
+        if (old[3], old[4]) != (where, show_where):
+            self._set(row.where, text=where if show_where else "")
+        if old[5] != dot:
+            for item in row.dots:
+                self._set(item, fill=self._colour(dot or MUTED))
+        row.shown = shown
+
+    def _side_width(self, shown):
+        """The width of a row's right-hand part: when, and dot and vault."""
+        _, _, when, where, show_where, _ = shown
+        measure = self._fonts["side"].measure
+        vault = (self._scaled(DOT) + self._scaled(DOT_GAP) + measure(where)
+                 if show_where else 0)
+        return max(measure(when), vault)
+
+    def _put(self, row, y, width):
+        """Lay a row's items out with its top at ``y``."""
+        coords = self.canvas.coords
+        name_h = self._line_height("name", NAME_LINE)
+        line_h = self._line_height("line", LINE)
+        side_h = self._line_height("side", LINE)
+        height, rule = self._slot_height(), self._scaled(1)
+        pad, left = self._scaled(SP.s), self._scaled(SP.l)
+        right = width - left
+        coords(row.back, 0, y, width, y + height)
+        coords(row.rule, 0, y + height - rule, width, y + height)
+        coords(row.name, left, y + pad + name_h / 2)
+        coords(row.line, left, y + pad + name_h + line_h / 2)
+        # The right-hand lines are centred on the row.
+        top = y + (height - rule - (2 if row.shown[4] else 1) * side_h) / 2
+        coords(row.stamp, right - 1, top + side_h / 2)
+        middle = top + side_h * 3 / 2
+        coords(row.where, right - 1, middle)
+        size = self._scaled(DOT)
+        x = (right - 2 - self._fonts["side"].measure(row.shown[3])
+             - self._scaled(DOT_GAP) - size / 2)
+        for item in row.dots:
+            if len(row.dots) == 2:
+                coords(item, x, middle)
+            else:
+                coords(item, x - size / 2, middle - size / 2,
+                       x + size / 2, middle + size / 2)
+            self._show(item, row.shown[4])
+
+    def _show(self, item, shown):
+        self.canvas.itemconfigure(item, state="normal" if shown else "hidden")
 
     def _layout(self):
         """Put a kept row at every place on screen and show in it the
@@ -386,6 +496,7 @@ class EntryList:
         self._cancel_job()               # this is the layout it waited for
         slot_h = self._slot_height()
         view_h = self._view_height()
+        width = max(self.view.winfo_width(), self._scaled(200))
         total = len(self.items) * slot_h
         self.offset = self._clamped(self.offset)
         bar = ((0.0, 1.0) if total <= view_h else
@@ -404,62 +515,53 @@ class EntryList:
         pool = len(self.slots)
         first = self.offset // slot_h
         last = min(len(self.items), (self.offset + view_h - 1) // slot_h + 1)
-        _, row_h, gap = self._slot_h
-        hair = self._scaled(ROW_INSET)
-        if not 0 <= self.offset - self._base <= SHEET_RANGE:
-            # Off this stretch: another one, with the offset in its middle.
-            self._base = (max(0, self.offset - SHEET_RANGE // 2)
-                          // slot_h * slot_h)
         used = set()
         for index in range(first, last):
             slot = self.slots[index % pool]
             used.add(id(slot))
             acc = self.items[index]
             if slot.row is None:
-                self._build(slot, acc)
-            if slot.acc is not acc or slot.index != index:
+                self._build(slot)
+            row = slot.row
+            place = (index * slot_h - self.offset, width)
+            before = row.shown
+            if (slot.acc is not acc or slot.index != index
+                    or slot.place is None or slot.place[1] != width):
                 slot.index, slot.acc, slot.eid = index, acc, acc["id"]
-                was_selected = slot.row.selected
                 site, subtitle, when, where, show_where, dot = _described(
                     self.describe, acc)
-                fill_entry_row(slot.row, site, subtitle, when, where,
-                               show_where, selected=slot.eid == self.selected,
-                               dot=dot)
-                if slot.row.selected != was_selected:
-                    self._sheet.recolour(slot.row)
-            else:
-                self._paint(slot)
-            place = (index * slot_h + gap - self._base, row_h)
-            if slot.place != place:
-                # Placed by Tk itself: CustomTkinter's place() takes no
-                # height and would scale the pixels a second time.
-                tk.Place.place_configure(slot.row, x=hair, y=place[0],
-                                         relwidth=1, width=-2 * hair,
-                                         height=row_h)
+                self._fill(row, (site, subtitle, when, where,
+                                 bool(where and show_where), dot), width,
+                           slot.place is None or slot.place[1] != width)
+            self._paint(slot)
+            if slot.place != place or row.shown != before:
+                if slot.place is None:
+                    self._show(row.tag, True)
+                if (slot.place is None or slot.place[1] != width
+                        or row.shown[3:5] != before[3:5]):
+                    self._put(row, place[0], width)
+                elif slot.place != place:
+                    self.canvas.move(row.tag, 0, place[0] - slot.place[0])
                 slot.place = place
         for slot in self.slots:
             if id(slot) not in used and slot.place is not None:
-                tk.Place.place_forget(slot.row)
+                self._show(slot.row.tag, False)
                 slot.place = slot.index = slot.acc = slot.eid = None
-        sheet = (self._base - self.offset, SHEET_RANGE + view_h + slot_h)
-        if self._sheet_place != sheet:
-            tk.Place.place_configure(self._sheet, x=0, y=sheet[0], relwidth=1,
-                                     height=sheet[1])
-            self._sheet_place = sheet
+        self._shown_offset = self.offset
         self._laid_out = time.perf_counter()
 
     def _paint(self, slot):
         row = slot.row
         selected = slot.eid == self.selected
         if row is not None and slot.eid is not None and row.selected != selected:
-            row.configure(fg_color=SELECTED if selected else ROW_BG)
+            self._set(row.back,
+                      fill=self._colour(SELECTED if selected else ROW_BG))
             row.selected = selected
-            self._sheet.recolour(row)
 
     def _screen_y(self, eid):
         """Where the row of ``eid`` is on screen, or None if it is not."""
         index = self._index.get(eid)
-        if index is None or self._slot_h is None:
+        if index is None:
             return None
         y = index * self._slot_height() - self.offset
         return y if -self._slot_height() < y < self._view_height() else None
