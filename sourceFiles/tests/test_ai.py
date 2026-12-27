@@ -557,6 +557,67 @@ def test_hide():
                                           [key])
 
 
+@pytest.mark.parametrize("user", ["", "a", "ab", "abc", "admin", "üser"])
+@pytest.mark.parametrize("after", ["", "\n", "@host", "x"])
+@pytest.mark.parametrize("secret", [SECRET, "hunter22", "abcd"])
+def test_hide_base64_of_a_longer_text(user, after, secret):
+    """The Authorization header of "user:password", at any alignment."""
+    raw = f"{user}:{secret}{after}".encode()
+    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+        coded = encode(raw).decode()
+        for form in (coded, coded.rstrip("=")):
+            said = ai_access.hide(f"Authorization: Basic {form}\nnext", [secret])
+            head, _, tail = said.partition("\n")
+            left = head.removeprefix("Authorization: Basic ")
+            assert tail == "next" and "[hidden]" in left
+            # What stays, if anything, says nothing of the password.
+            rest = left.replace("[hidden]", "")
+            kept = base64.urlsafe_b64decode(
+                (rest[:len(rest) // 4 * 4]).replace("+", "-").replace("/", "_"))
+            assert f"{user}:".encode().startswith(kept), left
+
+
+def test_hide_wrapped_base64():
+    long = "correct horse battery staple " * 5
+    raw = ("someone@example.org:" + long).encode()
+    for width, end in ((76, "\n"), (64, "\r\n")):
+        coded = base64.b64encode(raw).decode()
+        wrapped = end.join(coded[i:i + width]
+                           for i in range(0, len(coded), width))
+        said = ai_access.hide(f"before\n{wrapped}\nafter", [long])
+        assert said.startswith("before\n") and said.endswith("\nafter")
+        for i in range(30, len(coded) - 12, 4):
+            assert coded[i:i + 12] not in said.replace("\r", "").replace("\n", "")
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be",
+                                      "cp1252", "cp850"])
+def test_hide_output_that_is_not_utf_8(encoding):
+    for secret in (SECRET, "hunter22"):
+        raw = f"token={secret};\r\n".encode(encoding)
+        said = ai_access.hide(raw.decode("utf-8", "replace"), [secret])
+        assert "[hidden]" in said
+        for piece in (secret, "hunter", "s3cret", "rd+/"):
+            assert piece not in said.replace("\0", "")
+        # And in base64: PowerShell's -EncodedCommand is UTF-16.
+        coded = base64.b64encode(raw).decode()
+        assert coded[12:20] not in ai_access.hide(coded, [secret])
+
+
+def test_hide_leaves_ordinary_output_alone():
+    text = "commit 0123456789abcdef\nAuthor: Someone <a@b.c>\n" * 50
+    assert ai_access.hide(text, [SECRET, "hunter22"]) == text
+
+
+def test_a_program_that_writes_utf_16(app, vaults, tmp_path):
+    app.answers = [True]
+    text, _ = text_of(call(mcp_server.Server(), "run_with_secrets", {
+        "command": [sys.executable, "-c", "import os, sys; sys.stdout.buffer"
+                    ".write(os.environ['TOKEN'].encode('utf-16-le'))"],
+        "env": use(vaults)["env"], "cwd": str(tmp_path)}))
+    assert "s3cret" not in text.replace("\0", "") and "[hidden]" in text
+
+
 # --- the MCP server ----------------------------------------------------------
 def call(server, name, args, mid=1):
     return server.handle({"jsonrpc": "2.0", "id": mid, "method": "tools/call",

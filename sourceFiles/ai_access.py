@@ -19,9 +19,11 @@ already run as the same user, and an allowed command can do anything with
 what it is given: the window shows what will run, the user decides.
 """
 
+import base64
 import json
 import os
 import re
+import urllib.parse
 from multiprocessing.connection import Client                  # noqa: F401
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -288,12 +290,71 @@ def open_accounts() -> list:
             if os.path.isfile(session_path(name))]
 
 
+#: Output that is not UTF-8 is still read as UTF-8 (mcp_server), so a value
+#: written in one of these looks different: UTF-16 has a NUL beside each
+#: letter, the older Windows ones lose the letters that are not ASCII.
+_OTHER_ENCODINGS = ("utf-16-le", "utf-16-be", "cp1252", "cp850", "cp437")
+_BASE64 = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                    "0123456789+/-_")
+HIDDEN = "[hidden]"
+
+
+def _encoded(value: str, encoding: str) -> bytes:
+    try:
+        return value.encode(encoding)
+    except UnicodeEncodeError:
+        return b""                      # it cannot be written that way
+
+
+def _inside_base64(raw: bytes) -> set:
+    """
+    What base64 makes of ``raw`` somewhere inside a longer text, such as
+    ``user:password``: three ways, by where it starts. Only the letters that
+    ``raw`` alone decides; the one before and after hold a part of it too.
+    """
+    out = set()
+    for before in range(3):
+        coded = base64.b64encode(bytes(before) + raw).decode()
+        first, last = -(-before * 8 // 6), (before + len(raw)) * 8 // 6
+        inner = coded[first:last]
+        if len(inner) >= 4:             # less fits anything
+            out |= {inner, inner.replace("+", "-").replace("/", "_")}
+    return out
+
+
+def _hide_base64(text: str, needles) -> str:
+    """``text`` without the base64 words that hold one of ``needles``, also
+    one that was wrapped over several lines."""
+    kept = [i for i, c in enumerate(text) if c not in "\r\n"]
+    flat = "".join(text[i] for i in kept)
+    spans = []
+    for needle in needles:
+        at = flat.find(needle)
+        while at >= 0:
+            start, end = kept[at], kept[at + len(needle) - 1] + 1
+            # All of the word: its ends would give away the first and last
+            # letters, and the rest is what it was for (the username).
+            while start and text[start - 1] in _BASE64:
+                start -= 1
+            while end < len(text) and text[end] in _BASE64:
+                end += 1
+            while end < len(text) and text[end] == "=":
+                end += 1
+            spans.append((start, end))
+            at = flat.find(needle, at + len(needle))
+    out, done = [], 0
+    for start, end in sorted(spans):
+        if start >= done:
+            out += [text[done:start], HIDDEN]
+        done = max(done, end)
+    return "".join(out) + text[done:]
+
+
 def hide(text: str, values) -> str:
-    """``text`` without the values, also as they are often encoded. A help
+    """``text`` without the values, also as they are often encoded: for the
+    web, in JSON, hex, base64 (alone or inside a longer text), UTF-16. A help
     against accidents: a program can always write one some other way."""
-    import base64
-    import urllib.parse
-    forms = set()
+    forms, inside = set(), set()
     # A key of many lines may come out with something before each of them.
     values = list(values)
     values += [line.strip() for v in values for line in v.splitlines()
@@ -306,11 +367,19 @@ def hide(text: str, values) -> str:
         forms |= {value, json.dumps(value)[1:-1],
                   json.dumps(value, ensure_ascii=False)[1:-1],
                   urllib.parse.quote(value, safe=""), urllib.parse.quote(value),
-                  urllib.parse.quote_plus(value), raw.hex(), raw.hex().upper()}
+                  urllib.parse.quote_plus(value)}
         for r in (raw, raw + b"\n"):
             forms |= {base64.b64encode(r).decode(),
                       base64.b64encode(r).decode().rstrip("="),
                       base64.urlsafe_b64encode(r).decode()}
+        for r in (raw, *(_encoded(value, e) for e in _OTHER_ENCODINGS)):
+            if not r:
+                continue
+            forms |= {r.hex(), r.hex().upper()}
+            inside |= _inside_base64(r)
+            seen = r.decode("utf-8", "replace").strip("\0")
+            if len(seen.replace("\ufffd", "").replace("\0", "")) >= 3:
+                forms.add(seen)
     for form in sorted(forms, key=len, reverse=True):
-        text = text.replace(form, "[hidden]")
-    return text
+        text = text.replace(form, HIDDEN)
+    return _hide_base64(text, inside)
