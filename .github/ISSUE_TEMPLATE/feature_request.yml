@@ -32,7 +32,7 @@ body:
     id: version
     attributes:
       label: App version you use
-      placeholder: "5.3.10"
+      placeholder: "5.3.11"
   - type: input
     id: system
     attributes:

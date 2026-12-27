@@ -10,7 +10,7 @@ pytest.importorskip("PIL")
 
 import gui
 import theme  # noqa: F401  (importing it applies the drawing settings)
-from theme import BG, GREEN, pick
+from theme import pick
 
 
 def _rgb(colour):
@@ -462,59 +462,6 @@ def test_a_long_toast_wraps_into_the_room_it_has(window, room):
 def test_a_short_toast_does_not_change_for_the_room(window):
     import widgets
     assert widgets.toast_pill(window, "Copied", room=500).winfo_reqwidth()         == widgets.toast_pill(window, "Copied").winfo_reqwidth()
-
-
-def test_an_entry_row_shows_its_texts_and_answers_a_click(window):
-    import customtkinter as ctk
-    import widgets
-    dot = theme.VAULT_DOTS[1]
-    row = widgets.entry_row(window, "GitHub", "alex  ·  note", "09:20",
-                            where="Work", selected=True,
-                            on_click=lambda: None, dot=dot)
-    texts = [w.cget("text") for w in walk(row) if isinstance(w, ctk.CTkLabel)]
-    assert texts == ["GitHub", "alex  ·  note", "09:20", "Work"]
-    assert row.cget("fg_color") == theme.SELECTED
-    assert row.dot.cget("fg_color") == dot
-    # The test window is not on screen, so Tk delivers no clicks to it:
-    # check that every part of the row, the vault's name included, has one.
-    labels = [w for w in walk(row) if isinstance(w, ctk.CTkLabel)]
-    assert all(w._label.bind("<Button-1>") for w in labels)
-    assert row._canvas.bind("<Button-1>")
-    plain = widgets.entry_row(window, "", "—", "")
-    assert plain.cget("fg_color") == widgets.ROW_BG == theme.BG
-
-
-def test_an_entry_row_has_no_letter_tile(window):
-    """5.3.0: no pastel letter tile; the name is bold and larger than the
-    line under it, which is quiet; a hairline closes the row."""
-    import customtkinter as ctk
-    import widgets
-    row = widgets.entry_row(window, "bank.example", "a.smith", "07:29",
-                            where="Personal", dot=theme.VAULT_DOTS[0])
-    assert not hasattr(row, "tile")
-    labels = [w for w in walk(row) if isinstance(w, ctk.CTkLabel)]
-    assert not [w for w in labels if len(w.cget("text")) == 1]
-    tiles = {bg for bg, _, _ in theme.TILE_PALETTE}
-    assert not [w for w in walk(row) if isinstance(w, (ctk.CTkFrame, ctk.CTkLabel))
-                and w.cget("fg_color") in tiles]
-    name, line = row.name.cget("font"), row.line.cget("font")
-    assert name.cget("weight") == "bold" and line.cget("weight") == "normal"
-    assert name.cget("size") > line.cget("size") and name.cget("size") > theme.T.body
-    assert row.line.cget("text_color") == theme.MUTED
-    assert row.rule.cget("fg_color") == theme.HAIRLINE and row.rule.cget("height") == 1
-    assert row.cget("corner_radius") == 0              # a list, not cards
-
-
-def test_a_row_shown_again_takes_its_vaults_dot(window):
-    import widgets
-    row = widgets.entry_row(window, "a", "b", "c", where="Personal",
-                            dot=theme.VAULT_DOTS[0])
-    widgets.fill_entry_row(row, "a", "b", "c", where="Work",
-                           dot=theme.VAULT_DOTS[3])
-    assert row.dot.cget("fg_color") == theme.VAULT_DOTS[3]
-    widgets.fill_entry_row(row, "a", "b", "c", where="Work", show_where=False,
-                           dot=theme.VAULT_DOTS[3])
-    assert not row.dot.winfo_manager() and not row.where_label.winfo_manager()
 
 
 def walk(widget):

@@ -64,8 +64,11 @@ class App:
         self.vaults = {}
         for vault_id in self.account.vault_ids():
             file = self.account.vault_file(vault_id)
-            self.vaults[vault_id] = file.load() if file.has_file \
-                else {"accounts": []}
+            try:
+                self.vaults[vault_id] = file.load() if file.has_file \
+                    else {"accounts": []}
+            except Exception:
+                pass                    # left out, as the window does
         self.vault = self.vaults[self.account.personal_id]
 
     def toast(self, message, kind="info"):
@@ -194,6 +197,24 @@ def test_the_first_vault_fails_and_the_rest_are_synced(
     assert kind == "error" and "2 vaults updated" in said
     assert f"“Personal” was not synced: {str(error).rstrip('.')}" in said
     for vault_id in (team, work):
+        assert on_server(server, device, alice, vault_id) == ["Only here"]
+
+
+def test_a_vault_whose_file_cannot_be_read_is_left_and_the_rest_synced(
+        server, device, three, sent, press_sync):    # noqa: F811
+    """SEC-66: it ended the sync with "Something went wrong"."""
+    alice, team, work = three                        # noqa: F811
+    path = alice.vault_file(team).path
+    for name in (path, path + ".bak"):
+        with open(name, "w", encoding="utf-8") as f:
+            f.write("damaged")
+    sent.clear()
+    said, kind = press_sync(alice)
+    assert kind == "error" and "2 vaults updated" in said
+    assert "“Team” was not synced: its file on this device cannot be read" in said
+    # Nothing is sent for it: an empty stand-in would delete its entries.
+    assert writes(sent, team) == []
+    for vault_id in (alice.personal_id, work):
         assert on_server(server, device, alice, vault_id) == ["Only here"]
 
 

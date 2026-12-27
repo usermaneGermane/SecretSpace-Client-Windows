@@ -201,13 +201,13 @@ def main(out_dir):
         def all_vaults():
             app._on_vault_pick(ALL_VAULTS)
             check("All vaults shows each row's vault name",
-                  all(r.where_label.winfo_manager() for _, _, r in
+                  all(r.shown[4] for _, _, r in
                       lst.rows_on_screen()))
 
         def one_vault():
             app._on_vault_pick("Work")
             check("one vault shows no vault name",
-                  not any(r.where_label.winfo_manager() for _, _, r in
+                  not any(r.shown[4] for _, _, r in
                           lst.rows_on_screen()))
 
         def pick_third():

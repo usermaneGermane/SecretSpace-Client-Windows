@@ -70,11 +70,18 @@ def run_sync(app, offline_hint=""):
         # "skip": vaults nothing more is done with in this sync. One whose key
         # is not to be trusted must not have anything sent under it.
         skip = {vault_id for vault_id, _, _ in changes.failed}
+        failed = [(name, why) for _, name, why in changes.failed]
+        for vault_id in vault_ids:
+            # Its file here is damaged, so it is not in the open account.
+            if vault_id not in app.vaults and vault_id not in skip:
+                skip.add(vault_id)
+                failed.append((app.vault_name(vault_id),
+                               "its file on this device cannot be read"))
         queue = [v for v in vault_ids if v not in skip]
         run = {"server": server, "changes": changes, "queue": queue,
                "many": len(set(vault_ids) | skip) > 1, "updated": [],
                "summary": None, "skip": skip, "undecided": [],
-               "failed": [(name, why) for _, name, why in changes.failed],
+               "failed": failed,
                "too_new": [], "synced": set(queue), "moves_done": False,
                "account": account}
         _next_vault(app, run, attempt)
