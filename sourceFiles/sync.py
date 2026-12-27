@@ -39,7 +39,7 @@ import json
 
 import changelog
 from vault import (is_archived, new_id, utc_now, snapshot, changed_fields,
-                   add_revision, merge_history, history_signature,
+                   add_revision, keep_version, merge_history, history_signature,
                    extra_key, needed_level, NEEDS_KEY, MOVED_KEY)
 
 #: What makes two versions of an entry "the same". ``id`` is identity rather
@@ -282,9 +282,11 @@ def merge_vaults(base, local, remote) -> MergeResult:
         stats["push"] += 1
         merged.append(entry)
 
-    def joined(chosen, l, r):
+    def joined(chosen, l, r, replaced=None):
         """
-        ``chosen``'s fields with both sides' history.
+        ``chosen``'s fields with both sides' history, and with ``replaced``
+        (the version of this PC that gives way) in it: a server that hands
+        out an old copy of the vault must not take the newest password away.
 
         A copy: the inputs are the caller's live vault, and SyncSession
         fingerprints that to detect edits made while a sync was open. Merging
@@ -292,6 +294,8 @@ def merge_vaults(base, local, remote) -> MergeResult:
         """
         out = dict(chosen)
         merge_history(out, l, r)
+        if replaced is not None:
+            keep_version(out, replaced)
         signature = history_signature(out)
         if signature != history_signature(l):
             stats["history_in"] += 1
@@ -353,7 +357,7 @@ def merge_vaults(base, local, remote) -> MergeResult:
             # backfilled from content on two PCs that then diverged.
             conflicts.append(Conflict(entry_id, None, l, r, kind="edit"))
         elif same(l, b):
-            take_remote(joined(r, l, r), l)          # only the server changed
+            take_remote(joined(r, l, r, replaced=l), l)          # only the server changed
         elif same(r, b):
             keep_local(joined(l, l, r))              # only this PC changed
         else:

@@ -31,7 +31,7 @@ from sync_client import SyncError
 from test_account_sync import (PW, TOKEN, alice, cheap_argon2, device,  # noqa: F401
                                new_account, secretspace_server, server)
 from test_account_vaults import sync_all, sites
-from test_account_sharing import add_entry, share, rotate, with_server
+from test_account_sharing import add_entry, confirm, share, rotate, with_server
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +317,10 @@ def test_a_key_change_by_another_owner_needs_their_fingerprint_checked(
     device("c")
     sync_all(carol)                      # carol got the vault from alice
     device("b")
+    # (what bob's PC knows of the members is only what the server says)
+    with pytest.raises(account_sync.MembersNotConfirmed, match="alice, carol"):
+        rotate(bob, vault_id)
+    confirm(bob, vault_id, "alice", "carol")
     rotate(bob, vault_id)                # bob, an owner too, changes the key
     # alice compared bob's fingerprint when she shared: she takes his key
     device("a")

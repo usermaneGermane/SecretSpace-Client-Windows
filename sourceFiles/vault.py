@@ -902,6 +902,24 @@ def add_revision(entry: dict, old: dict, changed, at: str = None) -> dict:
     return normalize_history(entry)
 
 
+def keep_version(entry: dict, old: dict) -> bool:
+    """
+    ``entry`` replaces ``old`` in a sync: keep ``old`` as an earlier version,
+    unless the history has it (an edit made on another device recorded it).
+    Not when the history was cleared since: that is somebody's wish.
+    """
+    if str(entry.get("history_cleared_at", "") or "") > \
+            str(old.get("history_cleared_at", "") or ""):
+        return False
+    was = _content_key(snapshot(old))
+    if was == _content_key(snapshot(entry)) or any(
+            _content_key(snapshot(rev)) == was
+            for rev in entry.get("history") or [] if isinstance(rev, dict)):
+        return False
+    add_revision(entry, old, changed_fields(old, entry))
+    return True
+
+
 def merge_history(target: dict, *others) -> dict:
     """
     Give ``target`` the union of its own history and the others', in place.

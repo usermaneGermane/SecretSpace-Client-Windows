@@ -85,7 +85,9 @@ class Pending:
                     self.opened.keyset)),
                 "login_key": _b64(self.login_key),
                 "keyset": self.sealed_keyset,
-                "recovery": self.sealed_recovery})
+                "recovery": self.sealed_recovery,
+                "recovery_sig": account_crypto.sign_recovery(
+                    self.opened.keyset, self.username, self.sealed_recovery)})
             # The server holds the new keys now; this PC takes them from
             # there exactly as a sign-in does (and a new PC gets its vaults).
             try:
@@ -99,6 +101,9 @@ class Pending:
                     "a server” with the new master password" +
                     (" and the new Emergency Kit." if self.new_secret else
                      ".")) from e
+            # Made here, whether or not the server keeps its signature: the
+            # copy of the old phrase goes.
+            account.set_recovery(self.sealed_recovery)
             loaded = data if data is not None else account.load_vault()
             return account, loaded
         accounts.replace_keys(self.username, self.sealed_keyset,
@@ -125,7 +130,7 @@ def open_with_phrase(username: str, phrase: str, url: str = "",
     account_crypto.phrase_to_entropy(phrase)          # typos first, offline
     if accounts.account_exists(username):
         info = accounts._read_any_info(username)
-        sealed = accounts.read_recovery_copy(username)
+        sealed = None                   # this PC's own (recover_here)
         server = info.get("server")
         server = server if isinstance(server, dict) and server.get("url") else None
         local = True
@@ -148,7 +153,8 @@ def open_with_phrase(username: str, phrase: str, url: str = "",
         server = {"url": url, "ca_file": ca_file or ""}
         local = False
     try:
-        keyset = account_crypto.recover_account(username, phrase, sealed)
+        keyset = accounts.recover_here(username, phrase) if local else \
+            account_crypto.recover_account(username, phrase, sealed)
     except CryptoError:
         if not (local and server):
             raise
@@ -202,14 +208,14 @@ def convert_copy(account: accounts.Account, phrase: str) -> None:
     this PC and the server never hold different copies. CryptoError when the
     words are mistyped or not this account's.
     """
-    account_crypto.recover_account(
-        account.username, phrase, accounts.read_recovery_copy(account.username))
+    accounts.recover_here(account.username, phrase)
     sealed = account_crypto.seal_recovery(phrase, account.username,
                                           account.keyset)
     if account.server:
         remote = account_sync.logged_in(account)
         try:
-            remote.put_recovery(sealed)
+            remote.put_recovery(sealed, account_crypto.sign_recovery(
+                account.keyset, account.username, sealed))
         finally:
             remote.logout()
     account.set_recovery(sealed)
@@ -239,7 +245,8 @@ class NewPhrase:
                                     "phrase yet: it needs SecretSpace Server "
                                     "2.0.0 or newer. Nothing was "
                                     "changed.")
-                remote.put_recovery(sealed)
+                remote.put_recovery(sealed, account_crypto.sign_recovery(
+                    self.account.keyset, self.username, sealed))
             finally:
                 remote.logout()
         self.account.set_recovery(sealed)

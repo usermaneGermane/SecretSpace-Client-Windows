@@ -300,12 +300,14 @@ def test_a_new_phrase_reaches_the_server_and_the_other_devices(server, on_server
     made.save()
     assert server_record(server, "alice")["recovery"] == \
         on_server.sealed_files()["recovery"]
-    # device b takes the new copy at its next sync: the old phrase opens
-    # nothing there either
+    # device b takes the new copy at its next sync. This server (5.1) does
+    # not keep the account's signature on it, so b cannot tell it from junk
+    # and keeps the old one beside it. (With the signature the old phrase
+    # opens nothing: test_untrusted_server.)
     device("b")
     assert accounts.check_recovery_phrase("alice", on_server.phrase)
     sync_all(other)
-    assert not accounts.check_recovery_phrase("alice", on_server.phrase)
+    assert accounts.check_recovery_phrase("alice", on_server.phrase)
     assert accounts.check_recovery_phrase("alice", made.recovery_phrase)
     # and a new PC cannot use the old phrase through the server
     device("c")

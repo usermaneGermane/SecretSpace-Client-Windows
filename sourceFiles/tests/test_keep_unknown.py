@@ -156,7 +156,11 @@ def test_the_same_value_written_in_another_key_order_is_no_change():
 def test_merging_is_stable_afterwards():
     """Both devices end with the same vault, and the next sync does nothing."""
     base = data(entry(passkey=1), tags="t1")
-    _, here = merge(base, data(entry(passkey=2), tags="t1"),
+    edited = entry(passkey=1)
+    before = vault.snapshot(edited)
+    edited["passkey"] = 2
+    vault._note_edit(edited, before)         # as the app that changed it does
+    _, here = merge(base, data(edited, tags="t1"),
                     data(entry(passkey=1), tags="t2"))
     again, there = merge(base, data(entry(passkey=1), tags="t2"), here)
     assert there["accounts"][0]["passkey"] == 2 and there["tags"] == "t2"

@@ -145,9 +145,15 @@ one or more vaults.
   own account, by whoever gave you the key you hold, or by someone whose
   fingerprint you checked, and never an older key. So a dishonest sync
   server, or someone who broke into it, cannot hand the app a key of its
-  own making. *Remove* and *Change key* name the members whose fingerprint
-  was never checked on this PC, and an unencrypted `http://` address of
-  another machine asks before it is used.
+  own making. A new key goes only to members you shared this vault with or
+  confirmed on this PC: *Remove* and *Change key* first show the name and
+  fingerprint of anyone else, to confirm or remove. An unencrypted `http://`
+  address of another machine asks before it is used.
+- **The server does not decide about your vaults.** A vault you made or own
+  that the server no longer has stays on this PC, marked *Not on the server
+  any more*: put it back or delete it, as you like. *Check the members of this
+  vault* in **Vaults** means the server names someone you have not confirmed;
+  the vault gets no new key until you have looked.
 - **Who changed what.** Every save adds lines to the vault's own change log
   — *user1 changed the password of “Mail”* — signed with the author's
   account key, encrypted with the vault and synced with it. **Vaults →
@@ -562,7 +568,8 @@ has to be updated to 5.0 before it can sync with that server.
   the sync.
 - **Your vaults upgrade themselves.** A vault you own whose key is still
   wrapped the classic way for someone gets a new, post-quantum key at your
-  sync by itself, once every member has post-quantum keys: the same as
+  sync by itself, once every member has post-quantum keys (and, since 5.4,
+  is confirmed for that vault on this PC): the same as
   **Change key**, and the sync summary names it (*new post-quantum key
   for: …*). The *Upgrade to post-quantum* card in *Members* is gone.
 - **Signatures are required.** A vault key signed by someone whose
@@ -731,7 +738,9 @@ vault, which the server refuses (it still holds that vault for its
 members): *The server already has another vault with the id of …*, and
 nothing synced. Now such a copy is deleted at the next sync, as a removed
 member's copy is (*no longer shared with you, so removed …*), and the sync
-goes on. **Put back** is offered only for a vault you own.
+goes on. **Put back** is offered only for a vault you own. *(Since 5.4 the
+copy is kept and marked instead: only the server says that the vault is
+someone else's. The sync goes on all the same.)*
 
 ## New in 4.13: a removed member keeps no copy
 

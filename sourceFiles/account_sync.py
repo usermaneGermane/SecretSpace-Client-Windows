@@ -122,6 +122,18 @@ class KeyChanged(SyncError):
     for it: a new account under an old name, or a server that lies."""
 
 
+class MembersNotConfirmed(SyncError):
+    """A new vault key was to go to members this user never gave access to
+    on this device, nor confirmed (accounts.confirmed_members). Nothing was
+    changed; ``names`` says who, for the user to confirm or remove."""
+
+    def __init__(self, names):
+        super().__init__(
+            "Check the members of this vault first. Not confirmed on this "
+            "PC: " + ", ".join(names) + ". Nothing was changed.")
+        self.names = list(names)
+
+
 class AccountServer(SyncClient):
     """
     The /v2/ calls. ``token`` (the inherited Authorization header) is the
@@ -184,7 +196,8 @@ class AccountServer(SyncClient):
     def _http_error(e) -> SyncError:
         try:
             import json
-            message = json.loads(e.read().decode("utf-8")).get("error", "")
+            message = json.loads(e.read(sync_client.MAX_REPLY)
+                                 .decode("utf-8")).get("error", "")
         except Exception:
             message = ""
         if e.code == 401:
@@ -277,9 +290,12 @@ class AccountServer(SyncClient):
         self._request("PUT", "/v2/me/recovery-proof", body={
             "recovery_proof": base64.b64encode(proof).decode("ascii")})
 
-    def put_recovery(self, sealed_recovery: str) -> None:
+    def put_recovery(self, sealed_recovery: str, signature: str) -> None:
+        """A new recovery copy with the account's signature on it (a server
+        before 5.4 does not keep the signature)."""
         self._request("PUT", "/v2/me/recovery",
-                      body={"recovery": sealed_recovery})
+                      body={"recovery": sealed_recovery,
+                            "recovery_sig": signature})
 
     # -- sharing (phase 4) ---------------------------------------------------
     def put_signing_key(self, signing_key: str) -> None:
@@ -821,6 +837,8 @@ def connect(account: accounts.Account, url: str, ca_file: str,
                 "username": account.username,
                 "login_key": base64.b64encode(account.login_key).decode("ascii"),
                 "keyset": files["keyset"], "recovery": files["recovery"],
+                **({"recovery_sig": files["recovery_sig"]}
+                   if files["recovery_sig"] else {}),
                 "public_key": account.info["public_key"],
                 "signing_key": account.signing_key,
                 "recovery_proof": base64.b64encode(account_crypto.recovery_proof(
@@ -1101,7 +1119,7 @@ class VaultChanges:
     def __init__(self):
         self.added = []          # names: came from the server to this device
         self.uploaded = []       # names: made here, now on the server too
-        self.gone = []           # names: no longer on the server, kept here
+        self.gone = []           # names: not on the server (any more), kept here
         self.removed = []        # names: someone else's, no longer ours, deleted here
         self.renamed = []        # (old, new): renamed on another device
         self.rekeyed = []        # names: the vault got a new key
@@ -1143,13 +1161,15 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer,
     - A vault the server has and this device does not is added here (its
       entries arrive with its first sync).
     - A vault made here goes onto the server.
-    - A vault of this account's (it is an owner) that was on the server and
-      is no longer there was deleted from another device. It is **kept** on
-      this one, marked, and left out of the sync: deleting someone's entries
-      is their decision, not a sync's.
-    - Someone else's vault (this account is an editor or reader) that is no
-      longer there: this account was removed from it, or its owner deleted
-      it. It is **deleted** on this device too (owner, 2026-11-28).
+    - A vault of this account's (it is or ever was an owner) that was on the
+      server and is no longer there was deleted from another device, or the
+      server lost or hides it. It is **kept** on this one, marked, and left
+      out of the sync: deleting someone's entries is their decision, not a
+      sync's. So is one the server does not take because it has another
+      vault with that id.
+    - Someone else's vault (this account was only ever an editor or reader)
+      that is no longer there: this account was removed from it, or its owner
+      deleted it. It is **deleted** on this device too (owner, 2026-11-28).
     - A name changed here is told to the server; one changed elsewhere is
       taken over.
 
@@ -1164,8 +1184,7 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer,
     changes = VaultChanges()
     extra_here = [v for v in account.vault_ids() if v != account.personal_id]
     me = server.me()
-    listed = {v["id"]: v for v in me.get("vaults", [])
-              if v.get("kind") != "personal" and v.get("id") != account.personal_id}
+    listed, bad_ids = _vaults_listed(account, me)
     if not server.has_vaults() or not server.has_signed_keys():
         changes.server_too_old = bool(extra_here)
         return changes
@@ -1182,11 +1201,12 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer,
     if server.has_recovery() and not me.get("can_recover"):
         # Likewise what lets the server recover the account with its phrase.
         server.put_recovery_proof(account_crypto.recovery_proof(account.keyset))
-    sealed = me.get("recovery")
-    if sealed and sealed != account.sealed_files()["recovery"]:
-        # A new phrase was made on another device: this one takes the copy
-        # that goes with it, so the old phrase opens nothing here either.
-        account.set_recovery(sealed)
+    # A new phrase may have been made on another device: this one takes the
+    # copy that goes with it.
+    account.take_recovery(me.get("recovery"), me.get("recovery_sig"))
+    for _ in range(bad_ids):
+        changes.failed.append(("", "", "the server gives it an id that is "
+                                       "not a vault's"))
 
     def one_vault(step, vault_id):
         """Run one vault's step; note its failure, or raise it."""
@@ -1208,25 +1228,60 @@ def reconcile_vaults(account: accounts.Account, server: AccountServer,
     return changes
 
 
+def _vaults_listed(account, me: dict) -> tuple:
+    """
+    The further vaults in a /v2/me reply, by id, and how many were left out
+    for an id that is not written as one. An id names files on this device
+    and is compared as text, so "AB..." must never pass for "ab...": with it
+    a server could have the personal vault's files deleted.
+    """
+    listed, bad = {}, 0
+    for there in me.get("vaults") or []:
+        vault_id = there.get("id") if isinstance(there, dict) else None
+        if not accounts.valid_vault_id(vault_id):
+            bad += 1
+        elif vault_id != account.personal_id \
+                and there.get("kind") != "personal":
+            listed[vault_id] = there
+    return listed, bad
+
+
+def _is_key_held(account, file, wrapped_key) -> bool:
+    """Is this wrapped key the very vault key this device holds?"""
+    try:
+        return account_crypto.unwrap_key(account.keyset, str(wrapped_key or ""),
+                                         file.id, account.username) == file._key
+    except (CryptoError, ValueError):
+        return False
+
+
+def _old_key_offered(name: str) -> KeyNotTrusted:
+    # An older key can only come back from a server that lies (or a restored
+    # backup): the people removed since could read again.
+    return KeyNotTrusted(
+        f"The server offers an older key for the vault “{name}” than this PC "
+        "has seen. Nothing was changed, and nothing of this vault was sent.")
+
+
 def _reconcile_here(account, server, changes, vault_id, there, own_pq_known):
     """reconcile_vaults for one vault this device has; ``there`` is how the
     server lists it, or None."""
     record = account.vault_record(vault_id)
     file = account.vault_file(vault_id)
     if there is None:
-        if record.get("on_server") \
-                and account.vault_role(vault_id) != accounts.ROLE_OWNER:
+        if record.get("on_server") and not account.was_owner(vault_id):
             # Someone else's vault, no longer listed for this account:
             # it was removed from it, or an owner deleted the vault. Its
-            # copy goes from this device too (owner, 2026-11-28). An
-            # owner's copy is kept below, so a server that lost a vault
-            # cannot take it from everyone.
+            # copy goes from this device too (owner, 2026-11-28). The copy
+            # of whoever ever owned it is kept below, whatever role the
+            # server says they have now, so that no server can take a vault
+            # from the person whose it is.
             account.delete_vault(vault_id)
             changes.removed.append(file.name)
             return
         if record.get("on_server"):
             if not record.get("gone_from_server"):
-                account.mark_vault(vault_id, gone_from_server=True)
+                _keep_here(account, vault_id)
                 changes.gone.append(file.name)
             return
         record = _own_wrap_for_server(account, server, vault_id, record)
@@ -1238,49 +1293,60 @@ def _reconcile_here(account, server, changes, vault_id, there, own_pq_known):
                 sign_key_pq(account, server, vault_id, file.generation,
                             account.username, record["wrapped_key"]))
         except Conflict409:
-            # The server still has this vault, but not for this account:
-            # it was removed from it, and its copy was put back (as
-            # SecretSpace before 4.13 / 2.11 allowed). A vault deleted on
-            # the server frees its id, so this is no owner's lost vault.
-            # It goes, as a removed member's copy does (owner, 2026-11-29:
-            # it blocked every sync with "already has another vault").
-            account.delete_vault(vault_id)
-            changes.removed.append(file.name)
+            # The server has a vault with this id. Another device of this
+            # account may have put it there a moment ago: then it is listed
+            # by now, and this goes on as with any vault on both sides.
+            there = _vaults_listed(account, server.me())[0].get(vault_id)
+            if there is None:
+                # Not for this account: a member who moved to this server
+                # first put it there as theirs, or this account was removed
+                # from it. Only the server says so, so the copy here is kept
+                # and the user told; it does not stop the sync.
+                _keep_here(account, vault_id, id_taken=True)
+                changes.gone.append(file.name)
+                return
+        else:
+            account.mark_vault(
+                vault_id, on_server=True, gone_from_server=False,
+                key_signer=account.username,
+                wrap_kinds={account.username: account_crypto.wrap_kind(
+                    record["wrapped_key"])})
+            changes.uploaded.append(file.name)
             return
-        account.mark_vault(vault_id, on_server=True, gone_from_server=False,
-                           key_signer=account.username,
-                           wrap_kinds={account.username: account_crypto.wrap_kind(
-                               record["wrapped_key"])})
-        changes.uploaded.append(file.name)
-        return
     if not record.get("on_server") or record.get("gone_from_server"):
-        account.mark_vault(vault_id, on_server=True, gone_from_server=False)
+        account.mark_vault(vault_id, on_server=True, gone_from_server=False,
+                           id_taken=False)
     generation = int(there.get("key_generation", 0) or 0)
     held = int(record.get("key_generation", 0) or 0)
-    if generation < held:
-        # An older key can only come back from a server that lies (or a
-        # restored backup): the people removed since could read again.
-        raise KeyNotTrusted(
-            f"The server offers an older key for the vault “{file.name}” "
-            "than this PC holds. Nothing was changed, and nothing of "
-            "this vault was sent.")
-    if generation > held:
+    same_key = _is_key_held(account, file, there.get("wrapped_key"))
+    if generation < held and not same_key:
+        raise _old_key_offered(file.name)
+    if generation != held:
         # The key was changed (someone was removed). Before anything
         # else: is it a key an owner made? Then the name and the entries
-        # are under it now.
+        # are under it now. (A lower generation with the key held here: the
+        # vault was deleted and put on the server again, which starts at 0.)
         signer = check_key(account, server, there, file.name,
                            held_from=record.get("key_signer") or "",
                            own_pq_known=own_pq_known)
         try:
             account.rekey_vault(vault_id, there.get("wrapped_key", ""),
                                 generation)
+        except accounts.OldKey:
+            raise _old_key_offered(file.name) from None
         except (CryptoError, ValueError) as e:
             raise SyncError(f"The new key of “{file.name}” cannot be "
                             f"opened by this account ({e}). Nothing was "
                             "changed.") from e
         account.mark_vault(vault_id, key_signer=signer)
-        changes.rekeyed.append(file.name)
+        if not same_key:
+            changes.rekeyed.append(file.name)
         file = account.vault_file(vault_id)
+    elif same_key and there.get("wrapped_key", "") != \
+            record.get("wrapped_key", ""):
+        # The same key, wrapped again (another device put the vault on this
+        # server, or another member shared it): nothing changes with it.
+        account.mark_vault(vault_id, wrapped_key=there["wrapped_key"])
     elif there.get("wrapped_key", "") != record.get("wrapped_key", ""):
         # The same generation with another key: nothing honest does that.
         raise KeyNotTrusted(
@@ -1307,10 +1373,16 @@ def _reconcile_here(account, server, changes, vault_id, there, own_pq_known):
         else accounts.ROLE_OWNER
     if role != account.vault_role(vault_id):
         account.mark_vault(vault_id, role=role)
+        if role != accounts.ROLE_OWNER and record.get("check_members"):
+            account.mark_vault(vault_id, check_members=False)
         changes.roles.append((file.name, role))
     count = int(there.get("members", 1) or 1)
     if count != int(record.get("members", 1) or 1):
         account.mark_vault(vault_id, members=count)
+    if account.confirmed_members(vault_id):
+        # Whoever left is asked about again should they come back.
+        account.keep_confirmed(vault_id, _member_names(
+            server.members_once(vault_id)) if count > 1 else ())
     if record.get("rename_pending") and role != accounts.ROLE_OWNER:
         account.mark_vault(vault_id, rename_pending=False)   # not theirs to name
         record = account.vault_record(vault_id)
@@ -1330,6 +1402,19 @@ def _reconcile_here(account, server, changes, vault_id, there, own_pq_known):
             pass                    # taken here: keep this device's name
 
 
+def _keep_here(account, vault_id: str, id_taken: bool = False) -> None:
+    """
+    This account's vault is not on its server: it stays on this device, out
+    of the sync, until the user deletes it or puts it (back) on the server.
+    It is theirs now, whatever role the server gave last: ``role`` also
+    makes SecretSpace 5.3 keep it. ``id_taken``: the server has another
+    vault with its id (see :func:`put_vault_back`).
+    """
+    account.mark_vault(vault_id, on_server=True, gone_from_server=True,
+                       id_taken=id_taken, role=accounts.ROLE_OWNER,
+                       confirmed_members={}, check_members=False)
+
+
 def _reconcile_new(account, server, changes, vault_id, there, own_pq_known):
     """reconcile_vaults for one vault only the server has."""
     signer = check_key(account, server, there, "(new on the server)",
@@ -1340,6 +1425,8 @@ def _reconcile_new(account, server, changes, vault_id, there, own_pq_known):
                                    there.get("role", accounts.ROLE_OWNER),
                                    there.get("key_generation", 0),
                                    there.get("members", 1))
+    except accounts.OldKey:
+        raise _old_key_offered("(new on the server)") from None
     except (CryptoError, ValueError) as e:
         raise SyncError(f"The server lists a vault this account cannot "
                         f"open ({e}). Nothing was changed.") from e
@@ -1352,7 +1439,7 @@ def check_membership(account: accounts.Account) -> list:
     """
     Right after every unlock, whatever "Sync when I unlock" says (owner,
     2026-11-30): is this account still a member of each shared vault? A
-    vault of someone else's (this account is an editor or reader) that the
+    vault of someone else's (this account was never its owner) that the
     server no longer lists for it -- it was removed, or the owner deleted
     the vault -- is deleted here, as the next sync would. Nothing else is
     changed and nothing is sent: entries, names and keys wait for a sync.
@@ -1365,7 +1452,7 @@ def check_membership(account: accounts.Account) -> list:
     try:
         if not server.has_vaults() or not server.has_signed_keys():
             return []
-        listed = {v.get("id") for v in server.me().get("vaults", [])}
+        listed = _vaults_listed(account, server.me())[0]
     finally:
         server.logout()
     removed = []
@@ -1373,7 +1460,7 @@ def check_membership(account: accounts.Account) -> list:
         if vault_id == account.personal_id or vault_id in listed:
             continue
         if not account.vault_record(vault_id).get("on_server") \
-                or account.vault_role(vault_id) == accounts.ROLE_OWNER:
+                or account.was_owner(vault_id):
             continue                # made here, or an owner's: the sync decides
         name = account.vault_file(vault_id).name
         account.delete_vault(vault_id)
@@ -1414,17 +1501,23 @@ def delete_vault(account: accounts.Account, vault_id: str) -> None:
     account.delete_vault(vault_id)
 
 
-def put_vault_back(account: accounts.Account, vault_id: str) -> None:
-    """A vault deleted on the server and kept here goes onto the server
-    again with the next sync (the user's choice, in the Vaults window)."""
+def put_vault_back(account: accounts.Account, vault_id: str) -> str:
+    """A vault that is not on the server and was kept here goes onto it
+    (again) with the next sync (the user's choice, in the Vaults window).
+    Returns its id, a new one when the server has another vault under the
+    old one."""
+    if account.vault_record(vault_id).get("id_taken"):
+        return account.renew_vault(vault_id).hex
     # It goes back as this account's own vault, with a first key generation.
     account.mark_vault(vault_id, on_server=False, gone_from_server=False,
                        role=accounts.ROLE_OWNER, key_generation=0, members=1,
-                       key_signer=account.username)
+                       key_signer=account.username, confirmed_members={},
+                       check_members=False)
     try:
         os.remove(account.vault_file(vault_id).base_path)   # agreed with a vault that is gone
     except OSError:
         pass
+    return vault_id
 
 
 # ---------------------------------------------------------------------------
@@ -1434,13 +1527,20 @@ def lookup_contact(account: accounts.Account, server: AccountServer,
                    username: str) -> dict:
     """
     Another account's keys from the server, set against what this device
-    has seen for it before. Returns {"username" (as the server spells it),
+    has seen for it before. The reply must be about the name asked for:
+    a server that answers "bob" with "bob2" and her keys would otherwise get
+    past the keys remembered for bob. Returns {"username" (as the server
+    spells it),
     "public_key", "signing_key" (bytes), "fingerprint", "status": "new" |
     "known" | "changed", "verified": the user compared this fingerprint}.
     Nothing is remembered here; :func:`trust_contact` does that.
     """
     reply = server.public_keys(username)
-    name = reply.get("username") or username
+    name = str(reply.get("username") or username)
+    if name.lower() != username.lower():    # (the server ignores the case)
+        raise SyncError(f"The server was asked for “{username}” and answered "
+                        f"about “{name[:64]}”. Nothing was changed. Do not "
+                        "trust this server with shared vaults.")
     try:
         public = base64.b64decode(reply["public_key"], validate=True)
         signing = base64.b64decode(reply.get("signing_key") or "", validate=True)
@@ -1451,7 +1551,7 @@ def lookup_contact(account: accounts.Account, server: AccountServer,
     if len(signing) != 32:
         raise SyncError(f"“{name}” has not used a SecretSpace version that can "
                         "share vaults yet. Ask them to update and sync once.")
-    if name == account.username:
+    if name.lower() == account.username.lower():
         raise SyncError("That is your own account.")
     # Post-quantum keys (DESIGN-PQC.md §3): taken only when both signatures
     # hold -- Ed25519 by the signing key above, ML-DSA by the new key itself.
@@ -1465,7 +1565,7 @@ def lookup_contact(account: accounts.Account, server: AccountServer,
         except CryptoError:
             pq_warning = (f"The server's post-quantum keys for “{name}” do not "
                           "check out; they were ignored.")
-    seen = account.contact(name)
+    seen = account.contact(username)
     status, verified = "new", False
     if seen is not None:
         same = seen["public_key"] == public and seen["signing_key"] == signing
@@ -1503,6 +1603,66 @@ def note_pq_keys(account: accounts.Account, keys: dict) -> None:
     if keys["status"] == "known" and keys.get("mlkem_public") and seen \
             and not seen.get("mlkem_public"):
         trust_contact(account, keys, seen["verified"])
+
+
+# ---------------------------------------------------------------------------
+# Who may get a vault's key
+# ---------------------------------------------------------------------------
+# The server keeps the list of a vault's members, so it can add anybody to
+# it. A new key therefore goes only to the members this user gave access to
+# or confirmed FOR THAT VAULT on this device (accounts.confirmed_members),
+# with the keys seen then. Being a known contact, or a member of another
+# vault, is not enough, and nothing the server says about a member (role,
+# wrap, format) changes that.
+def _member_names(listing: dict) -> list:
+    """The names in a /members reply."""
+    return [str(m.get("username") or "") for m in listing.get("members") or []
+            if isinstance(m, dict) and m.get("username")]
+
+
+def is_confirmed(account: accounts.Account, vault_id: str, keys: dict) -> bool:
+    """May the account behind ``keys`` (:func:`lookup_contact`) get this
+    vault's key: confirmed for it, and still with the keys seen then?"""
+    return keys["status"] == "known" and account.member_confirmed(
+        vault_id, keys["username"])
+
+
+def confirm_member(account: accounts.Account, vault_id: str, keys: dict) -> None:
+    """The user compared the fingerprint of ``keys`` and says this person
+    belongs in this vault."""
+    if not (keys.get("mlkem_public") and keys.get("mldsa_public")):
+        raise SyncError(NO_PQ_KEYS.format(name=keys["username"]))
+    trust_contact(account, keys, True)
+    account.confirm_member(vault_id, keys["username"], keys["fingerprint"])
+
+
+def members_to_check(account: accounts.Account, server: AccountServer,
+                     vault_id: str) -> list:
+    """
+    Every other member of a vault, for "Check the members of this vault":
+    {"username", "role", "keys" (lookup_contact, or None), "problem" (why
+    there are none), "confirmed"}.
+    """
+    listing = server.members(vault_id)
+    found = []
+    for member in listing.get("members") or []:
+        name = str(member.get("username") or "")
+        if not name or name == account.username:
+            continue
+        keys, problem = None, ""
+        try:
+            keys = lookup_contact(account, server, name)
+            if not (keys.get("mlkem_public") and keys.get("mldsa_public")):
+                keys, problem = None, NO_PQ_KEYS.format(name=name)
+        except SyncError as e:
+            if ends_sync(e):
+                raise
+            problem = str(e)
+        found.append({"username": name, "role": str(member.get("role") or ""),
+                      "keys": keys, "problem": problem,
+                      "confirmed": keys is not None
+                      and is_confirmed(account, vault_id, keys)})
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -1596,41 +1756,68 @@ def wrap_kind_of(account: accounts.Account, vault_id: str, member: str,
     return str((record.get("wrap_kinds") or {}).get(member) or "")
 
 
-def pq_upgrade_due(account: accounts.Account, server: AccountServer,
-                   vault_id: str) -> bool:
+#: What :func:`upgrade_state` says about a vault: a new key by itself is not
+#: needed, or not possible yet; the user has to check the members first; now.
+UPGRADE_NO, UPGRADE_CHECK, UPGRADE_NOW = "no", "check", "now"
+
+
+def upgrade_state(account: accounts.Account, server: AccountServer,
+                  vault_id: str) -> str:
     """
     Owner decision U (DESIGN-PQC.md §14 item 5): does this vault get a new,
     post-quantum key at this sync? It is one this account owns (not the
-    personal one, whose key lives in the keyset), on the server, whose
-    copies are not all "pq" as the server lists them ("wrap"), and every
-    member -- this account included -- has checked PQ keys and an account
-    in the current format. A member whose keys changed since this PC last
-    saw them stops it (no new key goes to keys that are not the ones seen).
+    personal one, whose key lives in the keyset), on the server, still in
+    the format of SecretSpace 3 or with copies that are not all "pq" as the
+    server lists them ("wrap"), and every member -- this account included --
+    has checked PQ keys and an account in the current format.
+
+    Nobody is asked about a key change that happens by itself, so it needs
+    every other member to be confirmed for this vault on this device
+    (:func:`is_confirmed`), or it does not happen: UPGRADE_CHECK.
     """
     record = account.vault_record(vault_id)
     if vault_id == account.personal_id \
             or account.vault_role(vault_id) != accounts.ROLE_OWNER \
             or not record.get("on_server") or record.get("gone_from_server") \
             or not account.pq_ready:
-        return False
+        return UPGRADE_NO
     listing = server.members_once(vault_id)
     listed = list(listing.get("members") or [])
     if not listed or not members_converted(listing):
-        return False
-    if all(wrap_kind_of(account, vault_id, str(m.get("username") or ""), m)
-           == "pq" for m in listed):
-        return False
-    for member in listed:
-        name = str(member.get("username") or "")
+        return UPGRADE_NO
+    if account.vault_format(vault_id) is account_crypto.NOW and all(
+            wrap_kind_of(account, vault_id, str(m.get("username") or ""), m)
+            == "pq" for m in listed):
+        return UPGRADE_NO
+    state = UPGRADE_NOW
+    for name in _member_names(listing):
         if name == account.username:
             continue
         try:
             keys = lookup_contact(account, server, name)
         except SyncError:
-            return False
-        if keys["status"] == "changed" or not keys.get("mlkem_public"):
-            return False
-    return True
+            return UPGRADE_NO
+        if not keys.get("mlkem_public"):
+            return UPGRADE_NO
+        if not is_confirmed(account, vault_id, keys):
+            state = UPGRADE_CHECK
+    return state
+
+
+def pq_upgrade_due(account: accounts.Account, server: AccountServer,
+                   vault_id: str) -> bool:
+    return upgrade_state(account, server, vault_id) == UPGRADE_NOW
+
+
+def _new_key_by_itself(account: accounts.Account, server: AccountServer,
+                       vault_id: str) -> bool:
+    """:func:`upgrade_state`, and the mark "Check the members of this
+    vault" on the vault while that is what it waits for."""
+    state = upgrade_state(account, server, vault_id)
+    waits = state == UPGRADE_CHECK
+    if bool(account.vault_record(vault_id).get("check_members")) != waits:
+        account.mark_vault(vault_id, check_members=waits)
+    return state == UPGRADE_NOW
 
 
 def upgrade_vaults(account: accounts.Account, server: AccountServer,
@@ -1646,14 +1833,15 @@ def upgrade_vaults(account: accounts.Account, server: AccountServer,
     data afterwards} for the vaults upgraded. A vault that cannot be
     upgraded yet (a member without PQ keys, a sync decision pending, a key
     changed on another device meanwhile) is left for a later sync; nothing
-    here is an error the user must act on.
+    here is an error the user must act on. One with a member who is not
+    confirmed here is marked for the user (``check_members``).
     """
     done = {}
     for vault_id in account.vault_ids():
         if vault_id == account.personal_id or vault_id not in local_vaults:
             continue
         try:
-            if not pq_upgrade_due(account, server, vault_id):
+            if not _new_key_by_itself(account, server, vault_id):
                 continue
             done[vault_id] = change_key(account, server, vault_id,
                                         local_vaults[vault_id])
@@ -1686,7 +1874,7 @@ def share_vault(account: accounts.Account, server: AccountServer, vault_id: str,
                              sign_key_pq(account, server, vault_id,
                                          file.generation, keys["username"],
                                          wrapped))
-    trust_contact(account, keys, True)
+    confirm_member(account, vault_id, keys)
     _note_wrap_kinds(account, vault_id, {
         keys["username"]: account_crypto.wrap_kind(wrapped)})
     account.mark_vault(vault_id, members=len(server.members(vault_id)
@@ -1696,8 +1884,9 @@ def share_vault(account: accounts.Account, server: AccountServer, vault_id: str,
 
 def list_members(account: accounts.Account, server: AccountServer,
                  vault_id: str) -> list:
-    """The vault's members as the server lists them, each with "me" and
-    "verified" (this device has compared their fingerprint)."""
+    """The vault's members as the server lists them, each with "me",
+    "verified" (this device has compared their fingerprint) and "confirmed"
+    (they may get this vault's next key: accounts.confirmed_members)."""
     found = []
     for member in server.members(vault_id).get("members") or []:
         name = member.get("username", "")
@@ -1707,9 +1896,11 @@ def list_members(account: accounts.Account, server: AccountServer,
                       "added_at": member.get("added_at", ""),
                       "me": name == account.username,
                       "verified": bool(seen and seen["verified"]),
+                      "confirmed": account.member_confirmed(vault_id, name),
                       # "pq", "classic" or "" (not known)
                       "wrap": wrap_kind_of(account, vault_id, name, member)})
     account.mark_vault(vault_id, members=max(1, len(found)))
+    account.keep_confirmed(vault_id, [m["username"] for m in found])
     return found
 
 
@@ -1724,6 +1915,10 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
     The vault is synced first, so the copy that goes under the new key is
     the one everybody agrees on; a sync that needs the user's decision stops
     this with nothing changed. Returns the vault's data as it now is here.
+
+    The new key goes only to members confirmed for this vault on this device
+    (:func:`is_confirmed`); with anyone else staying it is not made at all:
+    MembersNotConfirmed, or KeyChanged for keys other than the ones seen.
     """
     if account.vault_role(vault_id) != accounts.ROLE_OWNER:
         raise SyncError("Only an owner of this vault can do that.")
@@ -1741,7 +1936,10 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
     if int(listing.get("key_generation", 0) or 0) != file.generation:
         raise SyncError("This vault's key was changed on another device. "
                         "Press Sync first, then try again.")
-    names = [m.get("username", "") for m in listing.get("members") or []]
+    names = _member_names(listing)
+    if account.username not in names or account.username in remove:
+        raise SyncError("The server does not list this account as a member "
+                        "of the vault. Nothing was changed.")
     missing = [name for name in remove if name not in names]
     if missing:
         raise SyncError("Not a member any more: " + ", ".join(missing) + ".")
@@ -1754,24 +1952,27 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
                         "yet, so it cannot get a new key now. Nothing was "
                         "changed.")
     fmt = account_crypto.NOW
+    found, unconfirmed = {account.username: None}, []
+    for name in staying:
+        if name == account.username:
+            continue
+        keys = found[name] = lookup_contact(account, server, name)
+        if keys["status"] == "changed":
+            raise KeyChanged(
+                f"The server now gives different keys for “{name}” than "
+                "this PC has seen before. Nothing was changed. Check "
+                f"with {name} (Members → Check), or remove them too.")
+        if not keys.get("mlkem_public"):
+            raise SyncError(NO_PQ_KEYS.format(name=name))
+        if not is_confirmed(account, vault_id, keys):
+            unconfirmed.append(name)
+    if unconfirmed:
+        raise MembersNotConfirmed(unconfirmed)
     new_key = account_crypto.new_vault_key()
     generation = file.generation + 1
-    wrapped = {}
-    for name in staying:
-        keys = None
-        if name != account.username:
-            keys = lookup_contact(account, server, name)
-            if keys["status"] == "changed":
-                raise KeyChanged(
-                    f"The server now gives different keys for “{name}” than "
-                    "this PC has seen before. Nothing was changed. Check "
-                    f"with {name} (Members → Check), or remove them too.")
-            if keys["status"] == "new":
-                trust_contact(account, keys, False)
-            else:
-                note_pq_keys(account, keys)
-        # Only hybrid (5.0); a member without PQ keys stops it here.
-        wrapped[name] = _wrap(account, server, new_key, file.id, fmt, name, keys)
+    # Only hybrid (5.0).
+    wrapped = {name: _wrap(account, server, new_key, file.id, fmt, name,
+                           found[name]) for name in staying}
     body = {
         "generation": generation, "remove": list(remove),
         "wrapped_keys": wrapped,
@@ -1796,7 +1997,8 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
         n: account_crypto.wrap_kind(w) for n, w in wrapped.items()}, replace=True)
     account.vault_file(vault_id).save_base(merged, sync_client.base_origin_for(
         server.url, int(view.get("revision", sync.revision + 1))))
-    account.mark_vault(vault_id, members=len(staying))
+    account.mark_vault(vault_id, members=len(staying), check_members=False)
+    account.keep_confirmed(vault_id, staying)
     return merged
 
 
@@ -1823,7 +2025,8 @@ def convert_vaults(account: accounts.Account, server: AccountServer,
     {vault id: its data afterwards} for the vaults that were converted. A
     vault that cannot be converted yet -- a member has not updated, or it
     needs a sync decision first -- is left for the next sync; nothing here
-    is an error the user must act on.
+    is an error the user must act on. One with a member who is not confirmed
+    here is marked for the user, as in :func:`upgrade_vaults`.
     """
     done = {}
     for vault_id in account.vault_ids():
@@ -1835,7 +2038,7 @@ def convert_vaults(account: accounts.Account, server: AccountServer,
                 or account.vault_role(vault_id) != accounts.ROLE_OWNER:
             continue
         try:
-            if not members_converted(server.members(vault_id)):
+            if not _new_key_by_itself(account, server, vault_id):
                 continue
             done[vault_id] = change_key(account, server, vault_id,
                                         local_vaults[vault_id])

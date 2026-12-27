@@ -53,6 +53,12 @@ SETTINGS_KEY = "sync"
 
 DEFAULT_TIMEOUT = 20
 
+#: The most this app reads of one reply, so that no server can fill its
+#: memory. A vault: what a server takes for one (8 MiB) with base64 and JSON
+#: around it. Everything else is far smaller.
+MAX_REPLY = 4 * 1024 * 1024
+MAX_VAULT_REPLY = 8 * 1024 * 1024 * 4 // 3 + 64 * 1024
+
 
 class SyncError(Exception):
     """Anything that stopped a sync, phrased for the status bar."""
@@ -95,6 +101,49 @@ class PasswordMismatch(SyncError):
             message = ("The server still has this vault under your previous "
                        "master password. Enter it once to update the server.")
         super().__init__(message)
+
+
+def reply_limit(method: str, path: str) -> int:
+    """How many bytes the reply to this call may have."""
+    vault_itself = method == "GET" and re.fullmatch(
+        r"/v2/vaults/[^/]+|/vault/[^/]+", path.split("?")[0])
+    return MAX_VAULT_REPLY if vault_itself else MAX_REPLY
+
+
+def read_reply(response, limit: int) -> bytes:
+    """
+    The body of ``response``, read piece by piece and never past ``limit``:
+    what the reply says about its own length is not believed. One that ends
+    before its stated length raises IncompleteRead, as read() does.
+    """
+    said = getattr(response, "length", None)
+    parts, size = [], 0
+    while said is None or said <= limit:
+        part = response.read(min(64 * 1024, limit + 1 - size))
+        if not part:
+            missing = getattr(response, "length", None)
+            if missing:
+                raise http.client.IncompleteRead(b"".join(parts), missing)
+            return b"".join(parts)
+        parts.append(part)
+        size += len(part)
+        if size > limit:
+            break
+    raise SyncError("The server's answer is far larger than it can be. It was "
+                    "not read, and nothing was changed.")
+
+
+REDIRECTED = ("The server sent this app on to another address. SecretSpace "
+              "does not follow, so that your login goes to no other server. "
+              "If the server has moved, enter its new address in Settings → "
+              "Sync.")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would send the login along to wherever a reply points."""
+
+    def redirect_request(self, *_args, **_kwargs):
+        return None
 
 
 # ==============================
@@ -346,11 +395,10 @@ class SyncClient:
         sent.update(headers or {})
         with self._lock:
             status, reason, reply_headers, raw = self._exchange(
-                method, self._prefix + path, data, sent)
+                method, self._prefix + path, data, sent,
+                reply_limit(method, path))
         if 300 <= status < 400:
-            # Never sent by a SecretSpace server: whatever stands in front
-            # of it is answered the way urllib always did (it follows).
-            return self._request_urllib(method, path, body, headers)
+            raise SyncError(REDIRECTED)     # no SecretSpace server sends one
         if status >= 400:
             error = urllib.error.HTTPError(f"{self.url}{path}", status, reason,
                                            reply_headers, io.BytesIO(raw))
@@ -426,7 +474,7 @@ class SyncClient:
         self.connections_opened += 1
         return conn, False
 
-    def _exchange(self, method, path, data, headers):
+    def _exchange(self, method, path, data, headers, limit=MAX_REPLY):
         """(status, reason, headers, body) of one request. A kept connection
         that turns out to be closed is replaced once, for a request that is
         safe to send again (_RETRY_SAFE); a new connection never is."""
@@ -440,7 +488,10 @@ class SyncClient:
                 sent = True
                 response = conn.getresponse()
                 answered = True
-                raw = response.read()
+                raw = read_reply(response, limit)
+            except SyncError:
+                conn.close()                # the rest of it is not wanted
+                raise
             except _STALE as e:
                 conn.close()
                 if reused and attempt == 1 and (
@@ -489,10 +540,14 @@ class SyncClient:
             request.add_header(key, value)
 
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout,
-                                        context=self.context) as response:
-                return json.loads(response.read().decode("utf-8"))
+            opener = urllib.request.build_opener(
+                _NoRedirect, urllib.request.HTTPSHandler(context=self.context))
+            with opener.open(request, timeout=self.timeout) as response:
+                return json.loads(read_reply(
+                    response, reply_limit(method, path)).decode("utf-8"))
         except urllib.error.HTTPError as e:
+            if 300 <= e.code < 400:
+                raise SyncError(REDIRECTED) from None
             raise self._http_error(e) from e
         except urllib.error.URLError as e:
             reason = getattr(e, "reason", e)
@@ -503,13 +558,13 @@ class SyncClient:
             raise ServerUnreachable(
                 f"Could not reach {self.url} ({reason}). Check the address, "
                 f"and that this PC is on the server's network or VPN.") from e
-        except (ValueError, OSError) as e:
+        except (ValueError, OSError, http.client.HTTPException) as e:
             raise SyncError(f"Unexpected reply from the server: {e}") from e
 
     @staticmethod
     def _http_error(e) -> SyncError:
         try:
-            message = json.loads(e.read().decode("utf-8")).get("error", "")
+            message = json.loads(e.read(MAX_REPLY).decode("utf-8")).get("error", "")
         except Exception:
             message = ""
         if e.code == 401:

@@ -1,12 +1,14 @@
 """
 Sharing a vault and reading its record of changes (phase 4).
 
-Two windows, both opened from the Vaults window:
+The windows, all opened from the Vaults window:
 
 - **Members**: who is in a vault and what they may do. An owner adds a
   person (after comparing fingerprints with them), changes a role, removes
   someone -- which gives the vault a new key in the same step -- or changes
   the key on its own.
+- **Check the members** (5.4): name and fingerprint of everyone in the
+  vault, for the user to confirm or remove. A new key goes to nobody else.
 - **Activity**: the vault's change log (changelog.py) -- who added, changed,
   archived or deleted what, and when. Every member can read it. Owners can
   also read what the server noted (uploads, members, logins are not here).
@@ -77,13 +79,20 @@ def member_detail(member: dict) -> str:
     if not member["me"]:
         parts.append("fingerprint checked on this PC" if member["verified"]
                      else "fingerprint not checked on this PC")
+        if member.get("unconfirmed"):
+            parts.append("not confirmed for this vault")
     return "  ·  ".join(parts)
 
 
 def _listing(account, server, vault_id):
     """The members. (5.0: no "Upgrade to post-quantum" card any more; an
-    owner's sync upgrades the vault by itself, owner decision U.)"""
-    return account_sync.list_members(account, server, vault_id)
+    owner's sync upgrades the vault by itself, owner decision U.) An owner
+    sees who is not confirmed for the vault yet (check_members_dialog)."""
+    members = account_sync.list_members(account, server, vault_id)
+    if account.vault_role(vault_id) == accounts.ROLE_OWNER:
+        for member in members:
+            member["unconfirmed"] = not (member["me"] or member["confirmed"])
+    return members
 
 
 def _with_server(app, work, done, failed):
@@ -183,8 +192,17 @@ def members_dialog(app, vault_id, changed=None):
             return True
         return False
 
-    def run(work, message):
-        """A change on the server, then the list again."""
+    def check(leaving=(), rekey=False):
+        """Name and fingerprint of everyone, to confirm or remove; then the
+        key change that asked for it, if one did."""
+        if check_members_dialog(app, vault_id, leaving, rekey):
+            reload()
+        else:
+            status("")
+
+    def run(work, message, leaving=(), rekey=False):
+        """A change on the server, then the list again. A key change that
+        needs members confirmed first asks for that and goes on."""
         if busy():
             return
         state["busy"] = True
@@ -202,7 +220,13 @@ def members_dialog(app, vault_id, changed=None):
                 app.refresh_account_list()
             show(members)
 
-        _with_server(app, both, done, failed)
+        def stopped(error):
+            failed(error)
+            if rekey and top.winfo_exists() and isinstance(error, (
+                    account_sync.MembersNotConfirmed, account_sync.KeyChanged)):
+                check(leaving, rekey)
+
+        _with_server(app, both, done, stopped)
 
     def _member_row(parent, index, member):
         row = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=R.row)
@@ -215,7 +239,9 @@ def members_dialog(app, vault_id, changed=None):
         who = member["username"] + ("  (you)" if member["me"] else "")
         ctk.CTkLabel(info, text=who, anchor="w", font=F(T.body, "bold"),
                      text_color=TEXT).pack(anchor="w")
-        colour = MUTED if member["me"] or member["verified"] else WARN
+        settled = member["me"] or (member["verified"]
+                                   and not member.get("unconfirmed"))
+        colour = MUTED if settled else WARN
         detail = member_detail(member)
         ctk.CTkLabel(info, text=detail, anchor="w", font=F(T.small),
                      text_color=colour).pack(anchor="w")
@@ -226,11 +252,12 @@ def members_dialog(app, vault_id, changed=None):
         buttons = ctk.CTkFrame(row, fg_color="transparent")
         buttons.grid(row=0, column=2, padx=(0, SP.l))
         who = member["username"]
-        if not member["verified"]:
-            check = small_button(buttons, "Check", lambda: check_person(who),
-                                 width=70)
-            check.pack(side="left", padx=(0, SP.s))
-            Tooltip(check, "Compare this person's fingerprint with them")
+        if not settled:
+            button = small_button(
+                buttons, "Check", lambda: busy() or check() if owner
+                else check_person(who), width=70)
+            button.pack(side="left", padx=(0, SP.s))
+            Tooltip(button, "Compare this person's fingerprint with them")
         if not owner:
             return
         menu = option_menu(buttons, list(ROLE_LABELS.values()),
@@ -246,17 +273,14 @@ def members_dialog(app, vault_id, changed=None):
             f"Changing what {who} may do…")
 
     def unchecked(leaving=None):
-        """A paragraph naming the members who stay and whose keys were never
-        compared on this PC: the new key goes to whatever key the server
-        gives for them."""
+        """A paragraph naming the members who stay and are not confirmed for
+        this vault: they come first."""
         names = [m["username"] for m in state["members"]
-                 if not m["me"] and not m["verified"]
-                 and m["username"] != leaving]
+                 if m.get("unconfirmed") and m["username"] != leaving]
         if not names:
             return ""
-        return ("\n\nNot checked on this PC: " + ", ".join(names) + ". The "
-                "new key goes to the keys the server gives for them. Compare "
-                "fingerprints first (Check) if you can.")
+        return ("\n\nNot confirmed for this vault yet: " + ", ".join(names) +
+                ". You are asked about them first.")
 
     def remove(who):
         if not app._confirm(
@@ -271,7 +295,7 @@ def members_dialog(app, vault_id, changed=None):
             return
         run(lambda server: account_sync.change_key(
             account, server, vault_id, app.vaults[vault_id], remove=[who]),
-            f"Removing {who} and changing the key…")
+            f"Removing {who} and changing the key…", [who], True)
 
     def change_key():
         if not app._confirm(
@@ -283,7 +307,7 @@ def members_dialog(app, vault_id, changed=None):
             return
         run(lambda server: account_sync.change_key(
             account, server, vault_id, app.vaults[vault_id]),
-            "Changing the key…")
+            "Changing the key…", rekey=True)
 
     def check_person(who):
         if busy():
@@ -319,6 +343,147 @@ def members_dialog(app, vault_id, changed=None):
         Tooltip(rekey, "Give the vault a new key without removing anyone")
     top.bind("<Escape>", lambda e: top.destroy())
     reload()
+
+
+# ==========================================================================
+# Check the members of this vault
+# ==========================================================================
+def check_members_dialog(app, vault_id, leaving=(), rekey=False) -> bool:
+    """
+    Who the server says is in this vault, with their fingerprints: the user
+    confirms each one or removes them. A server could have added a name of
+    its own, so nobody gets a new key without this (accounts
+    .confirmed_members).
+
+    ``leaving`` and ``rekey``: the removal or key change that waits for it
+    is done at the end. True when something was done.
+    """
+    account = app.account
+    name = app.vault_name(vault_id)
+    leaving = list(leaving)
+    top = app._modal("Check the members of this vault", 620, 640)
+    shell = dialog_shell(
+        top, "Check the members of this vault",
+        f"The server says these people are in “{name}”. Ask each one for the "
+        "fingerprint their SecretSpace shows under Vaults → Members, in "
+        "person or on the phone. Remove anyone you did not let in.",
+        scroll=True)
+    listing = shell.body
+    listing.grid_columnconfigure(0, weight=1)
+    state = {"members": [], "choice": {}, "busy": True, "done": False}
+
+    def status(text, colour=MUTED):
+        if top.winfo_exists():
+            status_label.configure(text=text, text_color=colour)
+
+    def failed(error):
+        state["busy"] = False
+        status(str(error), DANGER)
+
+    def shown(members):
+        state["busy"] = False
+        state["members"] = [m for m in members if m["username"] not in leaving]
+        status("" if state["members"] else "Nobody else is in this vault.")
+        rebuild()
+
+    def rebuild():
+        if not top.winfo_exists():
+            return
+        for child in listing.winfo_children():
+            child.destroy()
+        for i, member in enumerate(state["members"]):
+            row(i, member)
+
+    def choose(who, what):
+        state["choice"][who] = what
+        status("")
+        rebuild()
+
+    def row(index, member):
+        who, keys = member["username"], member["keys"]
+        choice = state["choice"].get(who)
+        card = ctk.CTkFrame(listing, fg_color=CARD, corner_radius=R.row)
+        card.grid(row=index, column=0, sticky="ew", padx=SP.hair, pady=SP.xs)
+        card.grid_columnconfigure(1, weight=1)
+        avatar(card, who).grid(row=0, column=0, padx=(SP.l, 0), pady=SP.m)
+        info = ctk.CTkFrame(card, fg_color="transparent")
+        info.grid(row=0, column=1, sticky="w", padx=(SP.m, SP.s), pady=SP.m)
+        ctk.CTkLabel(info, text=f"{who}  ·  {role_label(member['role'])}",
+                     anchor="w", font=F(T.body, "bold"),
+                     text_color=TEXT).pack(anchor="w")
+        if keys:
+            ctk.CTkLabel(info, text=keys["fingerprint"], anchor="w",
+                         font=ctk.CTkFont(family=MONO, size=T.body),
+                         text_color=TEXT).pack(anchor="w")
+        text, colour = "Not confirmed for this vault yet", WARN
+        if choice == "remove":
+            text, colour = "Will be removed", DANGER
+        elif choice == "confirm" or member["confirmed"]:
+            text, colour = "Confirmed", MUTED
+        elif not keys:
+            text = member["problem"]
+        elif keys["status"] == "changed":
+            text, colour = ("The server gives DIFFERENT keys than this PC has "
+                            "seen before", DANGER)
+        ctk.CTkLabel(info, text=text, anchor="w", justify="left",
+                     wraplength=270, font=F(T.small),
+                     text_color=colour).pack(anchor="w")
+        buttons = ctk.CTkFrame(card, fg_color="transparent")
+        buttons.grid(row=0, column=2, padx=(0, SP.l))
+        if keys and choice != "confirm" and not (member["confirmed"]
+                                                 and choice != "remove"):
+            small_button(buttons, "It matches", lambda: choose(who, "confirm"),
+                         width=92).pack(side="left", padx=(0, SP.s))
+        if choice != "remove":
+            small_button(buttons, "Remove", lambda: choose(who, "remove"),
+                         danger=True, width=80).pack(side="left")
+
+    def finish():
+        if state["busy"] or getattr(app, "_syncing", False):
+            return status("Wait for the current step to finish.", WARN)
+        choice = state["choice"]
+        # (Someone without keys cannot be confirmed; a key change says so.)
+        left = [m["username"] for m in state["members"]
+                if m["keys"] and not m["confirmed"]
+                and m["username"] not in choice]
+        if left:
+            return status("Confirm or remove first: " + ", ".join(left), WARN)
+        for member in state["members"]:
+            if choice.get(member["username"]) == "confirm":
+                account_sync.confirm_member(account, vault_id, member["keys"])
+        gone = leaving + [w for w, what in choice.items() if what == "remove"]
+        state["done"] = True
+        if not gone and not rekey:
+            account.mark_vault(vault_id, check_members=False)
+            top.destroy()
+            return app.toast(f"Members of “{name}” checked")
+        state["busy"] = True
+        status("Changing the key…")
+
+        def changed(data):
+            app.set_vault_data(vault_id, data, saved=True)
+            app.refresh_account_list()
+            if top.winfo_exists():
+                top.destroy()
+            app.toast(f"“{name}” has a new key" + (
+                "; removed: " + ", ".join(gone) if gone else ""))
+
+        _with_server(app, lambda server: account_sync.change_key(
+            account, server, vault_id, app.vaults[vault_id], remove=gone),
+            changed, failed)
+
+    status_label = ctk.CTkLabel(shell.buttons, text="Asking the server…",
+                                font=F(T.small), text_color=MUTED, anchor="w",
+                                justify="left", wraplength=300)
+    ghost_button(shell.buttons, "Cancel", top.destroy, width=100).pack(side="left")
+    status_label.pack(side="left", padx=(SP.m, 0))
+    accent_button(shell.buttons, "Continue" if rekey else "Done", finish,
+                  width=130).pack(side="right")
+    top.bind("<Escape>", lambda e: top.destroy())
+    _with_server(app, lambda server: account_sync.members_to_check(
+        account, server, vault_id), shown, failed)
+    app.root.wait_window(top)
+    return state["done"]
 
 
 def _a(word: str) -> str:
