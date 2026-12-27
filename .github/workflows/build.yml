@@ -93,6 +93,18 @@ jobs:
                          'cli\secretspace-cli.exe') {
             if (-not (Test-Path "$app\$f")) { throw "not installed: $f" }
           }
+          # Only this user, administrators and SYSTEM may change the program
+          # (SEC-86); S-1-3-4, a file's owner as such, may only read.
+          $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          foreach ($f in $app, "$app\SecretSpace.exe", "$app\cli\secretspace-cli.exe") {
+            $acl = Get-Acl $f
+            if ($f -eq $app -and -not $acl.AreAccessRulesProtected) { throw "$f takes rights from the folder above" }
+            foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+              $who = $r.IdentityReference.Value
+              if ($who -eq 'S-1-3-4' -and $r.FileSystemRights -eq 'ReadAndExecute, Synchronize') { continue }
+              if ($who -notin $me, 'S-1-5-32-544', 'S-1-5-18') { throw "$f gives $who $($r.FileSystemRights)" }
+            }
+          }
 
           # A missing module or DLL ends the app within a second or two;
           # still running after 15 s means it got as far as its window.
