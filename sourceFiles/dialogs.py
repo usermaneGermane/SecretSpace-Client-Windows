@@ -1314,7 +1314,8 @@ def _export_plaintext(app):
             "recovers it from the disk later — can read all of them.\n\n"
             "Only do this to move into another password manager, and "
             "delete the file as soon as you are done.\n\n"
-            "Continue?"):
+            "Continue?",
+            ok_text="Export"):
         return
     path = filedialog.asksaveasfilename(
         parent=app.root, title="Export unencrypted",

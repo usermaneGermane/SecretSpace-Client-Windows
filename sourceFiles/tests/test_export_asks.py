@@ -14,7 +14,8 @@ class App:
     def __init__(self):
         self.account, self.asked, self.toasts = object(), [], []
 
-    def _confirm(self, title, text):
+    def _confirm(self, title, text, ok_text=None):
+        assert ok_text == "Export"
         self.asked.append("confirm")
         return True
 

@@ -291,7 +291,8 @@ def members_dialog(app, vault_id, changed=None):
                 "delete their copy of the vault when they next sync. What "
                 "they have already seen they may have noted down: change "
                 "those passwords if it matters.\n\nThe vault is synced "
-                "first." + unchecked(who)):
+                "first." + unchecked(who),
+                ok_text="Remove"):
             return
         run(lambda server: account_sync.change_key(
             account, server, vault_id, app.vaults[vault_id], remove=[who]),
