@@ -285,8 +285,11 @@ revisions; the sealed name; the key generation; each member's name, role
 
 **Logs (plain text on the server):**
 
-- `logins.log`: logins, failed logins, accounts made, recoveries, password
-  changes, with time, username and IP address;
+- `logins.log`: logins, accounts made, recoveries, password changes and what
+  admins did, with time, username and IP address;
+- `attempts.log` (server 5.4.0): failed logins and recoveries, and pauses (one
+  line each). Before, they were in `logins.log`, where a flood of them could
+  push out who had logged in;
 - `vaults/<id>/audit.log`: vault made, renamed, deleted; each upload with its
   revision; members added, removed or changed; key changes. With time, who,
   and IP address. A vault's owners can read it in the app.
@@ -350,21 +353,42 @@ redirect to another address, which would carry the login with it.
   made-up answer of the same shape, the same every time, after the same work,
   and a failed login or recovery reads the same for every name. The recovery
   copy opens only with the 128-bit phrase.
-- **Limits on trying**: 10 wrong tries in 15 minutes pause a username for one
-  minute, whether or not it has an account. Since 5.1.10 each address is
-  limited as well: 300 failed tries, then 20 a minute, and 120 questions about
-  names, then 12 a minute. Successful logins and syncing are not counted. This
-  is about noise and collecting names; the Login Key cannot be guessed.
+- **Limits on trying** (server 5.4.0): 10 wrong tries of a username from one
+  address in 15 minutes make that address wait a minute for that name, whether
+  or not it has an account. All addresses together get 100 wrong tries of one
+  name, then 6 a minute; the last 16 addresses the account logged in from do
+  not wait for that. Each address has 300 failed tries of any name, then 20 a
+  minute, and 120 questions about names, then 12 a minute. Successful logins
+  and syncing are not counted. An IPv6 address counts by its /64 network.
+  - *Why by address:* up to 5.3 ten wrong tries by anyone paused the name for
+    everyone, so a stranger could keep the owner out with one request every
+    few seconds. The Login Key is 256 bits and cannot be guessed, so the count
+    is about noise, not about keeping a key safe.
+  - *What it costs:* someone with many addresses gets more tries than before,
+    but never more than about 8,700 a day for one name. And by using those up
+    they can still keep out a device from an address the account has not logged
+    in from. The list of known addresses is in memory only, so for a while
+    after a restart that is every device that logs in again.
+- **Rights are looked at when a change is made** (server 5.4.0), in the same
+  step as the change: session, role, and the key generation the request began
+  with. A request held open from before a removal, a key change or a password
+  change changes nothing.
+- **Connections** (server 5.4.0) are limited in number, in total and per
+  address, and in time: handshake, headers, body and answer. The admin page
+  closes a connection from outside its networks before HTTPS.
+- **On a Windows server** (5.4.0) `C:\ProgramData\SecretSpace Server` is open
+  to administrators and the server only. Up to 5.3 every user of that PC could
+  add files to it, a session or an admin among them. Setup and every upgrade
+  repair it and do not use what another user put there.
 - **What still tells that a name has an account**:
   - the server answers with a name as it was made, because the apps need it for
     the keys, so an unusual spelling (`McDonald`) shows that the account exists;
   - an answer that changes over time, or a recovery copy still in the
     SecretSpace 3 format;
-  - "already an account", for someone with the sign-up code;
-  - a login by the owner clears the name's count of wrong tries, which a patient
-    observer can notice.
+  - "already an account", for someone with the sign-up code.
 - **Behind a reverse proxy** on the same machine all devices share the address
-  127.0.0.1, which has no limit. The proxy must then limit addresses.
+  127.0.0.1, which has no limit for an address, and they share the count of 10
+  wrong tries for a name. The proxy must then limit addresses.
 - Sessions last 12 hours. They are stored under their SHA-256 hash, so a copy
   of the store logs nobody in. Changing the master password ends the other
   sessions.
@@ -738,9 +762,11 @@ Said plainly, so nobody is surprised:
   they see.
 - **Whoever holds an unlocked keyset** (or the recovery phrase) can reset the
   account's password on the server.
-- **Lock-out is cheap**: someone who can reach the server can keep a username
-  they know paused with wrong logins. Devices that are logged in keep syncing
-  until their session ends (12 hours).
+- **Lock-out takes many addresses** (server 5.4.0; up to 5.3 one was enough):
+  someone who has them can keep a username they know paused for devices at an
+  address it has not logged in from. The same goes for a stranger behind the
+  same router or proxy as you. Devices that are logged in keep syncing until
+  their session ends (12 hours).
 - **Usernames can leak**: the server tells strangers little about which names
   have an account, but not nothing (section 4).
 - **A device that has not synced** still accepts an old recovery phrase
