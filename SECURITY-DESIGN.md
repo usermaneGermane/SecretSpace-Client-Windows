@@ -48,7 +48,7 @@ with other people. There is no hosted service.
 | A lost or stolen device, or a copy of its disk | Vault files are encrypted. Opening them needs your master password, slowed down with Argon2id. The Secret Key is also needed, and it is locked to the device: by Windows (DPAPI), the Linux login keyring, the Android Keystore or the iPhone Keychain. See section 3 for the exceptions. |
 | A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making, and since 5.4 it cannot get one by adding a member of its own, delete your own vaults from your devices, or bring back an old key (sections 4 and 5). |
 | Someone on the network | Use HTTPS with the server's own certificate (section 7). Even over plain HTTP, vault data stays encrypted, but an attacker could take over your account on that server. |
-| Other users of the same computer | Account folders are private to your operating-system user (folder mode 0700 on Linux; your own profile folder on Windows). Local "doors" for the browser and AI agents need a random key kept in a file only you can read. |
+| Other users of the same computer | Account folders are private to your operating-system user (folder mode 0700 on Linux; your own profile folder on Windows). Local "doors" for the browser and AI agents can be opened by your user only, and need a random key kept in a file only you can read. The Windows installer lets only you, administrators and the system change the program's folder, also outside your profile. |
 | A future quantum computer reading today's recordings | Vault keys are wrapped with a hybrid of X25519 and ML-KEM-768, and signed with Ed25519 and ML-DSA-65 (section 3). |
 | A person you removed from a shared vault | The vault gets a new key. They cannot read anything written after their removal. The new key goes only to members confirmed on the device that makes it (section 5). |
 
@@ -590,9 +590,21 @@ web page -- content script -- extension background
 - `run_with_secrets` runs one command with chosen fields (password, username,
   address, notes, 2FA code) as environment variables. The app shows the command
   and what it would get in a window, **every time**. Allow can only be pressed
-  after 1.5 seconds. Nothing is remembered between runs.
+  after 1.5 seconds, and for a command longer than its box only once its end
+  was in sight or the details were opened. Characters that show as nothing are
+  written out, long runs of spaces are counted. Nothing is remembered between
+  runs.
+- Which file a command starts is settled **before** you are asked
+  (`run_program.py`): a bare name such as `git` is looked up in the folders of
+  PATH only, never in the folder the command runs in or the AI tool was
+  started in. The window shows the file's full path, and exactly that file is
+  started, not if it changed while you were asked. What an allowed program
+  starts in turn is up to that program. On Windows a batch file (`npm.cmd`) is
+  run by the system's own `cmd.exe`, and an argument that `cmd.exe` could read
+  as a command (`" % ! ^ & | < >` or a line break) is refused.
 - Secrets go to the command, not to the model. The command's output is
-  returned with the secret values removed, also in common encodings, and with
+  returned with the secret values removed, also in common encodings (URL, JSON,
+  hex, UTF-16, and base64 also of a longer text such as `user:password`), and with
   *Names only* the usernames and addresses it was given too. This is a
   help against accidents, not a wall: an allowed command can do anything with
   what it gets, including send it elsewhere. Read the command before you
@@ -607,7 +619,11 @@ account's open keys in memory, 10 minutes by default and at most 60, until
 disk. Other commands of the same user reach the session through a file only
 that user can read, with an HMAC handshake.
 
-The local doors for the browser, AI agents and the command line are no wall
+The local doors for the browser, AI agents and the command line can be opened
+by the same operating-system user only: on Windows the named pipe's permissions
+name just that user and refuse other computers, on Linux the socket is in a
+folder only that user can enter. A caller that connects and says nothing is
+dropped after 5 seconds and holds up nobody else (`local_door.py`). They are no wall
 against other programs that run as the same user: those can read the same
 files.
 
@@ -658,8 +674,14 @@ files.
 
 **Desktop, for comparison:** the desktop app locks itself after 10 minutes
 without use (configurable, 0 turns it off). A copied password is cleared from
-the clipboard after 30 seconds, if it is still there; Windows clipboard history
-(Win+V) keeps its own copy, which no app can reach. Windows Hello can unlock a
+the clipboard after 30 seconds, if it is still there. Since 5.4.0 it carries the
+marks that keep it out of Windows' clipboard history (Win+V) and cloud
+clipboard (`clipboard.py`: `ExcludeClipboardContentFromMonitorProcessing`,
+`CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` = 0), on Linux
+the hint KDE's and other clipboard managers look for
+(`x-kde-passwordManagerHint`). A clipboard manager that ignores these keeps its
+own copy. Exporting the passwords unencrypted asks for the master password
+again, also while the app is unlocked. Windows Hello can unlock a
 locked app: the master password is kept in memory, encrypted to your Windows
 Hello key, and never written to disk (`SecretSpace-Client-Windows/sourceFiles/hello.py`).
 After the app closes, the master password is needed again. Wrong master

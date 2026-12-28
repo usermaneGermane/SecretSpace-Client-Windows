@@ -13,13 +13,13 @@ the user, for both tools. Neither gives the model a secret:
 
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
 import threading
 
 import ai_access
+import run_program
 import version
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -57,7 +57,10 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "command": {"type": "array", "items": {"type": "string"},
                      "minItems": 1,
-                     "description": "the program and its arguments"},
+                     "description": "the program and its arguments. A bare "
+                                    "name is looked up on PATH, never in the "
+                                    "folder it runs in; for a program there "
+                                    "give its path"},
          "env": {"type": "object", "description":
                  "variable name -> which field of which entry",
                  "additionalProperties": {
@@ -81,20 +84,23 @@ class BadCall(Exception):
     """JSON-RPC: invalid params."""
 
 
-def run_command(command, values, cwd, seconds) -> dict:
-    """{"exit_code", "output", "timed_out"}; the output still unredacted."""
+def run_command(command, values, cwd, seconds, program=None) -> dict:
+    """{"exit_code", "output", "timed_out"}; the output still unredacted.
+    ``program``: the file to start, as the user was shown it."""
+    if program is None:
+        program = run_program.find(command[0], cwd or os.getcwd())
     env = dict(os.environ)
     if os.name == "nt":                 # names there ignore case
         taken = {name.upper() for name in values}
         env = {k: v for k, v in env.items() if k.upper() not in taken}
     env.update(values)
-    program = shutil.which(command[0], path=env.get("PATH")) or command[0]
+    env = run_program.surroundings(env)
     options = {"creationflags": subprocess.CREATE_NO_WINDOW
                | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" \
         else {"start_new_session": True}
     try:
-        child = subprocess.Popen(
-            [program, *command[1:]], env=env, cwd=cwd or None,
+        child = run_program.start(
+            program, command, env=env, cwd=cwd or None,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, **options)
     except (OSError, ValueError) as e:
@@ -174,14 +180,25 @@ class Server:
         if not isinstance(seconds, int) or isinstance(seconds, bool) \
                 or not 1 <= seconds <= MAX_SECONDS:
             raise BadCall(f"timeout_seconds is 1 to {MAX_SECONDS}")
-        request = ai_access.check_request({**args, "client": self.client})
+        request = ai_access.check_request({
+            **args, "client": self.client,
+            "program": os.path.abspath("unknown")})     # settled below
         # What the user is shown is where it runs, also if none was given.
         request["cwd"] = os.path.abspath(request["cwd"] or os.getcwd())
         if not os.path.isdir(request["cwd"]):
             raise ai_access.Refused("There is no folder " + request["cwd"])
+        # Settled now, shown to the user, and run as it is: not looked up
+        # again, and not if the file has changed since.
+        program = run_program.find(request["command"][0], request["cwd"])
+        run_program.check(program, request["command"])
+        request["program"], mark = program, run_program.mark(program)
         answer = self._ask(self._username(), {"ask": "use", **request})
         values = answer["values"]
-        done = run_command(request["command"], values, request["cwd"], seconds)
+        if run_program.mark(program) != mark:
+            raise ai_access.Refused(f"{program} was changed while the user "
+                                    "was asked. Nothing was run.")
+        done = run_command(request["command"], values, request["cwd"], seconds,
+                           program)
         # "Names only": the AI does not learn usernames and web addresses
         # from a command's output either.
         secret = [v for name, v in values.items() if answer.get("names_only")

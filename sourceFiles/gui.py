@@ -19,7 +19,6 @@ import tkinter as tk  # noqa: F401  (the tests reach Tk through it)
 from types import SimpleNamespace
 
 import customtkinter as ctk
-import pyperclip
 
 import account_lock
 import ai_ui
@@ -27,6 +26,7 @@ import browser_ui
 import accounts
 import appconfig
 import changelog
+import clipboard
 import conversion_ui
 import dialogs
 import hello
@@ -703,16 +703,16 @@ class PasswordManagerGUI:
             self.toast("Nothing to copy", "warn")
             return
         try:
-            pyperclip.copy(text)
+            (clipboard.copy_secret if sensitive else clipboard.copy)(text)
         except Exception:
             self.toast("Could not access clipboard", "error")
             return
         if sensitive:
             # Auto-clear so a copied password can't be pasted hours later.
             self.toast(f"{message} · clears in {CLIPBOARD_CLEAR_MS // 1000}s")
-            # NB: this clears the live clipboard only. Windows clipboard
-            # history (Win+V) and cloud sync keep their own copy that no
-            # application can reach.
+            # NB: this clears the live clipboard only. copy_secret marks the
+            # text so that Windows' clipboard history (Win+V) and cloud sync
+            # do not take it; another clipboard manager may ignore that.
             if self._clip_job:
                 self.root.after_cancel(self._clip_job)
             self._clip_text = text
@@ -726,8 +726,8 @@ class PasswordManagerGUI:
         self._clip_job = None
         self._clip_text = None
         try:
-            if pyperclip.paste() == expected:
-                pyperclip.copy("")
+            if clipboard.paste() == expected:
+                clipboard.copy("")
                 if not quiet:
                     self.toast("Clipboard cleared")
         except Exception:
@@ -1964,8 +1964,8 @@ class PasswordManagerGUI:
                                             sensitive=True))
         copy_pw.grid(row=0, column=3, padx=(SP.xs, 0))
         Tooltip(copy_pw, "Copy password — cleared after "
-                         f"{CLIPBOARD_CLEAR_MS // 1000}s, but Windows "
-                         "clipboard history (Win+V) may keep its own copy")
+                         f"{CLIPBOARD_CLEAR_MS // 1000}s, and kept out of "
+                         "Windows' clipboard history (Win+V)")
         show = self._small_button(box, "Show", toggle)
         show.grid(row=0, column=4, padx=(SP.xs, 0))
         Tooltip(show, "Show / hide password")

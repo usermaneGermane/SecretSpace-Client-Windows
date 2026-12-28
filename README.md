@@ -818,6 +818,13 @@ vaults, and copy the configuration into the MCP settings of your AI tool.
 - Agents can ask for a list of the entries in the chosen vaults
   (`list_entries`) and to run a command (`run_with_secrets`). They cannot
   add or change anything. Both are noted in an encrypted log on this device.
+- **Which program:** since 5.4.0 the window names the very file that will
+  run. A name like `git` is looked up on PATH only, never in the project's
+  own folder, and nothing else is started than what was shown. A command too
+  long for its box can be allowed only after its end was in sight or the
+  details were opened.
+- **Batch files** such as `npm.cmd` run, but not with an argument that
+  Windows could read as a command (one with `" % ! ^ & | < >` in it).
 - **What it is not:** an allowed command can do anything with what it gets,
   also send it away or write it down in a form that is not recognised. And,
   as with any password manager, a program that already runs as you is not
@@ -1115,8 +1122,9 @@ the build needs:
 
 - the SecretSpace source files
 - Python 3 and its `tkinter`
-- SecretSpace's libraries (`requirements.txt`)
-- Nuitka (its first build also downloads a C compiler, zig, by itself)
+- SecretSpace's libraries (`requirements-build.txt`: exact versions, by hash)
+- Nuitka (`requirements-nuitka.txt`, the same way; its first build also
+  downloads a C compiler, zig, by itself)
 - that the app imports cleanly
 - Inno Setup 6, for the installer
 
@@ -1202,7 +1210,7 @@ the first one also downloads Nuitka's C compiler, so it needs the internet.
 Copy the **whole project folder** to the other PC. The build needs:
 
 ```
-requirements.txt
+requirements-build.txt, requirements-nuitka.txt
 sourceFiles\    (all of it)
 installer\      (for SecretSpace-Client-Installer.exe)
 LICENSE         (installed beside the program)
@@ -1334,8 +1342,10 @@ SecretSpace-Client-Windows/
     ├── dialogs.py       the modal dialogs
     ├── cli.py           the command line (cli_agent.py: its unlock session,
     │                    cli_clipboard.py: its clipboard)
+    ├── clipboard.py     the clipboard (Linux has its own): marks a secret
     ├── mcp_server.py    AI agents: the MCP server (ai_access.py: what the app
-    │                    answers and its log, ai_ui.py: its windows)
+    │                    answers and its log, ai_ui.py: its windows,
+    │                    run_program.py: which file a command runs)
     ├── browser_access.py  browser autofill: what the app answers, the pairing
     │                    and the log (browser_ui.py: its windows,
     │                    browser_host.py: the helper a browser starts,
@@ -1657,9 +1667,11 @@ Worth knowing about, in the interest of not overselling this:
 - **Locking does not clear a copied password.** It stays pasteable until
   the 30-second auto-clear, so you can lock and then paste. Closing SecretSpace
   still clears it at once, since nothing would be left to clear it later.
-- **Clipboard auto-clear only clears the live clipboard.** Windows clipboard
-  history (Win+V) and cloud clipboard sync keep copies no application can
-  reach. Turn them off if that matters to you.
+- **Clipboard auto-clear only clears the live clipboard.** Since 5.4.0 a
+  copied secret carries the marks that keep it out of Windows' clipboard
+  history (Win+V) and cloud clipboard sync, and that most clipboard managers
+  respect. One that ignores them keeps its own copy, which SecretSpace cannot
+  reach; so does any program that reads the clipboard in those 30 seconds.
 - **A 2FA code next to its password is one factor, not two.** Anyone who
   opens your vault has both. That is the trade-off for convenience; keep
   your most important accounts (email, bank) on a phone authenticator. The
