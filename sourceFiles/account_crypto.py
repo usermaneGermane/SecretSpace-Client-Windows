@@ -1041,6 +1041,52 @@ def seal_recovery(phrase: str, username: str, keyset: dict) -> str:
                        KDF_NONE, 0, 0, 0)
 
 
+def recovery_message(username: str, sealed_recovery: str) -> bytes:
+    """What ``recovery_sig`` covers: whose recovery copy, and which one."""
+    return json.dumps([NOW.label("recovery copy").decode("ascii"), username,
+                       hashlib.sha256(sealed_recovery.encode("utf-8")).hexdigest()],
+                      separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def sign_recovery(keyset: dict, username: str, sealed_recovery: str) -> str:
+    """
+    ``recovery_sig``: the account vouches for a recovery copy it just made,
+    so its other devices know it from junk a server made up. Ed25519 only,
+    so that every device can check it (an iPhone before iOS 26 has no
+    ML-DSA): it protects no secret, the copy opens with the phrase alone.
+    """
+    return sign(keyset, recovery_message(username, sealed_recovery))
+
+
+def recovery_signed(keyset: dict, username: str, sealed_recovery: str,
+                    signature: str) -> bool:
+    """Is ``signature`` this account's own over this recovery copy?"""
+    return verify(signing_key_of(keyset),
+                  recovery_message(username, sealed_recovery), signature)
+
+
+#: No recovery copy is near this long (one is under 1 KB).
+MAX_RECOVERY_CHARS = 16 * 1024
+
+
+def is_recovery_copy(sealed) -> bool:
+    """Does this look like a recovery copy? (Whether it opens, only the 12
+    words can tell.)"""
+    if not isinstance(sealed, str) or len(sealed) > MAX_RECOVERY_CHARS:
+        return False
+    try:
+        return keyset_header(sealed)["kdf"] == KDF_NONE
+    except CryptoError:
+        return False
+
+
+def vault_key_id(vault_id: str, vault_key: bytes) -> str:
+    """A vault key's name in the list of keys a vault has had
+    (accounts.Account.key_is_old). It says nothing about the key."""
+    return hashlib.sha256(NOW.label("vault key id|") + vault_id.encode("ascii")
+                          + vault_key).hexdigest()[:32]
+
+
 def recovery_proof(keyset: dict) -> bytes:
     """
     What a device shows the server to prove it opened the account's keyset

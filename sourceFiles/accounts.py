@@ -14,6 +14,9 @@ An account replaces the 2.x "one vault file per user". It is a folder::
                             account has (5.3.7, SEC-48)
         keyset.ssk          the keyset, under master password + Secret Key
         recovery.ssk        the same keyset, under the 12-word phrase
+        recovery-earlier.ssk  only after a server gave this device another
+                            recovery copy without the account's signature:
+                            the one from before it
         vaults/<id>.ssv     a vault (+ .bak, the previous save, + .base,
                             the state last agreed with the server): the
                             personal one, and any further vaults the account
@@ -33,7 +36,9 @@ The cryptography is account_crypto; this module is files and lifecycle.
 """
 
 import json
+import hashlib
 import os
+import re
 import shutil
 
 import account_crypto
@@ -47,6 +52,9 @@ ACCOUNTS_DIR_NAME = "accounts"
 ACCOUNT_FILE = "account.json"
 KEYSET_FILE = "keyset.ssk"
 RECOVERY_FILE = "recovery.ssk"
+#: The recovery copy from before a server handed out another one that the
+#: account did not sign (Account.take_recovery).
+EARLIER_RECOVERY_FILE = "recovery-earlier.ssk"
 VAULTS_DIR = "vaults"
 VAULT_SUFFIX = ".ssv"
 ACCOUNT_FORMAT = account_crypto.NOW.number
@@ -87,6 +95,20 @@ def short_vault_id(vault_id) -> str:
     """The first characters of a vault id, as the server's admin page shows
     them: ``4c7f7ed9``. "" for no id."""
     return str(vault_id or "").strip()[:SHORT_ID_LENGTH]
+
+
+#: How a vault's id is written, exactly. It names the vault's files, so
+#: "AB..." or "ab c..." could mean another vault's.
+_VAULT_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def valid_vault_id(vault_id) -> bool:
+    return isinstance(vault_id, str) and bool(_VAULT_ID.fullmatch(vault_id))
+
+
+class OldKey(ValueError):
+    """A key this vault had before its present one: whoever was removed
+    since still has it, so it is never taken again."""
 
 
 class NeedsConversion(Exception):
@@ -481,6 +503,16 @@ class Account:
         return account_crypto._b64(account_crypto.signing_key_of(self.keyset))
 
     # -- other people ------------------------------------------------------------
+    def _spelling(self, username: str) -> str:
+        """``username`` as this device has it among its contacts. A server
+        knows a name in any letter case; so do the contacts here, or "BOB"
+        would be a stranger beside a known "bob"."""
+        seen = self.info.get("fingerprints_seen")
+        if not isinstance(seen, dict) or username in seen:
+            return username
+        return next((n for n in seen if n.lower() == str(username).lower()),
+                    username)
+
     def contact(self, username: str):
         """
         The keys this device has seen for another account, or None:
@@ -488,7 +520,8 @@ class Account:
         compared by the user)}.
         """
         seen = self.info.get("fingerprints_seen")
-        found = seen.get(username) if isinstance(seen, dict) else None
+        found = seen.get(self._spelling(username)) \
+            if isinstance(seen, dict) else None
         if not isinstance(found, dict):
             return None
         try:
@@ -512,6 +545,7 @@ class Account:
         The post-quantum keys only when they were checked (both or none)."""
         info = dict(self.info)
         seen = dict(info.get("fingerprints_seen") or {})
+        username = self._spelling(username)
         seen[username] = {"public_key": account_crypto._b64(public_key),
                           "signing_key": account_crypto._b64(signing_key),
                           "verified": bool(verified), "seen_at": vault.utc_now()}
@@ -520,6 +554,41 @@ class Account:
             seen[username]["mldsa_public"] = account_crypto._b64(mldsa_public)
         info["fingerprints_seen"] = seen
         self.save_info(info)
+
+    # Who may get a vault's key: the members this user gave access to, or
+    # confirmed, on this device. A list per vault, name -> fingerprint, in
+    # the vault's record (sealed). Never filled from what a server says.
+    def confirmed_members(self, vault_id: str) -> dict:
+        found = self._extra().get(vault_id, {}).get("confirmed_members")
+        return dict(found) if isinstance(found, dict) else {}
+
+    def confirm_member(self, vault_id: str, username: str,
+                       fingerprint: str) -> None:
+        """The user saw this fingerprint and wants them in this vault."""
+        kept = {n: f for n, f in self.confirmed_members(vault_id).items()
+                if n.lower() != username.lower()}
+        kept[username] = fingerprint
+        self.mark_vault(vault_id, confirmed_members=kept)
+
+    def keep_confirmed(self, vault_id: str, names) -> None:
+        """Whoever is not in ``names`` is no member any more: should they
+        come back, the user is asked again."""
+        names = {str(n).lower() for n in names}
+        before = self.confirmed_members(vault_id)
+        kept = {n: f for n, f in before.items() if n.lower() in names}
+        if kept != before:
+            self.mark_vault(vault_id, confirmed_members=kept)
+
+    def member_confirmed(self, vault_id: str, username: str) -> bool:
+        """Is this member confirmed for this vault, with the keys this
+        device has for them now?"""
+        seen = self.contact(username)
+        told = next((f for n, f in self.confirmed_members(vault_id).items()
+                     if n.lower() == str(username).lower()), None)
+        return seen is not None and told is not None and \
+            told == account_crypto.account_fingerprint(
+                seen["public_key"], seen["signing_key"],
+                seen["mlkem_public"], seen["mldsa_public"])
 
     def signing_key_for(self, username: str):
         """The key to check ``username``'s signatures with, or None."""
@@ -628,8 +697,7 @@ class Account:
         :func:`convert`. Returns the new copy (for the server). CryptoError
         when the words are not this account's.
         """
-        sealed = _read_text(_path(self.username, RECOVERY_FILE))
-        account_crypto.recover_account(self.username, phrase, sealed)
+        recover_here(self.username, phrase)
         fresh = account_crypto.seal_recovery(phrase, self.username, self.keyset)
         self.set_recovery(fresh)
         return fresh
@@ -642,7 +710,12 @@ class Account:
     def _extra(self) -> dict:
         """account.json's record of the vaults besides the personal one."""
         found = self.info.get("vaults")
-        return found if isinstance(found, dict) else {}
+        if not isinstance(found, dict):
+            return {}
+        # An id written another way ("AB...") would name another vault's
+        # files, the personal vault's too (5.3 took such ids from a server).
+        return {v: r for v, r in found.items()
+                if valid_vault_id(v) and v != self.personal_id}
 
     def vault_ids(self) -> list:
         """Every vault of the account, by id: the personal one first, then
@@ -694,6 +767,63 @@ class Account:
         return f"SecretSpace {needed} or newer" if needed \
             else "a newer SecretSpace"
 
+    def was_owner(self, vault_id: str) -> bool:
+        """Did this account make this vault, or was it ever its owner? Such
+        a vault is never deleted because of what a server says."""
+        return self.vault_role(vault_id) == ROLE_OWNER or \
+            self._extra().get(vault_id, {}).get("was_owner") is True
+
+    # -- the keys a vault has had ------------------------------------------------
+    # info["vault_keys_seen"]: vault id -> {"generation": the key generation
+    # last held, "keys": every key held, as account_crypto.vault_key_id, the
+    # newest last}. It stays when the vault goes, so that a server cannot take
+    # a vault away and bring it back under a key a removed member has.
+    def _keys_seen(self, vault_id: str) -> dict:
+        found = self.info.get("vault_keys_seen")
+        found = found.get(vault_id) if isinstance(found, dict) else None
+        found = found if isinstance(found, dict) else {}
+        seen = {"generation": int(found.get("generation", 0) or 0),
+                "keys": list(found.get("keys") or [])}
+        if vault_id in self._extra():
+            # The key held now counts, also one from before this list was
+            # kept or one that SecretSpace 5.3 took meanwhile.
+            try:
+                file = self.vault_file(vault_id)
+            except (CryptoError, ValueError, KeyError):
+                return seen
+            held = account_crypto.vault_key_id(vault_id, file._key)
+            if held not in seen["keys"]:
+                seen["keys"].append(held)
+            if held == seen["keys"][-1]:
+                seen["generation"] = file.generation
+        return seen
+
+    def key_is_old(self, vault_id: str, key: bytes, generation: int) -> bool:
+        """
+        Is ``key`` one this vault had before? By its place in the list, and
+        by its generation: a lower one is only taken with the very key that
+        was last held (a vault put on a server again starts at 0 with it).
+        """
+        seen = self._keys_seen(vault_id)
+        offered = account_crypto.vault_key_id(vault_id, key)
+        if offered in seen["keys"][:-1]:
+            return True
+        return bool(seen["keys"]) and offered != seen["keys"][-1] \
+            and int(generation) < seen["generation"]
+
+    def _with_key_seen(self, vault_id: str, key: bytes = None,
+                       generation: int = 0) -> dict:
+        """info["vault_keys_seen"] with what is held of this vault now, and
+        with ``key`` as its newest."""
+        seen = self._keys_seen(vault_id)
+        if key is not None:
+            offered = account_crypto.vault_key_id(vault_id, key)
+            if offered not in seen["keys"]:
+                seen["keys"].append(offered)
+            seen["generation"] = int(generation)
+        whole = self.info.get("vault_keys_seen")
+        return dict(whole if isinstance(whole, dict) else {}, **{vault_id: seen})
+
     def vault_format(self, vault_id: str = None) -> account_crypto.Format:
         """
         The format a vault has for the server and its other members. The
@@ -744,9 +874,11 @@ class Account:
         return any(str(r.get("name", "")).lower() == wanted
                    for v, r in self._extra().items() if v != except_id)
 
-    def _write_vaults(self, extra: dict) -> None:
+    def _write_vaults(self, extra: dict, keys_seen: dict = None) -> None:
         info = dict(self.info)
         info["vaults"] = extra
+        if keys_seen is not None:
+            info["vault_keys_seen"] = keys_seen
         self.save_info(info)
 
     def create_vault(self, name: str) -> VaultFile:
@@ -766,9 +898,39 @@ class Account:
         extra = dict(self._extra())
         extra[made.hex] = {"name": name, "wrapped_key": wrapped,
                            "created_at": vault.utc_now(), "on_server": False,
-                           "key_signer": self.username}
-        self._write_vaults(extra)                  # last: it makes it a vault
+                           "key_signer": self.username, "was_owner": True}
+        # Last: it makes it a vault.
+        self._write_vaults(extra, self._with_key_seen(made.hex, key, 0))
         self._vault_keys[made.hex] = key
+        return made
+
+    def renew_vault(self, vault_id: str) -> VaultFile:
+        """
+        This device's copy of a vault as a new vault: a new id, a new key,
+        the same name and entries. For a vault whose id the server has for
+        another one. Its entries get new ids too (the other vault may have
+        the same), and the change log stays behind: its lines are signed for
+        the old vault.
+        """
+        old = self.vault_file(vault_id)
+        data = {k: v for k, v in old.load().items()
+                if k not in ("changes", "change_seals")}
+        data["accounts"] = [
+            {k: v for k, v in dict(entry, id=vault.new_id()).items()
+             if k != vault.MOVED_KEY} for entry in data.get("accounts", [])]
+        raw_id, key = account_crypto.new_vault_id(), account_crypto.new_vault_key()
+        made = VaultFile(self.username, raw_id, key, old.name, False)
+        made.save(data)
+        extra = dict(self._extra())
+        del extra[vault_id]
+        extra[made.hex] = {"name": old.name,
+                           "wrapped_key": self.wrap_for_self(key, raw_id),
+                           "created_at": vault.utc_now(), "on_server": False,
+                           "key_signer": self.username, "was_owner": True}
+        self._write_vaults(extra, self._with_key_seen(made.hex, key, 0))
+        self._vault_keys[made.hex] = key
+        self._vault_keys.pop(vault_id, None)
+        old.remove_files()
         return made
 
     def adopt_vault(self, vault_id: str, wrapped_key: str, sealed_name: str,
@@ -778,10 +940,16 @@ class Account:
         A vault the server holds for this account and this device does not
         have yet. The key must open with this account's key, and the name
         with the vault's -- otherwise it is not ours and nothing is written.
+        Raises :class:`OldKey` for a key the vault had before.
         """
+        if not valid_vault_id(vault_id) or vault_id in self.vault_ids():
+            raise ValueError("its id is not one for a new vault")
         raw_id = bytes.fromhex(vault_id)
         key = account_crypto.unwrap_key(self.keyset, wrapped_key, raw_id,
                                         self.username)
+        generation = int(key_generation or 0)
+        if self.key_is_old(vault_id, key, generation):
+            raise OldKey("it is an old key of that vault")
         name = clean_vault_name(account_crypto.open_vault_name(key, raw_id,
                                                                sealed_name))
         # Two devices may each have made a vault of the same name while
@@ -794,9 +962,10 @@ class Account:
         extra[vault_id] = {"name": name, "wrapped_key": wrapped_key,
                            "created_at": vault.utc_now(), "on_server": True,
                            "role": role if role in ROLES else ROLE_OWNER,
-                           "key_generation": int(key_generation or 0),
+                           "was_owner": role not in (ROLE_EDITOR, ROLE_READER),
+                           "key_generation": generation,
                            "members": int(members or 1)}
-        self._write_vaults(extra)
+        self._write_vaults(extra, self._with_key_seen(vault_id, key, generation))
         self._vault_keys[vault_id] = key
         return self.vault_file(vault_id)
 
@@ -804,13 +973,16 @@ class Account:
         """
         The vault has a new key (a member was removed, here or by another
         owner): take it, and put this device's copy of the vault under it.
-        ``wrapped_key`` must open with this account's key, or nothing changes.
+        ``wrapped_key`` must open with this account's key, or nothing changes;
+        nor does it for a key the vault had before (:class:`OldKey`).
         """
         if vault_id == self.personal_id or vault_id not in self._extra():
             raise ValueError("That vault has no key to change.")
         raw_id = bytes.fromhex(vault_id)
         new_key = account_crypto.unwrap_key(self.keyset, wrapped_key, raw_id,
                                             self.username)
+        if self.key_is_old(vault_id, new_key, generation):
+            raise OldKey("it is an old key of that vault")
         old = self.vault_file(vault_id)
         data = base = None
         if old.has_file:
@@ -826,7 +998,8 @@ class Account:
         # What each member's copy of the old key was is no longer known.
         record.pop("wrap_kinds", None)
         extra[vault_id] = record
-        self._write_vaults(extra)
+        self._write_vaults(extra, self._with_key_seen(vault_id, new_key,
+                                                      generation))
         self._vault_keys[vault_id] = new_key
         new = self.vault_file(vault_id)
         if data is not None:
@@ -859,11 +1032,14 @@ class Account:
         self._write_vaults(extra)
 
     def mark_vault(self, vault_id: str, **flags) -> None:
-        """Set on_server / gone_from_server / rename_pending for a vault."""
+        """Set on_server / gone_from_server / rename_pending for a vault. An
+        owner's vault stays marked ``was_owner`` whatever the role becomes."""
         extra = dict(self._extra())
         if vault_id not in extra:
             return
         record = dict(extra[vault_id])
+        if self.was_owner(vault_id) or flags.get("role") == ROLE_OWNER:
+            record["was_owner"] = True
         record.update(flags)
         extra[vault_id] = record
         self._write_vaults(extra)
@@ -874,9 +1050,10 @@ class Account:
         if vault_id == self.personal_id or vault_id not in self._extra():
             raise ValueError("That vault cannot be deleted.")
         target = self.vault_file(vault_id)
+        seen = self._with_key_seen(vault_id)   # stays: see key_is_old
         extra = dict(self._extra())
         del extra[vault_id]
-        self._write_vaults(extra)              # first: no record, no vault
+        self._write_vaults(extra, seen)        # first: no record, no vault
         self._vault_keys.pop(vault_id, None)
         target.remove_files()
 
@@ -927,12 +1104,18 @@ class Account:
             # Another server (or none) knows nothing of these vaults: they
             # are this device's again, to be put on whichever comes next.
             # (Roles and key generations were that server's too: on the next
-            # one each vault starts as this account's own, at generation 0.)
+            # one each vault starts as this account's own, at generation 0.
+            # The same name there is another person's account, so nobody is
+            # confirmed as a member. The keys the vaults had stay known.)
+            info["vault_keys_seen"] = {
+                v: dict(self._keys_seen(v), generation=0)
+                for v in {*(info.get("vault_keys_seen") or {}), *self._extra()}}
             info["vaults"] = {
                 v: {k: x for k, x in r.items()
                     if k not in ("on_server", "gone_from_server",
                                  "rename_pending", "role", "key_generation",
-                                 "members", "wrap_kinds")}
+                                 "members", "wrap_kinds", "id_taken",
+                                 "confirmed_members", "check_members")}
                 for v, r in self._extra().items()}
             info.pop("pq_published", None)       # that server had the PQ keys
             info.pop("pq_keys_seen", None)
@@ -985,15 +1168,120 @@ class Account:
         self.login_key = login
 
     def set_recovery(self, sealed_recovery: str) -> None:
-        """A new recovery copy (a new phrase); the old copy is replaced, not
-        kept -- a .bak of it would still open with the old phrase."""
-        _write_text(_path(self.username, RECOVERY_FILE), sealed_recovery)
+        """A new recovery copy made on this device (a new phrase); the old
+        copy is replaced, not kept -- a .bak of it would still open with the
+        old phrase."""
+        self.save_info(_replace_recovery(
+            self.username, self.info, sealed_recovery,
+            account_crypto.sign_recovery(self.keyset, self.username,
+                                         sealed_recovery)))
+
+    def take_recovery(self, sealed_recovery, signature) -> None:
+        """The recovery copy the server has, as far as it can be believed
+        (:func:`_receive_recovery`)."""
+        info = _receive_recovery(self.username, self.keyset, self.info,
+                                 sealed_recovery, signature)
+        if info != self.info:
+            self.save_info(info)
 
     def sealed_files(self) -> dict:
         """The sealed keyset and recovery copy, as stored -- what a server
-        keeps so another device can sign in."""
+        keeps so another device can sign in -- and the account's signature
+        on the copy ("" when this device cannot vouch for it)."""
+        recovery = _read_optional(_path(self.username, RECOVERY_FILE))
+        signature = str(self.info.get("recovery_sig") or "")
+        if not account_crypto.recovery_signed(self.keyset, self.username,
+                                              recovery, signature):
+            signature = ""
         return {"keyset": _read_text(_path(self.username, KEYSET_FILE)),
-                "recovery": _read_text(_path(self.username, RECOVERY_FILE))}
+                "recovery": recovery, "recovery_sig": signature}
+
+
+# ---------------------------------------------------------------------------
+# The recovery copy
+# ---------------------------------------------------------------------------
+#: How many recovery copies that were replaced are remembered (their hashes).
+RECOVERY_REPLACED_KEPT = 20
+
+
+def _read_optional(path: str) -> str:
+    try:
+        return _read_text(path)
+    except FileNotFoundError:
+        return ""
+
+
+def _copy_hash(sealed: str) -> str:
+    return hashlib.sha256(sealed.encode("utf-8")).hexdigest()
+
+
+def _replace_recovery(username: str, info: dict, sealed: str,
+                      signature: str) -> dict:
+    """``sealed`` is the account's recovery copy, by its own signature: the
+    copies here before it go. Returns ``info`` with what is to be kept."""
+    current = _read_optional(_path(username, RECOVERY_FILE))
+    earlier = _read_optional(_path(username, EARLIER_RECOVERY_FILE))
+    _write_text(_path(username, RECOVERY_FILE), sealed)
+    try:
+        os.remove(_path(username, EARLIER_RECOVERY_FILE))
+    except FileNotFoundError:
+        pass
+    replaced = [h for h in info.get("recovery_replaced") or []
+                if h != _copy_hash(sealed)]
+    replaced += [_copy_hash(c) for c in (earlier, current)
+                 if c and c != sealed and _copy_hash(c) not in replaced]
+    return dict(info, recovery_sig=signature,
+                recovery_replaced=replaced[-RECOVERY_REPLACED_KEPT:])
+
+
+def _receive_recovery(username: str, keyset: dict, info: dict, sealed,
+                      signature) -> dict:
+    """
+    A recovery copy from a server, which must not be able to take the user's
+    way back in away. Returns ``info`` with what is to be kept.
+
+    - One that is no recovery copy, or has a signature that is not this
+      account's, is ignored; so is one that was replaced here before.
+    - With the account's signature it replaces the one here (a new phrase
+      was made on another device; the old phrase opens nothing any more).
+    - Without a signature (an older server or app) nobody can tell a new
+      phrase from junk: it is taken, and the copy from before is kept beside
+      it. A recovery tries both (:func:`recover_here`).
+    """
+    signature = str(signature or "")
+    if not account_crypto.is_recovery_copy(sealed) or (
+            signature and not account_crypto.recovery_signed(
+                keyset, username, sealed, signature)) or \
+            _copy_hash(sealed) in (info.get("recovery_replaced") or []):
+        return info
+    current = _read_optional(_path(username, RECOVERY_FILE))
+    earlier = _read_optional(_path(username, EARLIER_RECOVERY_FILE))
+    if signature:
+        if sealed == current and not earlier \
+                and info.get("recovery_sig") == signature:
+            return info
+        return _replace_recovery(username, info, sealed, signature)
+    if sealed in (current, earlier):
+        return info
+    if current and not earlier:
+        _write_text(_path(username, EARLIER_RECOVERY_FILE), current)
+    _write_text(_path(username, RECOVERY_FILE), sealed)
+    return info
+
+
+def recover_here(username: str, phrase: str) -> dict:
+    """The keyset from the 12 words and this device's recovery copy, or the
+    one from before it. CryptoError when they open neither."""
+    copies = [read_recovery_copy(username)]
+    copies.append(_read_optional(_path(username, EARLIER_RECOVERY_FILE)))
+    problem = None
+    for sealed in filter(None, copies):
+        try:
+            return account_crypto.recover_account(username, phrase, sealed)
+        except CryptoError as e:
+            problem = problem or e
+    raise problem or CryptoError("There is no recovery copy of this account "
+                                 "on this device.")
 
 
 # ---------------------------------------------------------------------------
@@ -1048,6 +1336,8 @@ class NewAccount:
             account = Account(username, info, made["keyset"], made["secret_key"],
                               made["login_key"])
             account.save_vault({"accounts": []})
+            info["recovery_sig"] = account_crypto.sign_recovery(
+                made["keyset"], username, made["sealed_recovery"])
             account.save_info(info)            # last: it makes it an account
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)
@@ -1352,6 +1642,9 @@ def adopt_from_server(username: str, me: dict, keyset: dict, secret: bytes,
     PC that is still as SecretSpace 3 left it is converted here.
     """
     vault_id = me["personal_vault"]
+    if not valid_vault_id(vault_id):
+        raise ValueError("The server's answer about this account cannot be "
+                         "used. Nothing was changed.")
     folder = account_dir(username)
     damaged = None
     if account_exists(username):
@@ -1364,7 +1657,7 @@ def adopt_from_server(username: str, me: dict, keyset: dict, secret: bytes,
             # This PC still holds it as SecretSpace 3 left it: its vault
             # files are converted with the keys that just came.
             _rewrite_old_account(username, info, keyset, secret, password,
-                                 me["keyset"], me["recovery"])
+                                 me["keyset"])
             info = _read_any_info(username)
         try:
             info = _open_info(username, info, keyset)
@@ -1386,14 +1679,16 @@ def adopt_from_server(username: str, me: dict, keyset: dict, secret: bytes,
         # The keys that came are taken, so that the new password opens the
         # account here; the rest is for the user to decide, at the unlock.
         _write_text(os.path.join(folder, KEYSET_FILE), me["keyset"])
-        _write_text(os.path.join(folder, RECOVERY_FILE), me["recovery"])
+        _receive_recovery(username, keyset, {}, me.get("recovery"),
+                          me.get("recovery_sig"))
         _write_raw(username, dict(info, server=server, secret_key=record))
         raise damaged
     info.update({"public_key": me["public_key"], "server": server,
                  "secret_key": record})
     info.pop("convert", None)       # the server is in step: nothing to tell
     _write_text(os.path.join(folder, KEYSET_FILE), me["keyset"])
-    _write_text(os.path.join(folder, RECOVERY_FILE), me["recovery"])
+    info = _receive_recovery(username, keyset, info, me.get("recovery"),
+                             me.get("recovery_sig"))
     account = Account(username, info, keyset, secret, login_key)
     account.save_info(info)                     # last: it makes it an account
     return account
@@ -1419,18 +1714,19 @@ def replace_keys(username: str, sealed_keyset: str, sealed_recovery: str,
     except SealedInfoDamaged:
         whole = None            # said at the unlock that follows
     _write_text(_path(username, KEYSET_FILE), sealed_keyset)
-    _write_text(_path(username, RECOVERY_FILE), sealed_recovery)
+    kept = _replace_recovery(
+        username, whole or {}, sealed_recovery,
+        account_crypto.sign_recovery(keyset, username, sealed_recovery))
     if whole is None:
         _write_raw(username, dict(info, secret_key=record))
     else:
-        _write_info(username, dict(whole, secret_key=record), keyset)
+        _write_info(username, dict(kept, secret_key=record), keyset)
 
 
 def check_recovery_phrase(username: str, phrase: str) -> bool:
     """Does this phrase open the account's recovery copy? (Phase 5 recovers.)"""
     try:
-        account_crypto.recover_account(username, phrase,
-                                       read_recovery_copy(username))
+        recover_here(username, phrase)
         return True
     except (CryptoError, OSError):
         return False
@@ -1440,7 +1736,7 @@ def read_recovery_copy(username: str) -> str:
     """The recovery copy on this device, whichever format the account is in."""
     name = legacy_names.RECOVERY_FILE \
         if account_format(username) == OLD_ACCOUNT_FORMAT else RECOVERY_FILE
-    return _read_text(_path(username, name))
+    return _read_optional(_path(username, name))
 
 
 def delete_account(username: str) -> None:

@@ -57,14 +57,17 @@ def _status(app, vault_id):
         return "Your own vault. It comes with the account.", MUTED
     record = account.vault_record(vault_id)
     role = account.vault_role(vault_id)
+    if record.get("id_taken") and record.get("gone_from_server"):
+        return ("Not on this server: it has another vault with the same id. "
+                "Kept on this PC only. Put it on the server as a new vault, "
+                "or delete it here.", WARN)
     if record.get("gone_from_server"):
-        if role != accounts.ROLE_OWNER:
-            return ("No longer shared with you, or deleted. Kept on this PC "
-                    "only, and no longer synced.", WARN)
-        return ("Deleted on another device. Kept on this PC only, and no "
-                "longer synced.", WARN)
+        return ("Not on the server any more. Kept on this PC only, and no "
+                "longer synced. Put it back, or delete it here.", WARN)
     if not account.server:
         return "On this PC.", MUTED
+    if record.get("check_members"):
+        return "Check the members of this vault.", WARN
     if record.get("on_server"):
         others = int(record.get("members", 1) or 1) - 1
         if role != accounts.ROLE_OWNER:
@@ -144,8 +147,10 @@ def _vault_row(app, parent, index, vault_id, changed):
     ctk.CTkLabel(info, text=name, anchor="w", font=F(T.body, "bold"),
                  text_color=TEXT).pack(anchor="w")
     text, colour = _status(app, vault_id)
+    # (Three buttons beside it while the members are to be checked.)
+    width = 160 if record.get("check_members") else 240
     ctk.CTkLabel(info, text=f"{_count(app.vaults.get(vault_id, {}))}  ·  {text}",
-                 anchor="w", justify="left", wraplength=240, font=F(T.small),
+                 anchor="w", justify="left", wraplength=width, font=F(T.small),
                  text_color=colour).pack(anchor="w")
     server_id = account.server_vault_id(vault_id)
     if server_id:                        # local-only vaults show no id
@@ -183,12 +188,24 @@ def _vault_row(app, parent, index, vault_id, changed):
             changed(f"Renamed to “{new}”")
 
     def put_back():
-        account_sync.put_vault_back(account, vault_id)
+        if getattr(app, "_syncing", False):
+            return app.toast("Wait for the sync to finish", "warn")
+        try:
+            account_sync.put_vault_back(account, vault_id)
+        except (ValueError, OSError) as e:      # its file cannot be read
+            return app.toast(f"Not put back: {e}", "error")
         changed(f"“{name}” goes back onto the server with the next sync")
 
     def delete():
         _delete_vault(app, vault_id, name, changed)
 
+    def check():
+        if sharing_ui.check_members_dialog(app, vault_id):
+            changed()
+
+    if record.get("check_members") and not record.get("gone_from_server"):
+        small_button(buttons, "Check", check, accent=True, width=78).pack(
+            side="left", padx=(0, SP.s))
     # Only an owner's copy is put back: someone else's vault still on the
     # server would be refused there (and a removed member keeps nothing).
     if record.get("gone_from_server") and account.server and owner:

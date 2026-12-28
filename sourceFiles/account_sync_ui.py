@@ -198,6 +198,8 @@ def _upgrade_step(app, run, attempt):
         for vault_id, data in upgraded.items():
             app.set_vault_data(vault_id, data, saved=True)
         run["upgraded"] = [app.vault_name(v) for v in upgraded]
+        run["check"] = [app.vault_name(v) for v in waiting
+                        if account.vault_record(v).get("check_members")]
         _all_done(app, run)
 
     _in_background(app, lambda: account_sync.upgrade_vaults(
@@ -311,8 +313,12 @@ def _all_done(app, run):
                      "until you update")
         kind = "warn"
     if changes.gone:
-        parts.append("deleted on another device, kept on this PC only: " +
+        parts.append("not on the server, kept on this PC only: " +
                      ", ".join(changes.gone) + " (see Vaults)")
+        kind = "warn"
+    if run.get("check"):
+        parts.append("check the members of: " + ", ".join(run["check"]) +
+                     " (see Vaults)")
         kind = "warn"
     if changes.removed:
         parts.append("no longer shared with you, so removed from this PC: " +

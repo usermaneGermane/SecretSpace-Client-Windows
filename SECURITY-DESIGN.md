@@ -46,11 +46,11 @@ with other people. There is no hosted service.
 | Threat | What protects you |
 |---|---|
 | A lost or stolen device, or a copy of its disk | Vault files are encrypted. Opening them needs your master password, slowed down with Argon2id. The Secret Key is also needed, and it is locked to the device: by Windows (DPAPI), the Linux login keyring, the Android Keystore or the iPhone Keychain. See section 3 for the exceptions. |
-| A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making (section 5). |
+| A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making, and since 5.4 it cannot get one by adding a member of its own, delete your own vaults from your devices, or bring back an old key (sections 4 and 5). |
 | Someone on the network | Use HTTPS with the server's own certificate (section 7). Even over plain HTTP, vault data stays encrypted, but an attacker could take over your account on that server. |
 | Other users of the same computer | Account folders are private to your operating-system user (folder mode 0700 on Linux; your own profile folder on Windows). Local "doors" for the browser and AI agents need a random key kept in a file only you can read. |
 | A future quantum computer reading today's recordings | Vault keys are wrapped with a hybrid of X25519 and ML-KEM-768, and signed with Ed25519 and ML-DSA-65 (section 3). |
-| A person you removed from a shared vault | The vault gets a new key. They cannot read anything written after their removal. |
+| A person you removed from a shared vault | The vault gets a new key. They cannot read anything written after their removal. The new key goes only to members confirmed on the device that makes it (section 5). |
 
 **Out of scope (SecretSpace cannot protect against these):**
 
@@ -163,7 +163,8 @@ marker and the username (`seal_account_info`).
 | a damaged earlier blob, if you chose to go on without it | still encrypted; it may hold the key of a vault that is on no server |
 
 **Sealed**: vault names, ids and wrapped keys, contacts with their keys and
-whether you checked them, roles, sync state, and the settings for AI agents,
+whether you checked them, who is confirmed for each vault, the vault keys seen
+before (as hashes), roles, sync state, and the settings for AI agents,
 the browser and Windows Hello. The list above is an allow list: a new field is
 sealed unless someone adds it there.
 
@@ -215,8 +216,10 @@ Since 5.0, post-quantum protection is always on.
 - The 5.x server refuses classic (X25519-only) wrapped keys and wrapped keys
   without an ML-DSA signature. Old classic copies stay readable until the
   vault gets a new key. An owner's device gives such a vault a new key by
-  itself at sync, once every member has post-quantum keys (`pq_upgrade_due` in
-  `SecretSpace-Client-Windows/sourceFiles/account_sync.py`).
+  itself at sync, once every member has post-quantum keys and, since 5.4, is
+  confirmed for that vault on that device (section 5). Otherwise the vault is
+  marked "Check the members of this vault" and keeps its key (`upgrade_state`
+  in `SecretSpace-Client-Windows/sourceFiles/account_sync.py`).
 - **Not post-quantum, by choice**: AES-256-GCM, Argon2id and HKDF-SHA256 are
   already considered safe. The Secret Key and the recovery phrase are 128
   bits, which is about 64 bits against a quantum search (the class of
@@ -270,7 +273,8 @@ copy is identical). Its data lives under `<store>/_v2/`.
 - the public keys: X25519, Ed25519, ML-KEM-768, ML-DSA-65, and the signatures
   on the post-quantum keys;
 - the keyset, sealed under the Account Unlock Key (password + Secret Key);
-- the recovery copy of the keyset, sealed under the 12-word phrase;
+- the recovery copy of the keyset, sealed under the 12-word phrase, and since
+  5.4 the account's signature on it;
 - the Argon2id salt and cost;
 - a hash of the recovery proof;
 - the list of its vaults.
@@ -311,15 +315,32 @@ entry was changed.
 
 **What a dishonest server could still do:**
 
-- Refuse service, delete data, or lock an account.
+- Refuse service, delete data it holds, or lock an account.
+- Say that a vault is gone or not yours. A vault this account made or ever
+  owned then stays on your device, marked "Not on the server any more", and you
+  decide. One that was only ever shared with you as editor or reader is deleted
+  from the device, as after a real removal; its owners still have it.
 - Serve an older revision of a vault (same key). Nothing new becomes readable,
-  but edits could appear undone. Per-entry history helps you notice and repair
-  it.
+  but edits could appear undone. The version that was replaced on your device
+  goes into the entry's history (since 5.4), so the newest password is still
+  there. An entry that is missing from the older revision is not dropped: the
+  app asks (one in the archive goes).
+- Add names to the list of a vault's members. They get no key (section 5); you
+  are asked to check the members.
+- Send a recovery copy that is not yours. With a wrong signature it is ignored;
+  without one it is kept beside the copy your device has, never instead of it
+  (section 6).
 - Invent a new vault "shared with you" by a person it invented. It shows as
   shared by someone whose fingerprint you never checked. Do not put secrets
   into a vault from someone you did not expect one from.
 - Lie about public keys at the first share, if you do not compare fingerprints
   (section 5).
+
+**What the apps do not take from a server** (since 5.4): a vault id that is not
+exactly 32 lower-case hexadecimal digits (it names files on the device); a
+second vault with the Personal vault's id; public keys under another name than
+the one asked for; a reply larger than 4 MiB (a vault: about 10.7 MiB); a
+redirect to another address, which would carry the login with it.
 
 **Other server facts:**
 
@@ -389,6 +410,14 @@ can be turned off):
   were taken on first use. A dishonest server could give you its own key
   instead of theirs at that first moment. After that, your device remembers
   their keys and refuses a change.
+- **Who gets a new key** (since 5.4). The server keeps the list of members, so
+  the list alone is not believed. Each device keeps its own list per vault,
+  sealed: the members you shared it with or confirmed on that device, with the
+  fingerprint seen then (`confirmed_members`). A new key goes to those members
+  only, and only if their keys are still the same. Knowing somebody from
+  another vault is not enough. With anyone else in the vault no key is made:
+  the app shows each name and fingerprint, and you confirm or remove them.
+  Vaults shared before 5.4, and an owner's second device, are asked about once.
 - **Roles**: owner, editor, reader. The server refuses an upload by a reader.
   The app shows readers no edit actions.
 
@@ -405,16 +434,21 @@ wrapped key, and the signer. A device takes a vault key only if:
   person who signed the current key, or someone whose fingerprint you
   compared;
 - the key generation never goes back, and the key never changes within the
-  same generation.
+  same generation. The device remembers the generation and a hash of every key
+  it has seen for a vault, also after the vault is gone from it (since 5.4). A
+  lower generation is taken with one key only: the newest one it has seen,
+  which is what a vault that was deleted and put back, or moved to another
+  server, comes with. An older key is refused under any generation.
 
 Otherwise the key is refused and nothing of that vault is sent.
 
 **Removing a member** gives the vault a new key in one step: the owner's device
 re-encrypts the vault and its name, wraps the new key to everyone who stays,
 and the server swaps it all at once and drops the older revisions. Uploads
-under the old key generation are refused. A removed member's device deletes
-its copy at the next sync, unless that account is an owner. What they saw
-before, they may have copied.
+under the old key generation are refused. Everyone who stays must be confirmed
+first (above). A removed member's device deletes its copy at the next sync,
+unless that account made the vault or was ever its owner: that copy stays and is
+marked. What they saw before, they may have copied.
 
 **The change log** inside each vault records who added, edited, archived,
 restored or deleted which entry, and which fields changed, never the values.
@@ -432,6 +466,12 @@ by design.
 - With the phrase alone, on any device, you can open the keyset and set a new
   master password. This works even if you lost both your password and your
   Emergency Kit.
+- **The copy is signed** (since 5.4): with the account's Ed25519 key, over the
+  account name and the copy. Your other devices replace theirs only with a copy
+  whose signature is right, and never go back to one they replaced. A server
+  before 5.4 does not keep the signature, and older apps do not make one. Such a
+  copy is checked for its form and kept beside the earlier one, and a recovery
+  on that device tries both.
 - To change the password on the server, the device also proves it opened the
   keyset (the recovery proof, stored on the server only as a hash). The server
   never sees the phrase.
@@ -465,6 +505,8 @@ by design.
 - Without a certificate file, the system's normal certificate list is used.
 - A new certificate on the server means every device must be given the new
   file. There is no silent trust on first use.
+- **Redirects are never followed** (since 5.4): the login would go along to an
+  address you did not enter. The app says so instead.
 - **Plain HTTP** is possible (for a server on the same PC, for example). The
   desktop app asks before using an `http://` address of another machine
   (`is_plain_remote` in `account_sync.py`). Over HTTP, someone on the network
@@ -666,7 +708,8 @@ Said plainly, so nobody is surprised:
 - **The local unlock delay** is not a security boundary.
 - **First share without a fingerprint check** can be intercepted by a dishonest
   server (section 5).
-- **Rollback**: a dishonest server can serve an older revision of a vault.
+- **Rollback**: a dishonest server can serve an older revision of a vault. What
+  your device had is kept in the entries' history (section 4).
 - **The change log can be thinned** by anyone who can write the vault. It cannot
   be forged in another member's name.
 - **Reading is not controlled or recorded.** A reader can copy or export what
@@ -679,7 +722,11 @@ Said plainly, so nobody is surprised:
 - **Usernames can leak**: the server tells strangers little about which names
   have an account, but not nothing (section 4).
 - **A device that has not synced** still accepts an old recovery phrase
-  locally, until it syncs.
+  locally, until it syncs. With a server before 5.4 it also does after that,
+  because it cannot tell which copy is the real one (section 6).
+- **A device that was away** while a vault was deleted, put back and given a new
+  key can refuse that vault as having an older key. Nothing is lost; have an
+  owner change the key once more.
 - **Server metadata** (who, when, from where, how much) is visible to whoever
   runs or breaks into the server (section 4).
 - **Subdomains**: an entry for `example.com` is offered on any subdomain of it.

@@ -174,6 +174,17 @@ def sync_all(account, convert=True):
         server.logout()
 
 
+def confirm(account, name):
+    """"Check the members of this vault", for Team."""
+    server = account_sync.logged_in(account)
+    try:
+        for member in account_sync.members_to_check(account, server, TEAM):
+            if member["username"] == name:
+                account_sync.confirm_member(account, TEAM, member["keys"])
+    finally:
+        server.logout()
+
+
 def add_entry(account, vault_id, site):
     file = account.vault_file(vault_id)
     before = file.load()
@@ -778,7 +789,14 @@ def test_the_shared_vault_converts_once_the_last_member_has(online):
     online.device("a")
     alice = accounts.unlock("alice", pw("alice"))
     _, converted = sync_all(alice)
+    # Shared before 5.4: her PC has no list of whom she let in. She is asked
+    # once, then it converts by itself.
+    assert TEAM not in converted
+    assert alice.vault_record(TEAM)["check_members"] is True
+    confirm(alice, "bob")
+    _, converted = sync_all(alice)
     assert TEAM in converted
+    assert not alice.vault_record(TEAM)["check_members"]
     assert alice.vault_format(TEAM) is NOW
     assert marker(online.stored("vaults", TEAM, "vault.enc")) == b"SSV4"
     members = online.stored_json("vaults", TEAM, "members.json")
@@ -813,7 +831,9 @@ def test_trust_between_members_survives_both_conversions(online):
     sync_all(bob)
     online.device("a")
     alice = accounts.convert("alice", pw("alice"))
-    sync_all(alice)                              # converts Team
+    sync_all(alice)
+    confirm(alice, "bob")
+    assert TEAM in sync_all(alice)[1]            # converts Team
     online.device("b")
     bob = accounts.unlock("bob", pw("bob"))
     seen = bob.contact("alice")
@@ -948,7 +968,7 @@ def test_the_recovery_copy_reaches_the_server_when_the_words_are_typed(online):
     sealed = account.convert_recovery(FACTS["accounts"]["alice"]["phrase"])
     server = account_sync.logged_in(account)
     try:
-        server.put_recovery(sealed)
+        server.put_recovery(sealed, account.sealed_files()["recovery_sig"])
     finally:
         server.logout()
     assert marker(online.stored_json("accounts", "alice.json")["recovery"]) \

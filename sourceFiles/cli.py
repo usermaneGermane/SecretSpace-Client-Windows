@@ -783,7 +783,7 @@ def cmd_sync(term, args):
     for name in changes.added:
         term.out(f"New from the server: {printable(name)}")
     for name in changes.gone:
-        term.out(f"No longer on the server, kept here: {printable(name)}")
+        term.out(f"Not on the server, kept here: {printable(name)}")
     for name in changes.removed:
         term.out(f"No longer shared with you, removed here: {printable(name)}")
     for vault_id in updated:
