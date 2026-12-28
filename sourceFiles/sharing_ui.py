@@ -116,6 +116,38 @@ def _with_server(app, work, done, failed):
     _in_background(app, run, if_open(done), on_error=if_open(failed))
 
 
+def fingerprint_card(app, parent, text_width):
+    """The account's own fingerprint to read out, with Copy, as the first
+    row of ``parent``: in Members, and in Vaults for someone who has no
+    shared vault yet."""
+    account = app.account
+    fp = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=R.row)
+    fp.grid(row=0, column=0, sticky="ew", padx=SP.hair, pady=(SP.m, SP.xs))
+    fp.grid_columnconfigure(0, weight=1)
+    words = ctk.CTkFrame(fp, fg_color="transparent")
+    words.grid(row=0, column=0, sticky="w", padx=(SP.l, SP.s), pady=(SP.m, 0))
+    ctk.CTkLabel(words, text="Your fingerprint (v2, with your "
+                 "post-quantum keys)", font=F(T.small),
+                 text_color=MUTED).pack(anchor="w")
+    ctk.CTkLabel(words, text=account.fingerprint,
+                 font=ctk.CTkFont(family=MONO, size=T.lead),
+                 text_color=TEXT).pack(anchor="w")
+
+    def copy_fingerprint():
+        # The app's own copy: the clipboard differs per system.
+        app._copy(account.fingerprint, "Fingerprint copied")
+
+    small_button(fp, "Copy", copy_fingerprint, width=70).grid(
+        row=0, column=1, padx=(0, SP.l), pady=(SP.m, 0))
+    ctk.CTkLabel(fp, text="Read it to someone who is about to share a "
+                 "vault with you, so they know the key is yours.",
+                 font=F(T.caption), text_color=MUTED,
+                 wraplength=text_width - 40,
+                 justify="left").grid(row=1, column=0, columnspan=2,
+                                      sticky="w", padx=SP.l, pady=(SP.hair, SP.m))
+    return fp
+
+
 # ==========================================================================
 # Members
 # ==========================================================================
@@ -150,30 +182,7 @@ def members_dialog(app, vault_id, changed=None):
             return
         for child in listing.winfo_children():
             child.destroy()
-        fp = ctk.CTkFrame(listing, fg_color=CARD, corner_radius=R.row)
-        fp.grid(row=0, column=0, sticky="ew", padx=SP.hair, pady=(SP.m, SP.xs))
-        fp.grid_columnconfigure(0, weight=1)
-        words = ctk.CTkFrame(fp, fg_color="transparent")
-        words.grid(row=0, column=0, sticky="w", padx=(SP.l, SP.s), pady=(SP.m, 0))
-        ctk.CTkLabel(words, text="Your fingerprint (v2, with your "
-                     "post-quantum keys)", font=F(T.small),
-                     text_color=MUTED).pack(anchor="w")
-        ctk.CTkLabel(words, text=account.fingerprint,
-                     font=ctk.CTkFont(family=MONO, size=T.lead),
-                     text_color=TEXT).pack(anchor="w")
-
-        def copy_fingerprint():
-            # The app's own copy: the clipboard differs per system.
-            app._copy(account.fingerprint, "Fingerprint copied")
-
-        small_button(fp, "Copy", copy_fingerprint, width=70).grid(
-            row=0, column=1, padx=(0, SP.l), pady=(SP.m, 0))
-        ctk.CTkLabel(fp, text="Read it to someone who is about to share a "
-                     "vault with you, so they know the key is yours.",
-                     font=F(T.caption), text_color=MUTED,
-                     wraplength=shell.text_width - 40,
-                     justify="left").grid(row=1, column=0, columnspan=2,
-                                          sticky="w", padx=SP.l, pady=(SP.hair, SP.m))
+        fingerprint_card(app, listing, shell.text_width)
         for i, member in enumerate(members, start=1):
             _member_row(listing, i, member)
         status(f"{len(members)} member{'s' if len(members) != 1 else ''}")
@@ -366,8 +375,8 @@ def check_members_dialog(app, vault_id, leaving=(), rekey=False) -> bool:
     shell = dialog_shell(
         top, "Check the members of this vault",
         f"The server says these people are in “{name}”. Ask each one for the "
-        "fingerprint their SecretSpace shows under Vaults → Members, in "
-        "person or on the phone. Remove anyone you did not let in.",
+        "fingerprint their SecretSpace shows under Vaults (on a phone: "
+        "Settings), in person or on the phone. Remove anyone you did not let in.",
         scroll=True)
     listing = shell.body
     listing.grid_columnconfigure(0, weight=1)
@@ -579,7 +588,7 @@ def fingerprint_note(keys) -> str:
 def _fingerprint_dialog(app, keys, sharing) -> bool:
     """
     The one check that keeps a dishonest server out: the person reads their
-    fingerprint (Vaults → Members on their device) and it must be the one
+    fingerprint (Vaults on a PC, Settings on a phone) and it must be the one
     shown here. True when the user says it matches.
     """
     who = keys["username"]
@@ -588,8 +597,8 @@ def _fingerprint_dialog(app, keys, sharing) -> bool:
     top = app._modal(title, 520, 460)
     shell = dialog_shell(
         top, title,
-        f"Ask {who} to open Vaults → Members in their SecretSpace and read "
-        "you the fingerprint shown at the top — in person or on the phone, "
+        f"Ask {who} to open Vaults in their SecretSpace (on a phone: "
+        "Settings) and read you the fingerprint shown at the top — in person or on the phone, "
         "not by a message through this server.", danger=changed)
     if changed:
         note(shell.body,

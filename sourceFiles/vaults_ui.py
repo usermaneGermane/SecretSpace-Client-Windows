@@ -106,7 +106,8 @@ def vaults_dialog(app):
     def rebuild():
         for child in listing.winfo_children():
             child.destroy()
-        for i, vault_id in enumerate(account.vault_ids()):
+        sharing_ui.fingerprint_card(app, listing, shell.text_width)
+        for i, vault_id in enumerate(account.vault_ids(), start=1):
             _vault_row(app, listing, i, vault_id, changed)
 
     def new_vault():

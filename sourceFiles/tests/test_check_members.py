@@ -183,3 +183,19 @@ def test_a_vault_not_on_the_server_can_be_put_there_or_deleted(
     # The window has its entries, under the new id too.
     assert sorted(e["site"] for e in app.vaults[vault_id]["accounts"]) == [
         f"Work {i}" for i in range(4)]
+
+
+def test_the_vaults_window_shows_your_own_fingerprint(app, frame_modal, look,
+                                                      monkeypatch):
+    """Also with the personal vault only: someone about to share a first
+    vault with you has to compare it."""
+    account = app.account
+    monkeypatch.setattr(account, "vault_ids", lambda: [account.personal_id])
+    copied = []
+    monkeypatch.setattr(app, "_copy", lambda text, said: copied.append(text))
+    vaults_ui.vaults_dialog(app)
+    top = frame_modal[-1]
+    assert texts(top).count(account.fingerprint) == 1
+    assert "Members" not in buttons(top)
+    buttons(top)["Copy"].invoke()
+    assert copied == [account.fingerprint]

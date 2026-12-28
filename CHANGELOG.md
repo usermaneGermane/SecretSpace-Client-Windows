@@ -13,6 +13,7 @@ A review of the whole of SecretSpace found weak points, and this version fixes t
 - **AI agents:** the window shows the exact program that will run, and that file is the one that runs. A program in the current folder never takes the place of the one you meant. *Allow* waits until you have seen the end of a long command, and secrets are also taken out of encoded output.
 - **Copied secrets stay out of the Windows clipboard history** (Win+V) and out of clipboard sync between devices.
 - **Exporting without a password asks for your master password first.**
+- **Your own fingerprint is at the top of the Vaults window**, with *Copy*. Until now it showed only under a shared vault's members, so someone with no shared vault could not read it out.
 - **Red buttons name what they do.** Exporting, removing a browser or a vault member and clearing an entry's history all showed a button called *Delete*.
 - **The program folder can be changed only by you** (and administrators), also when you install outside your user profile.
 - **Smaller things:** no redirects are followed with your login, answers of a server have a size limit, only you can open the app's local connections, and the releases are built from fixed versions of everything they use.
