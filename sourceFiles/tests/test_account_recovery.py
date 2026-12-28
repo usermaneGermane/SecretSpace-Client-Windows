@@ -18,7 +18,8 @@ from account_crypto import CryptoError
 from sync_client import SyncError
 
 from test_account_sync import (PW, TOKEN, alice, cheap_argon2, device,  # noqa: F401
-                               new_account, secretspace_server, server)
+                               new_account, old_server, secretspace_server,
+                               server)
 from test_account_vaults import sync_all, sites
 
 NEW_PW = "a brand new master password"
@@ -191,6 +192,10 @@ def test_a_new_phrase_replaces_the_old_one_locally():
 @pytest.fixture
 def on_server(server, device):                       # noqa: F811
     """alice on device a, made here (keeping her phrase) and on the server."""
+    return alice_on(server)
+
+
+def alice_on(server):                                # noqa: F811
     new = new_account()
     account = new.save()
     assert account_sync.connect(account, server.url, "", TOKEN) == "created"
@@ -300,19 +305,40 @@ def test_a_new_phrase_reaches_the_server_and_the_other_devices(server, on_server
     made.save()
     assert server_record(server, "alice")["recovery"] == \
         on_server.sealed_files()["recovery"]
-    # device b takes the new copy at its next sync. This server (5.1) does
-    # not keep the account's signature on it, so b cannot tell it from junk
-    # and keeps the old one beside it. (With the signature the old phrase
-    # opens nothing: test_untrusted_server.)
+    # device b takes the new copy at its next sync, by the account's
+    # signature on it: the old phrase opens nothing there either
+    assert server_record(server, "alice")["recovery_sig"] == \
+        on_server.sealed_files()["recovery_sig"] != ""
     device("b")
     assert accounts.check_recovery_phrase("alice", on_server.phrase)
     sync_all(other)
-    assert accounts.check_recovery_phrase("alice", on_server.phrase)
+    assert not accounts.check_recovery_phrase("alice", on_server.phrase)
     assert accounts.check_recovery_phrase("alice", made.recovery_phrase)
     # and a new PC cannot use the old phrase through the server
     device("c")
     with pytest.raises(CryptoError):
         recovery.open_with_phrase("alice", on_server.phrase, server.url)
+
+
+def test_a_new_phrase_through_a_server_that_keeps_no_signature(old_server, device):  # noqa: F811
+    """A server before 5.4: another device cannot tell the new copy from
+    junk, so it takes it and keeps the old one beside it."""
+    account = alice_on(old_server)
+    device("b")
+    other, _ = account_sync.sign_in(old_server.url, "", "alice", PW, account.kit)
+    device("a")
+    made = recovery.NewPhrase(account)
+    made.save()
+    assert "recovery_sig" not in server_record(old_server, "alice")
+    assert not accounts.check_recovery_phrase("alice", account.phrase)
+    device("b")
+    sync_all(other)
+    assert accounts.check_recovery_phrase("alice", made.recovery_phrase)
+    assert accounts.check_recovery_phrase("alice", account.phrase)
+    # and a new PC cannot use the old phrase through the server
+    device("c")
+    with pytest.raises(CryptoError):
+        recovery.open_with_phrase("alice", account.phrase, old_server.url)
 
 
 def test_the_new_phrase_works_on_a_device_that_still_has_the_old_copy(

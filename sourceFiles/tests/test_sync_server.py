@@ -17,16 +17,16 @@ import contextlib
 
 import pytest
 
-# A copy of the server, from SecretSpace-Server-Windows / SecretSpace-Server-Linux
-# (sync_server/README.md says how to refresh it).
+# The server as it was in 5.1.7, the last kept here that still has the 2.x
+# route (/vault/NAME) these tests sync through (sync_server/README.md).
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "sync_server"))
+                                "sync_server_old"))
 
 import vault                                                    # noqa: E402
 import crypto_utils                                             # noqa: E402
 import sync                                                     # noqa: E402
 import sync_client                                              # noqa: E402
-import secretspace_server                                           # noqa: E402
+import secretspace_server_5_1_7 as secretspace_server            # noqa: E402
 
 TOKEN = "test-token-that-is-long-enough"
 

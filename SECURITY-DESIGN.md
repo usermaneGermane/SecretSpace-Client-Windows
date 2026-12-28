@@ -273,7 +273,8 @@ copy is identical). Its data lives under `<store>/_v2/`.
 - the public keys: X25519, Ed25519, ML-KEM-768, ML-DSA-65, and the signatures
   on the post-quantum keys;
 - the keyset, sealed under the Account Unlock Key (password + Secret Key);
-- the recovery copy of the keyset, sealed under the 12-word phrase;
+- the recovery copy of the keyset, sealed under the 12-word phrase, and since
+  5.4 the account's signature on it;
 - the Argon2id salt and cost;
 - a hash of the recovery proof;
 - the list of its vaults.

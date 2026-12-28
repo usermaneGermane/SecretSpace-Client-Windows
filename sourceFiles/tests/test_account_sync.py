@@ -3,7 +3,7 @@ Phase 2 end to end: SecretSpace 3 accounts on a real copy of the sync server.
 
 Two "devices" are two data folders on one machine, switched with
 SECRETSPACE_DATA_DIR. The server is the copy in sync_server/, run on a free port,
-exactly as test_sync_server.py runs it for 2.x.
+as test_sync_server.py runs an older one for 2.x.
 """
 
 import os
@@ -14,6 +14,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "sync_server"))
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "sync_server_old"))
 
 import account_crypto                                           # noqa: E402
 import account_sync                                             # noqa: E402
@@ -22,6 +24,7 @@ import secret_store                                             # noqa: E402
 import sync                                                     # noqa: E402
 import sync_client                                              # noqa: E402
 import secretspace_server                                           # noqa: E402
+import secretspace_server_5_1_7                                 # noqa: E402
 from account_sync import LoginFailed                            # noqa: E402
 from sync_client import SyncError                               # noqa: E402
 
@@ -37,9 +40,19 @@ def cheap_argon2(monkeypatch):
 
 @pytest.fixture
 def server(tmp_path):
-    httpd = secretspace_server.SyncServer(("127.0.0.1", 0),
-                                               secretspace_server.Handler)
-    httpd.store = secretspace_server.Store(str(tmp_path / "store"))
+    yield from run_server(secretspace_server, tmp_path)
+
+
+@pytest.fixture
+def old_server(tmp_path):
+    """A server of 5.1.7: it keeps no signature on a recovery copy."""
+    yield from run_server(secretspace_server_5_1_7, tmp_path)
+
+
+def run_server(module, tmp_path):
+    """The server in ``module`` on a free port, until the test is over."""
+    httpd = module.SyncServer(("127.0.0.1", 0), module.Handler)
+    httpd.store = module.Store(str(tmp_path / "store"))
     httpd.token = TOKEN
     os.makedirs(httpd.store.root, exist_ok=True)
     thread = threading.Thread(target=httpd.serve_forever,

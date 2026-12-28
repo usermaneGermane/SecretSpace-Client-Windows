@@ -27,7 +27,8 @@ from account_sync import KeyNotTrusted, MembersNotConfirmed
 from sync_client import SyncError
 
 from test_account_sync import (PW, TOKEN, alice, cheap_argon2, device,  # noqa: F401
-                               new_account, secretspace_server, server)
+                               new_account, old_server, secretspace_server,
+                               server)
 from test_account_sharing import (add_entry, bob, confirm, edit_entry,  # noqa: F401
                                   rotate, server_blob, share, team, with_server)
 from test_account_vaults import sites, sync_all
@@ -631,7 +632,7 @@ def test_the_string_that_is_signed():
                                       "text", "long"])
 def test_junk_does_not_replace_the_recovery_copy(anna, lying, junk):
     before = accounts.read_recovery_copy("anna")
-    me_says(lying, recovery=junk)
+    me_says(lying, recovery=junk, recovery_sig="")
     app_sync(anna)
     assert accounts.read_recovery_copy("anna") == before
     assert opens(anna, anna.phrase)
@@ -643,14 +644,14 @@ def test_a_well_formed_copy_without_a_signature_does_not_push_the_real_one_out(
         junk = account_crypto.seal_recovery(
             account_crypto.new_recovery_phrase(), "anna",
             account_crypto.new_keyset())
-        me_says(lying, recovery=junk)
+        me_says(lying, recovery=junk, recovery_sig="")
         app_sync(anna)
         assert opens(anna, anna.phrase)
         opened = recovery.open_with_phrase("anna", anna.phrase)
         assert opened.keyset == anna.keyset
     # ... and a new phrase from an app that does not sign works too
     phrase, sealed = other_copy(anna)
-    me_says(lying, recovery=sealed)
+    me_says(lying, recovery=sealed, recovery_sig="")
     app_sync(anna)
     assert opens(anna, phrase) and opens(anna, anna.phrase)
 
@@ -698,7 +699,9 @@ def test_a_new_phrase_is_sent_with_its_signature(anna, lying):
     assert anna.sealed_files()["recovery_sig"] == sent["recovery_sig"]
 
 
-def test_sign_up_and_recovery_send_the_signature(server, device, lying):
+@pytest.mark.parametrize("which", ["server", "old_server"])
+def test_sign_up_and_recovery_send_the_signature(request, which, device, lying):
+    server = request.getfixturevalue(which)             # noqa: F811
     bodies = {}
 
     def fn(honest, method, path, body):
@@ -716,7 +719,7 @@ def test_sign_up_and_recovery_send_the_signature(server, device, lying):
         assert account_crypto.recovery_signed(
             account.keyset, "anna", bodies[path]["recovery"],
             bodies[path]["recovery_sig"])
-    # Also with a server that does not keep signatures, as this one.
+    # Also with a server that does not keep signatures.
     assert opens(recovered, pending.recovery_phrase)
     assert not opens(recovered, new.recovery_phrase)
 
@@ -724,7 +727,7 @@ def test_sign_up_and_recovery_send_the_signature(server, device, lying):
 def test_signing_in_on_a_new_device_does_not_store_junk(server, device, anna,
                                                         lying):
     device("b")
-    me_says(lying, recovery="AAAA")
+    me_says(lying, recovery="AAAA", recovery_sig="")
     other, _ = account_sync.sign_in(server.url, "", "anna", PW, anna.kit)
     assert accounts.read_recovery_copy("anna") == ""
     assert not opens(other, anna.phrase)

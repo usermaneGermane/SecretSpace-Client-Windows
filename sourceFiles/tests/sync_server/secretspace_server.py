@@ -13,9 +13,10 @@ refuses a write that was computed against an older revision. That refusal is
 the whole point. Without it, two PCs that both edited offline would silently
 overwrite each other; with it, the second one is told to merge first.
 
-Two APIs side by side: /vault/<user> with one shared token for SecretSpace
-2.x clients, and /v2/ with accounts and sessions for SecretSpace 3 (see the
-API v2 section below).
+The API is /v2/: accounts and sessions, for SecretSpace 3 and later (see the
+API v2 section below). The routes of SecretSpace 2.x (/vault/<user>, one token
+shared by everyone) are gone since 5.1.9 and answer 410; the files they stored
+are kept.
 
 Standard library only, so it runs on any box with Python 3 and nothing to
 install. See README.md for deployment.
@@ -23,6 +24,7 @@ install. See README.md for deployment.
 
 import collections
 import csv
+import errno
 import html
 import io
 import ipaddress
@@ -42,6 +44,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -56,13 +59,13 @@ MAX_BODY = 8 * 1024 * 1024
 #: the client's archive: getting it wrong should cost a restore, not a vault.
 HISTORY_LIMIT = 20
 
-#: A 2.x vault blob is base64 of marker||header||salt||nonce||ct, or the
-#: older salt||nonce||ct. Below this it cannot be either, so it is a
-#: misdirected request rather than a vault.
+#: A vault blob is base64 of marker||...||nonce||ct. Below this it cannot be
+#: one, so it is a misdirected request rather than a vault.
 MIN_BLOB_BYTES = 28
 
 #: Same rule the client applies, because these become directory names.
-VALID_USER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,62})$")
+#: Used with fullmatch only: "$" would also let a name end in a line break.
+VALID_USER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,62})")
 WINDOWS_RESERVED = {
     "con", "prn", "aux", "nul",
     *(f"com{i}" for i in range(1, 10)),
@@ -73,7 +76,36 @@ WINDOWS_RESERVED = {
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 
-_lock = threading.Lock()
+#: One change to the store at a time. Reentrant: a request's rights are looked
+#: at again inside it (AccountStore.still_allowed) around the change itself,
+#: which takes it as well.
+_lock = threading.RLock()
+
+#: What a log line may not hold as it came: line breaks and other control
+#: characters (a stranger could write lines of their own), and the characters
+#: that turn the text around them.
+_LOG_UNSAFE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e"
+                         "\u2066-\u2069]")
+#: The longest request line a log line holds.
+LOG_REQUEST_MAX = 400
+
+
+def log_safe(text) -> str:
+    """``text`` with what does not belong in a log line written out
+    (\\x0a for a line break)."""
+    return _LOG_UNSAFE.sub(
+        lambda found: "\\x%02x" % ord(found.group()) if ord(found.group()) < 256
+        else "\\u%04x" % ord(found.group()), str(text))
+
+
+def logged_request(line: str) -> str:
+    """A request line for the access log: no query string, and nothing that
+    could end the quotes it stands in."""
+    line = re.sub(r"\?\S*", "", line, count=1)
+    if len(line) > LOG_REQUEST_MAX:
+        line = line[:LOG_REQUEST_MAX] + "..."
+    return log_safe(line.replace("\\", "\\\\").replace('"', "\\x22"))
+
 
 # ---------------------------------------------------------------------------
 # Names
@@ -128,6 +160,15 @@ def refused_client(header) -> str:
             f"Update SecretSpace to {least} or newer, then sync again. "
             "Nothing was changed.")
 
+
+#: What /vault/... answers (410) from 5.1.9, whoever asks and whatever for:
+#: the routes of SecretSpace 2.x, which one shared token opened. The files
+#: they stored stay in the store, one folder per name, beside _v2.
+GONE_2X = ("This server no longer syncs SecretSpace 2.x vaults: it needs an "
+           "account, which SecretSpace 3 or newer has. Install SecretSpace "
+           f"{MIN_CLIENT['windows']} or newer, make an account and import "
+           "this vault. Nothing was changed.")
+
 # The project was called PassMan until November 2026. These are the names
 # from then. They are only ever READ -- from a settings file written by an
 # older setup, a request from an older app, an account not converted yet --
@@ -150,7 +191,7 @@ def utc_now() -> str:
 
 
 def valid_username(name: str) -> bool:
-    if not name or not VALID_USER.match(name):
+    if not name or not VALID_USER.fullmatch(name):
         return False
     return name.rstrip(". ").lower() not in WINDOWS_RESERVED
 
@@ -278,17 +319,17 @@ class Store:
 # SecretSpace 3 accounts: API v2
 # ===========================================================================
 #
-# Everything above serves 2.x clients: one blob per username, one shared
-# token. 3.0 clients get accounts instead. The server still never sees a
-# master password, a Secret Key or a vault key:
+# The server never sees a master password, a Secret Key or a vault key:
 #
 # - an account is the client's Login Key (hashed here), its public key, and
 #   its keyset and recovery copy, both sealed on the device;
-# - a vault is a blob exactly like a 2.x one, kept by the same Store with the
-#   same revision / If-Match / history rules, plus who may use it.
+# - a vault is a blob kept by the Store above, with its revision, If-Match
+#   and history rules, plus who may use it.
 #
-# It all lives in <store>/_v2/. A 2.x username cannot start with "_", so no
-# 2.x vault folder can ever collide with it.
+# It all lives in <store>/_v2/. The folders beside it, <store>/<user>/, are
+# vaults of SecretSpace 2.x, synced here before 5.1.9: nothing reads, changes
+# or deletes them any more (a backup made on the admin page includes them). A
+# 2.x username cannot start with "_", so none can collide with _v2.
 
 V2_DIR = "_v2"
 
@@ -302,17 +343,53 @@ SESSION_SECONDS = 12 * 3600
 LOGIN_KEY_LEN = 32
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 14, 8, 1
 
-#: Wrong logins per username before it is paused, the window they are counted
-#: in, and the pause. The Login Key cannot be guessed; this is about noise.
+#: Wrong logins for one name from one address before that address waits, the
+#: window they are counted in, and the wait. By address (5.4.0), so a stranger
+#: cannot pause the owner's own devices. The Login Key cannot be guessed; this
+#: is about noise.
 MAX_LOGIN_FAILURES = 10
 FAILURE_WINDOW = 15 * 60
 LOCKOUT_SECONDS = 60
+#: And for one name from everywhere together, as (tries at once, tries that
+#: come back per minute): however many addresses someone has, this is all they
+#: get. An address the name logged in from since the server started
+#: (KNOWN_ADDRESSES of them are remembered, the last ones) does not wait for
+#: it.
+NAME_FAILURES = (100, 6)
+KNOWN_ADDRESSES = 16
+#: Names, and pairs of a name and an address, counted at once. Names nobody
+#: has are counted too, so without a limit made-up ones would fill the memory.
+MAX_NAMES_COUNTED = 10000
+#: What a try during a pause costs its address (ADDRESS_FAILURES): little, as
+#: a device with an old password goes on trying beside others that sync, but
+#: not nothing, or one address could go on for ever.
+PAUSED_TRY_COST = 0.05
+
+#: scrypt runs at the same time, for the logins of apps and for those of the
+#: admin page. Each takes 16 or 32 MB and a processor, and anyone may ask.
+SCRYPT_AT_ONCE = 4
+ADMIN_SCRYPT_AT_ONCE = 2
+_scrypt_slots = threading.BoundedSemaphore(SCRYPT_AT_ONCE)
+_admin_scrypt_slots = threading.BoundedSemaphore(ADMIN_SCRYPT_AT_ONCE)
+
+#: What one address may do without a login, as (tries at once, tries that come
+#: back per minute). Asking about a name (pre-login, recovery copy) counts
+#: every time; a login, a recovery or a sign-up only when it fails. So any
+#: number of devices behind one address can sync, and what runs out is
+#: guessing and collecting names. This machine itself is not limited: a
+#: reverse proxy here would make everyone one address.
+ADDRESS_LOOKUPS = (120, 12)
+ADDRESS_FAILURES = (300, 20)
+#: Addresses counted at once; the one quiet for longest makes room.
+MAX_ADDRESSES_COUNTED = 10000
+TOO_MANY_FROM_ADDRESS = ("Too many attempts from this address. Wait a minute, "
+                         "then try again.")
 
 #: The client's Argon2id default, for the made-up answer to a pre-login for an
 #: account that does not exist (see AccountStore.prelogin).
 DEFAULT_KDF = {"memory_kib": 65536, "passes": 3, "lanes": 1}
 
-VAULT_ID = re.compile(r"^[0-9a-f]{32}$")
+VAULT_ID = re.compile(r"[0-9a-f]{32}")      # fullmatch, as VALID_USER
 ROLES = ("owner", "editor", "reader")
 ROLES_THAT_WRITE = ("owner", "editor")
 
@@ -327,6 +404,13 @@ MAX_VAULTS_LISTED = 200
 #: A file that reaches this size is renamed to <name>.1 (replacing the
 #: previous .1) and a new one started.
 AUDIT_ROTATE_BYTES = 2 * 1024 * 1024
+#: What the logs say of the address a request came from: "full"; "short", the
+#: network only (IPv4 with its last number 0, IPv6 to /48); or "off".
+LOG_ADDRESS_MODES = ("full", "short", "off")
+#: The most days the audit logs can be told to keep their lines (0: no limit
+#: of days, only the size above), and how often older ones are looked for.
+LOG_DAYS_MAX = 3650
+LOG_PRUNE_SECONDS = 24 * 3600
 #: Lines an owner is sent when asking for a vault's log.
 AUDIT_LINES_SENT = 200
 
@@ -467,8 +551,16 @@ _VAULT_MAGIC = b"SSV4"
 FORMAT_OLD, FORMAT_NOW = 1, 2
 
 
+#: The most a recovery copy's signature (``recovery_sig``) may take, in
+#: base64: room for an Ed25519 and an ML-DSA one.
+RECOVERY_SIG_MAX = 8 * 1024
+
+
 class V2Error(Exception):
     """A refusal with its HTTP status and the message the user sees."""
+
+    #: Said before for the same pause: not for the log again.
+    repeated = False
 
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -487,6 +579,21 @@ def _unb64(text, what: str, length: int = None) -> bytes:
 
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
+
+
+def _recovery_sig(body: dict) -> str:
+    """
+    The signature that may come with a recovery copy (5.4.0): the account's
+    own, so its devices can tell a copy one of them made from one this server
+    made up. Kept and handed out, never checked here. "" when none came: an
+    older app's copy must not stand beside the signature of the copy before.
+    """
+    value = body.get("recovery_sig")
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or len(value) > RECOVERY_SIG_MAX:
+        raise V2Error(400, "The recovery copy's signature is not valid.")
+    return _b64(_unb64(value, "The recovery copy's signature"))
 
 
 def keyset_kdf(sealed: str, recovery: bool = False) -> dict:
@@ -515,29 +622,168 @@ def keyset_format(sealed: str) -> int:
 
 def hash_login_key(login_key: bytes, salt: bytes = None) -> dict:
     salt = salt or os.urandom(16)
-    digest = hashlib.scrypt(login_key, salt=salt, n=SCRYPT_N, r=SCRYPT_R,
-                            p=SCRYPT_P, dklen=32)
+    with _scrypt_slots:
+        digest = hashlib.scrypt(login_key, salt=salt, n=SCRYPT_N, r=SCRYPT_R,
+                                p=SCRYPT_P, dklen=32)
     return {"salt": _b64(salt), "hash": _b64(digest), "n": SCRYPT_N,
             "r": SCRYPT_R, "p": SCRYPT_P}
 
 
 def login_key_matches(login_key: bytes, stored: dict) -> bool:
     try:
-        digest = hashlib.scrypt(login_key, salt=base64.b64decode(stored["salt"]),
-                                n=int(stored["n"]), r=int(stored["r"]),
-                                p=int(stored["p"]), dklen=32)
+        with _scrypt_slots:
+            digest = hashlib.scrypt(
+                login_key, salt=base64.b64decode(stored["salt"]),
+                n=int(stored["n"]), r=int(stored["r"]), p=int(stored["p"]),
+                dklen=32)
         return hmac.compare_digest(digest, base64.b64decode(stored["hash"]))
     except Exception:
         return False
 
 
-class AccountStore:
-    """Accounts, sessions and vaults of API v2, under <store>/_v2."""
+#: What a login or a recovery is checked against for a name with no account:
+#: no key has this hash, and checking takes as long as for a real one.
+_NOBODY = {"salt": _b64(bytes(16)), "hash": _b64(bytes(32)), "n": SCRYPT_N,
+           "r": SCRYPT_R, "p": SCRYPT_P}
 
-    def __init__(self, store_root: str):
+
+def check_log_addresses(text) -> str:
+    """The log_addresses setting ("" is "full"), or ValueError."""
+    mode = str(text or "").strip().lower() or "full"
+    if mode not in LOG_ADDRESS_MODES:
+        raise ValueError(f"{text!r} is not a way to log addresses: use "
+                         f"{', '.join(LOG_ADDRESS_MODES)}.")
+    return mode
+
+
+def check_log_days(text) -> int:
+    """The log_days setting ("" is 0, no limit), or ValueError."""
+    text = str("" if text is None else text).strip() or "0"
+    if not re.fullmatch(r"[0-9]{1,5}", text) or int(text) > LOG_DAYS_MAX:
+        raise ValueError(f"{text!r} is not a number of days from 0 (no limit) "
+                         f"to {LOG_DAYS_MAX}.")
+    return int(text)
+
+
+def _ip(address):
+    """``address`` as an IP address, an IPv4 one inside IPv6 as itself;
+    None when it is not one."""
+    try:
+        ip = ipaddress.ip_address(str(address).split("%", 1)[0])
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def logged_address(address, mode: str) -> str:
+    """A client's address as the logs may hold it (LOG_ADDRESS_MODES); ""
+    for none. Only for logs: the limits and the admin page's logins go by
+    the real one, in memory."""
+    if mode == "full" or not address:
+        return str(address or "")
+    ip = _ip(address) if mode == "short" else None
+    if ip is None:
+        return ""
+    network = ipaddress.ip_network(f"{ip}/{24 if ip.version == 4 else 48}",
+                                   strict=False)
+    return str(network.network_address)
+
+
+def counted_address(address) -> str:
+    """What the limits count ``address`` as: itself, or for IPv6 its /64
+    network, which is what one customer gets."""
+    ip = _ip(address)
+    if ip is None:
+        return str(address)[:64]
+    if ip.version == 6 and not ip.is_loopback:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+class AddressLimit:
+    """
+    How often one address may try something: ``size`` times at once, and
+    ``per_minute`` more each minute. One IPv6 network (/64) is one address.
+    In memory only, for MAX_ADDRESSES_COUNTED addresses.
+    """
+
+    def __init__(self, size: int, per_minute: float, clock=time.monotonic):
+        self.size, self.per_minute, self.clock = size, per_minute, clock
+        self._used = collections.OrderedDict()  # address -> [used, at, said]
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(address):
+        """What is counted, or None for this machine (not limited)."""
+        ip = _ip(address)
+        if ip is not None and ip.is_loopback:
+            return None
+        return counted_address(address)
+
+    def take(self, address) -> bool:
+        """One try, counted now: False when none is left."""
+        key = self._key(address)
+        if key is None:
+            return True
+        now = self.clock()
+        with self._lock:
+            entry = self._used.pop(key, None) or [0.0, now, False]
+            entry[0] = max(0.0, entry[0] - (now - entry[1]) *
+                           self.per_minute / 60)
+            entry[1] = now
+            if not entry[0]:
+                entry[2] = False
+            self._used[key] = entry             # the newest, at the end
+            while len(self._used) > MAX_ADDRESSES_COUNTED:
+                self._used.popitem(last=False)
+            if entry[0] + 1 > self.size:
+                return False
+            entry[0] += 1
+            return True
+
+    def give_back(self, address, amount: float = 1) -> None:
+        """That try does not count after all (or only partly)."""
+        with self._lock:
+            entry = self._used.get(self._key(address))
+            if entry:
+                entry[0] = max(0.0, entry[0] - amount)
+
+    def first_refusal(self, address) -> bool:
+        """Is this the first refusal since the address was last quiet? (One
+        line in the log for it, not one per try.)"""
+        with self._lock:
+            entry = self._used.get(self._key(address))
+            if not entry or entry[2]:
+                return False
+            entry[2] = True
+            return True
+
+
+class NameLimit(AddressLimit):
+    """The same for one name, whatever the address (NAME_FAILURES)."""
+
+    @staticmethod
+    def _key(name):
+        return str(name).lower()[:64]
+
+
+class AccountStore:
+    """Accounts, sessions and vaults of API v2, under <store>/_v2.
+    ``log_addresses`` and ``log_days``: what its audit logs keep."""
+
+    def __init__(self, store_root: str, log_addresses: str = "full",
+                 log_days: int = 0):
+        self.log_addresses = log_addresses
+        self.log_days = log_days
+        self.lookups = AddressLimit(*ADDRESS_LOOKUPS)
+        self.tries = AddressLimit(*ADDRESS_FAILURES)
         self.root = os.path.join(os.path.abspath(store_root), V2_DIR)
         self.vaults = Store(os.path.join(self.root, "vaults"))
-        self._failures = {}               # username (lower) -> [times]
+        self.names = NameLimit(*NAME_FAILURES)
+        # (username (lower), counted_address) -> [[times], pause logged]
+        self._failures = collections.OrderedDict()
+        # username (lower) -> the addresses it logged in from, newest last
+        self._known = collections.OrderedDict()
         self._failure_lock = threading.Lock()
         self._audit_lock = threading.Lock()
 
@@ -568,16 +814,27 @@ class AccountStore:
             return os.path.join(self.root, "logins.log")
         return os.path.join(self.vaults.root, vault_id, "audit.log")
 
+    def _attempts_path(self) -> str:
+        """The log of what failed (events ending in _failed and _paused).
+        Strangers can cause those, any number of times, so they have a file
+        of their own (5.4.0): they push out only each other, never who logged
+        in and what an admin did."""
+        return os.path.join(self.root, "attempts.log")
+
     def audit(self, vault_id, event: str, by: str, address: str = "",
               **details) -> None:
         """
         Append one line to a vault's log (``vault_id`` None: the log of
         logins). Never raises: a full disk must not turn a finished upload
-        into an error -- the line is then simply missing.
+        into an error -- the line is then simply missing. ``address`` is the
+        real one; the line holds what the log_addresses setting lets it.
         """
-        line = {"at": utc_now(), "event": event, "by": by, "address": address}
+        line = {"at": utc_now(), "event": event, "by": by,
+                "address": logged_address(address, self.log_addresses)}
         line.update(details)
         path = self._audit_path(vault_id)
+        if vault_id is None and event.endswith(("_failed", "_paused")):
+            path = self._attempts_path()
         try:
             with self._audit_lock:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -591,11 +848,75 @@ class AccountStore:
         except OSError:
             pass
 
+    def _audit_files(self) -> list:
+        """Every audit log there is: the logins', each vault's and those of
+        the deleted vaults, each with its .1."""
+        folders = []
+        for parent in (self.vaults.root, os.path.join(self.root, "deleted")):
+            try:
+                folders += [os.path.join(parent, n) for n in os.listdir(parent)]
+            except OSError:
+                pass
+        paths = [self._audit_path(), self._attempts_path()] + [
+            os.path.join(f, "audit.log") for f in folders]
+        return [p + end for p in paths for end in (".1", "")]
+
+    def prune_audit(self, now: float = None) -> int:
+        """
+        Remove the audit lines older than log_days, and say how many. With 0
+        nothing is ever removed. Each file is written anew beside the old one
+        and swapped in, so a crash leaves one or the other; a file that
+        cannot be changed now is left for the next time.
+        """
+        if not self.log_days:
+            return 0
+        oldest = datetime.fromtimestamp(
+            (time.time() if now is None else now) - self.log_days * 86400,
+            timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        removed = 0
+        for path in self._audit_files():
+            # _lock too: a vault's folder must not be moved (deleted) while
+            # a file in it is open, nor a backup made half-way.
+            with _lock, self._audit_lock:
+                try:
+                    removed += self._prune_file(path, oldest)
+                except OSError:
+                    pass
+        return removed
+
+    @staticmethod
+    def _prune_file(path: str, oldest: str) -> int:
+        try:
+            with open(path, "rb") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            return 0
+        kept, keep = [], True
+        for line in lines:
+            try:
+                at = json.loads(line.decode("utf-8"))["at"]
+                datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ")
+                keep = at >= oldest
+            except (ValueError, KeyError, TypeError):
+                pass            # cannot be read: goes with the line before it
+            if keep:
+                kept.append(line)
+        if len(kept) == len(lines):
+            return 0
+        if kept:
+            write_atomic(path, b"".join(kept))
+        else:
+            os.remove(path)
+        return len(lines) - len(kept)
+
     def audit_lines(self, vault_id: str) -> dict:
         """The newest lines of a vault's log, oldest first."""
         lines = []
         try:
-            with open(self._audit_path(vault_id), encoding="utf-8") as f:
+            # Locked, as every reader: Windows does not let a file that is
+            # open be renamed (audit) or swapped (prune_audit).
+            with self._audit_lock, \
+                    open(self._audit_path(vault_id), encoding="utf-8") as f:
                 for text in f.readlines()[-AUDIT_LINES_SENT:]:
                     try:
                         line = json.loads(text)
@@ -634,25 +955,45 @@ class AccountStore:
         return key
 
     # -- pre-login ------------------------------------------------------------
+    def _made_up(self, username: str) -> tuple:
+        """
+        (the name as it is spelled, the salt) of an account that does not
+        exist: from a key only this server has, so the same on every ask and
+        for every way of typing the name. The apps need the stored spelling
+        of a real account (it goes into the keys), so a made-up one gets a
+        usual spelling as well: "name", now and then "Name".
+        """
+        mac = hmac.new(self._server_key(), b"prelogin|" +
+                       username.lower().encode(), hashlib.sha256).digest()
+        name = username.lower()
+        if mac[16] < 64:
+            name = name[:1].upper() + name[1:]
+        return name, mac[:16]
+
     def prelogin(self, username: str) -> dict:
         """
         How a device turns this account's master password into keys: the
         Argon2id salt and cost from the stored keyset. For a name with no
         account the answer is made up -- a salt derived from a key only this
         server has, so it is the same on every ask -- and the login then simply
-        fails. That way the answer says nothing about which names exist.
+        fails. That way the answer does not say which names exist: both are
+        written alike, field by field, and take about as long.
         """
         if not valid_username(username):
             raise V2Error(400, "Not a valid username.")
         record = self._read_json(self._account_path(username))
         if record:
-            return {"username": record["username"], "kdf": record["kdf"]}
-        salt = hmac.new(self._server_key(), b"prelogin|" + username.lower().encode(),
-                        hashlib.sha256).digest()[:16]
-        return {"username": username, "kdf": {**DEFAULT_KDF, "salt": _b64(salt)}}
+            name, kdf = record["username"], record["kdf"]
+        else:
+            name, salt = self._made_up(username)
+            kdf = {**DEFAULT_KDF, "salt": _b64(salt)}
+        return {"username": name, "kdf": {
+            field: kdf[field] for field in (*DEFAULT_KDF, "salt")}}
 
     # -- sign-up ------------------------------------------------------------
-    def create_account(self, body: dict) -> dict:
+    def create_account(self, body: dict, allowed=None) -> dict:
+        """``allowed``: called once more inside the lock, right before the
+        account is made; raises when signing up was closed meanwhile."""
         username = body.get("username")
         if not isinstance(username, str) or not valid_username(username):
             raise V2Error(400, "Not a valid username.")
@@ -670,10 +1011,13 @@ class AccountStore:
             proof = hash_login_key(_unb64(proof, "The recovery proof",
                                           RECOVERY_PROOF_LEN))
         vault_id = body.get("personal_vault")
-        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id):
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id):
             raise V2Error(400, "The personal vault id is not valid.")
+        recovery_sig = _recovery_sig(body)
 
         with _lock:
+            if allowed is not None:
+                allowed()
             if self._read_json(self._account_path(username)) is not None:
                 raise V2Error(409, f"There is already an account called "
                                    f"“{username}” on this server.")
@@ -692,6 +1036,7 @@ class AccountStore:
                 "recovery_check": proof,
                 "keyset": body["keyset"],
                 "recovery": body["recovery"],
+                "recovery_sig": recovery_sig,
                 "kdf": kdf,
                 "format": keyset_format(body["keyset"]),
                 "personal_vault": vault_id,
@@ -700,40 +1045,77 @@ class AccountStore:
         return {"username": username, "personal_vault": vault_id}
 
     # -- logging in ---------------------------------------------------------
-    def _paused(self, username: str) -> bool:
+    def _count_try(self, username: str, address: str) -> None:
+        """
+        Count one try at a name's login or recovery, before the slow check (so
+        that many at the same time do not all pass), or refuse it: 429 while
+        the name is paused for this address, or for everyone it does not know.
+        _try_worked takes a try that was right off the count again.
+        """
+        name, where = username.lower(), counted_address(address)
         now = time.time()
+        refused = first = False
         with self._failure_lock:
-            recent = [t for t in self._failures.get(username.lower(), [])
-                      if now - t < FAILURE_WINDOW]
-            self._failures[username.lower()] = recent
-            return (len(recent) >= MAX_LOGIN_FAILURES
-                    and now - recent[-1] < LOCKOUT_SECONDS)
-
-    def _failed(self, username: str) -> None:
+            entry = self._failures.pop((name, where), None) or [[], False]
+            entry[0] = [t for t in entry[0] if now - t < FAILURE_WINDOW]
+            if entry[0]:
+                self._failures[name, where] = entry
+            if len(entry[0]) >= MAX_LOGIN_FAILURES \
+                    and now - entry[0][-1] < LOCKOUT_SECONDS:
+                refused, first, entry[1] = True, not entry[1], True
+            known = where in self._known.get(name, ())
+        if not refused and not known and not self.names.take(name):
+            refused, first = True, self.names.first_refusal(name)
+        if refused:
+            error = V2Error(429, "Too many wrong attempts for this account. "
+                                 "Wait a minute, then try again.")
+            error.repeated = not first
+            raise error
         with self._failure_lock:
-            self._failures.setdefault(username.lower(), []).append(time.time())
+            entry = self._failures.setdefault((name, where), [[], False])
+            # Only the newest matter.
+            entry[0] = [*entry[0], now][-MAX_LOGIN_FAILURES:]
+            entry[1] = False
+            while len(self._failures) > MAX_NAMES_COUNTED:
+                self._failures.popitem(last=False)
 
-    def login(self, body: dict) -> dict:
+    def _try_worked(self, username: str, address: str) -> None:
+        """The try just counted was right: this address starts from none, and
+        the name no longer makes it wait for what others do."""
+        name, where = username.lower(), counted_address(address)
+        with self._failure_lock:
+            self._failures.pop((name, where), None)
+            known = self._known.pop(name, [])
+            new = where not in known
+            self._known[name] = [w for w in known if w != where][
+                1 - KNOWN_ADDRESSES:] + [where]
+            while len(self._known) > MAX_NAMES_COUNTED:
+                self._known.popitem(last=False)
+        if new:                             # a known one was never counted
+            self.names.give_back(name)
+
+    def login(self, body: dict, address: str = "") -> dict:
         username = body.get("username")
         if not isinstance(username, str) or not valid_username(username):
             raise V2Error(400, "Not a valid username.")
         login_key = _unb64(body.get("login_key"), "The login key", LOGIN_KEY_LEN)
-        if self._paused(username):
-            raise V2Error(429, "Too many wrong attempts for this account. "
-                               "Wait a minute, then try again.")
+        self._count_try(username, address)
         record = self.account(username)
         # Hash even when there is no such account, so the answer takes as long
         # either way and its timing does not tell which names exist.
-        stored = record["login"] if record else hash_login_key(b"\0" * 32)
+        stored = record["login"] if record else _NOBODY
         ok = login_key_matches(login_key, stored) and record is not None
-        if not ok or record.get("disabled"):
-            self._failed(username)
-            raise V2Error(401, "Wrong username, master password or Secret Key.")
-        with self._failure_lock:
-            self._failures.pop(username.lower(), None)
         token = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
-        self._write_json(self._session_path(token), {
-            "username": username, "expires": time.time() + SESSION_SECONDS})
+        with _lock:
+            # The check above took a while: the password may have been changed
+            # (which ends every session) or the account turned off since.
+            now = self.account(username) if ok else None
+            if not now or now.get("disabled") or now["login"] != stored:
+                raise V2Error(401, "Wrong username, master password or "
+                                   "Secret Key.")
+            self._write_json(self._session_path(token), {
+                "username": username, "expires": time.time() + SESSION_SECONDS})
+        self._try_worked(username, address)
         self._drop_expired_sessions()
         return {"session": token, "username": username,
                 "expires_in": SESSION_SECONDS}
@@ -758,6 +1140,33 @@ class AccountStore:
         if not record or record.get("disabled"):
             return None
         return record["username"]
+
+    def still_allowed(self, token: str, username: str) -> None:
+        """
+        For a change, inside _lock: is this session still the user's? A
+        request is checked when it arrives, but its body can take its time,
+        and a login ended meanwhile (a new password, a disabled account) must
+        not change anything any more.
+        """
+        if self.session_user(token) != username:
+            raise V2Error(401, "Not logged in, or the login has expired.")
+
+    def still_member(self, username: str, vault_id: str, roles,
+                     generation: int = None) -> None:
+        """The same for a vault: is the user still in it with one of
+        ``roles``, and is its key the one from when the request began
+        (``generation``, None: does not matter)?"""
+        role = self.role(username, vault_id)
+        if role is None:
+            raise V2Error(404, "No such vault.")
+        if role not in roles:
+            raise V2Error(403, "Only an owner of this vault can do that."
+                          if tuple(roles) == ("owner",) else
+                          "You can read this vault but not change it.")
+        if generation is not None and \
+                self.key_generation(vault_id) != generation:
+            raise V2Error(409, "The vault's key was changed in the meantime. "
+                               "Sync, then try again.")
 
     def logout(self, token: str) -> None:
         try:
@@ -828,6 +1237,7 @@ class AccountStore:
                 **_pq_view(record),
                 "can_recover": bool(record.get("recovery_check")),
                 "keyset": record["keyset"], "recovery": record["recovery"],
+                "recovery_sig": record.get("recovery_sig", ""),
                 "kdf": record["kdf"], "personal_vault": vault_id,
                 "format": self.account_format(record),
                 "vaults": vaults}
@@ -865,7 +1275,8 @@ class AccountStore:
             if new_format > had:
                 record["converted_at"] = utc_now()
             self._write_json(self._account_path(username), record)
-        self._drop_expired_sessions(user_to_end=username, keep_token=keep_token)
+            self._drop_expired_sessions(user_to_end=username,
+                                        keep_token=keep_token)
         return new_format > had
 
     def set_signing_key(self, username: str, body: dict) -> None:
@@ -931,9 +1342,11 @@ class AccountStore:
         """A new 12-word phrase: the keyset under it replaces the old copy,
         so the old phrase opens nothing from now on."""
         keyset_kdf(body.get("recovery"), recovery=True)
+        recovery_sig = _recovery_sig(body)
         with _lock:
             record = self.account(username)
             record.update({"recovery": body["recovery"],
+                           "recovery_sig": recovery_sig,
                            "recovery_changed_at": utc_now()})
             self._write_json(self._account_path(username), record)
 
@@ -941,16 +1354,19 @@ class AccountStore:
         """
         The account's keyset under its 12-word phrase, for a device that
         recovers the account. Handing it out is safe: it opens only with the
-        phrase, 128 random bits. For a name with no account the answer is
-        made up, the same on every ask, so it says nothing about which names
-        exist (as prelogin).
+        phrase, 128 random bits. For a name with no account, or a disabled
+        one, the copy is made up, the same on every ask, so it does not say
+        which names exist (as prelogin). One thing tells: a copy made by
+        SecretSpace 3 that never got a new phrase is still in the old format.
         """
         if not valid_username(username):
             raise V2Error(400, "Not a valid username.")
         # Any letter case, as the account's file is found (prelogin's rule).
         record = self._read_json(self._account_path(username))
-        if record and record.get("username") and not record.get("disabled"):
+        if record and not record.get("disabled"):
             return {"username": record["username"], "recovery": record["recovery"]}
+        # A disabled account keeps its spelling, as in the pre-login.
+        name = record["username"] if record else self._made_up(username)[0]
         key = self._server_key()
         filler, block = b"", 0
         while len(filler) < _RECOVERY_BODY:
@@ -959,10 +1375,10 @@ class AccountStore:
             block += 1
         header = _KEYSET_MAGIC + bytes([_KEYSET_VERSION, 0]) + \
             bytes(4 + 1 + 1 + 16)
-        return {"username": username,
+        return {"username": name,
                 "recovery": _b64(header + filler[:_RECOVERY_BODY])}
 
-    def recover(self, body: dict) -> dict:
+    def recover(self, body: dict, address: str = "") -> dict:
         """
         A forgotten master password: the device opened the recovery copy
         with the phrase, proves it holds the account's keys, and sends the
@@ -977,39 +1393,39 @@ class AccountStore:
         login_key = _unb64(body.get("login_key"), "The login key", LOGIN_KEY_LEN)
         kdf = keyset_kdf(body.get("keyset"))
         keyset_kdf(body.get("recovery"), recovery=True)
-        if self._paused(username):
-            raise V2Error(429, "Too many wrong attempts for this account. "
-                               "Wait a minute, then try again.")
+        recovery_sig = _recovery_sig(body)
+        self._count_try(username, address)
         record = self.account(username)
         stored = (record or {}).get("recovery_check")
         # Hash even when there is nothing to compare with, as login does.
-        ok = login_key_matches(proof, stored or hash_login_key(b"\0" * 32)) \
-            and stored is not None and not record.get("disabled")
-        if not ok:
-            self._failed(username)
-            if record is not None and stored is None and not record.get("disabled"):
-                raise V2Error(409, "This account cannot be recovered on this "
-                                   "server yet: sync it once from a device with "
-                                   "SecretSpace 3.0.0-alpha.7 or newer.")
-            raise V2Error(401, "The recovery phrase does not open this account.")
-        with self._failure_lock:
-            self._failures.pop(username.lower(), None)
-        new_format = keyset_format(body["keyset"])
-        if new_format < self.account_format(record):
-            raise V2Error(409, "This account was converted to the new format "
-                               "on another device. Update SecretSpace on "
-                               "this one.")
+        ok = login_key_matches(proof, stored or _NOBODY) and stored is not None
         with _lock:
-            record = self.account(username)
+            # As login: what was checked must still be so.
+            record = self.account(username) if ok else None
+            if not record or record.get("disabled") or \
+                    record.get("recovery_check") != stored:
+                # One answer for a wrong proof, no such account, a disabled
+                # one and one that never sent its proof: anyone can ask.
+                raise V2Error(401, "The recovery phrase does not open this "
+                                   "account on this server. (If the account "
+                                   "has not synced since SecretSpace 3.0, "
+                                   "first sync it once from a device that "
+                                   "still has it.)")
+            self._try_worked(username, address)
+            new_format = keyset_format(body["keyset"])
+            if new_format < self.account_format(record):
+                raise V2Error(409, "This account was converted to the new "
+                                   "format on another device. Update "
+                                   "SecretSpace on this one.")
             record.update({"login": hash_login_key(login_key),
                            "keyset": body["keyset"], "kdf": kdf,
-                           "format": max(new_format,
-                                         self.account_format(record)),
+                           "format": new_format,
                            "recovery": body["recovery"],
+                           "recovery_sig": recovery_sig,
                            "password_changed_at": utc_now(),
                            "recovered_at": utc_now()})
             self._write_json(self._account_path(username), record)
-        self._drop_expired_sessions(user_to_end=username)
+            self._drop_expired_sessions(user_to_end=username)
         return {"username": username}
 
     def find_account(self, name: str):
@@ -1053,7 +1469,7 @@ class AccountStore:
         the owner's public key, and the name only sealed under the vault key.
         """
         vault_id = body.get("id")
-        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id):
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id):
             raise V2Error(400, "The vault id is not valid.")
         name = self._sealed_name(body)
         wrapped = _wrapped_key(body.get("wrapped_key"), "The vault key")
@@ -1450,13 +1866,15 @@ class AccountStore:
 
     def new_signup_code(self) -> str:
         code = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
-        self._write_json(os.path.join(self.root, SIGNUP_FILE),
-                         {"open": True, "code": code, "set_at": utc_now()})
+        with _lock:
+            self._write_json(os.path.join(self.root, SIGNUP_FILE),
+                             {"open": True, "code": code, "set_at": utc_now()})
         return code
 
     def close_signup(self) -> None:
-        self._write_json(os.path.join(self.root, SIGNUP_FILE),
-                         {"open": False, "code": "", "set_at": utc_now()})
+        with _lock:
+            self._write_json(os.path.join(self.root, SIGNUP_FILE),
+                             {"open": False, "code": "", "set_at": utc_now()})
 
     def usernames(self) -> list:
         folder = os.path.join(self.root, "accounts")
@@ -1501,7 +1919,7 @@ class AccountStore:
         found = {}
         for path in (self._audit_path() + ".1", self._audit_path()):
             try:
-                with open(path, encoding="utf-8") as f:
+                with self._audit_lock, open(path, encoding="utf-8") as f:
                     for text in f:
                         try:
                             line = json.loads(text)
@@ -1519,7 +1937,7 @@ class AccountStore:
         for name in self.usernames():
             record = self.account(name) or {}
             vaults = [record.get("personal_vault")] + list(record.get("vaults", []))
-            vaults = [v for v in vaults if v and VAULT_ID.match(v)]
+            vaults = [v for v in vaults if v and VAULT_ID.fullmatch(v)]
             out.append({"username": name, "created_at": record.get("created_at", ""),
                         "last_login": logins.get(name, ""),
                         "vaults": len(vaults),
@@ -1532,7 +1950,7 @@ class AccountStore:
         """Every vault as the admin page shows it: what the server itself
         knows. A vault's name is sealed under its key, so it is not here."""
         try:
-            ids = sorted(n for n in os.listdir(self.vaults.root) if VAULT_ID.match(n))
+            ids = sorted(n for n in os.listdir(self.vaults.root) if VAULT_ID.fullmatch(n))
         except OSError:
             return []
         out = []
@@ -1567,7 +1985,7 @@ class AccountStore:
         wrapped key go. The key is not changed (the server cannot): an owner
         gives the vault a new key from a device afterwards.
         """
-        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id):
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id):
             raise V2Error(404, "There is no such vault.")
         with _lock:
             members = self._read_json(self._members_path(vault_id))
@@ -1593,7 +2011,7 @@ class AccountStore:
 
     def admin_delete_vault(self, vault_id: str) -> None:
         """The admin deletes a shared vault (kept in _v2/deleted)."""
-        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id) or \
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id) or \
                 not os.path.isdir(os.path.join(self.vaults.root, vault_id)):
             raise V2Error(404, "There is no such vault.")
         self.delete_vault("", vault_id)
@@ -1617,8 +2035,8 @@ class AccountStore:
                 raise V2Error(404, "There is no such account.")
             record["disabled"] = bool(disabled)
             self._write_json(self._account_path(name), record)
-        if disabled:
-            self._drop_expired_sessions(user_to_end=name)
+            if disabled:
+                self._drop_expired_sessions(user_to_end=name)
 
     def delete_account(self, name: str) -> dict:
         """
@@ -1631,7 +2049,7 @@ class AccountStore:
             record = self.account(name)
             if record is None:
                 raise V2Error(404, "There is no such account.")
-            shared = [v for v in record.get("vaults", []) if VAULT_ID.match(v or "")]
+            shared = [v for v in record.get("vaults", []) if VAULT_ID.fullmatch(v or "")]
             alone, blocked = [], []
             for vault_id in shared:
                 members = self._read_json(self._members_path(vault_id)) or {}
@@ -1659,29 +2077,44 @@ class AccountStore:
             os.makedirs(graveyard, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             for vault_id in gone:
-                if vault_id and VAULT_ID.match(vault_id) and \
+                if vault_id and VAULT_ID.fullmatch(vault_id) and \
                         os.path.isdir(os.path.join(self.vaults.root, vault_id)):
                     os.replace(os.path.join(self.vaults.root, vault_id),
                                os.path.join(graveyard, f"{vault_id}-{stamp}"))
             os.replace(self._account_path(name),
                        os.path.join(graveyard, f"account-{name.lower()}-{stamp}.json"))
-        self._drop_expired_sessions(user_to_end=name)
+            self._drop_expired_sessions(user_to_end=name)
         self.admin_labels.forget([v for v in gone if v])
         return {"vaults_deleted": len([v for v in gone if v]),
                 "vaults_left": len(shared) - len(alone)}
 
     def vault_count(self) -> int:
         try:
-            return len([n for n in os.listdir(self.vaults.root) if VAULT_ID.match(n)])
+            return len([n for n in os.listdir(self.vaults.root) if VAULT_ID.fullmatch(n)])
         except OSError:
             return 0
 
     def login_log(self, limit: int) -> list:
-        """The newest lines of the log of logins (and admin actions), newest first."""
+        """The newest lines of the log of logins (with admin actions) and of
+        the failed tries, newest first. When there are more than ``limit``,
+        each kind has at least half of it: a flood of failed tries leaves the
+        logins in sight."""
+        done = self._login_lines(self._audit_path())[-limit:]
+        failed = self._login_lines(self._attempts_path())[-limit:]
+        failed = failed[-max(limit - len(done), limit // 2, 1):]
+        done = done[-max(limit - len(failed), 0):] \
+            if limit > len(failed) else []
+        # Both are in the order they were written; sorted() keeps it within
+        # one second.
+        return sorted(done + failed,
+                      key=lambda line: str(line.get("at", "")))[::-1]
+
+    def _login_lines(self, path: str) -> list:
+        """Every line of a log and its .1, oldest first."""
         lines = []
-        for path in (self._audit_path() + ".1", self._audit_path()):
+        for path in (path + ".1", path):
             try:
-                with open(path, encoding="utf-8") as f:
+                with self._audit_lock, open(path, encoding="utf-8") as f:
                     for text in f:
                         try:
                             line = json.loads(text)
@@ -1691,11 +2124,11 @@ class AccountStore:
                             lines.append(line)
             except OSError:
                 pass
-        return lines[::-1][:limit]
+        return lines
 
     def role(self, username: str, vault_id: str):
         """This user's role in the vault, or None (also for no such vault)."""
-        if not VAULT_ID.match(vault_id or ""):
+        if not VAULT_ID.fullmatch(vault_id or ""):
             return None
         members = self._read_json(self._members_path(vault_id)) or {}
         member = members.get("members", {}).get(username)
@@ -1727,6 +2160,29 @@ def check_vault_blob(raw: bytes, vault_id: str, generation: int = None) -> int:
 #: for longer than this once it stops talking.
 KEEPALIVE_IDLE_SECONDS = 30
 
+#: Once a request has begun (5.4.0): how long its first line and headers may
+#: take in all, and how long a client may send nothing in the middle of it.
+HEADER_SECONDS = 15
+STALL_SECONDS = 30
+#: A body, and an answer, may take this long, plus one second for every
+#: MIN_BYTES_PER_SECOND that did move. So a large vault over a slow line gets
+#: the time it needs, and a client that only holds the connection does not.
+TRANSFER_SECONDS = 30
+MIN_BYTES_PER_SECOND = 4096
+#: How long a body nobody asked for is read away before the answer.
+UNREAD_BODY_SECONDS = 10
+#: The largest body of a call that needs no login (a sign-up is about 12 KB).
+OPEN_BODY_MAX = 64 * 1024
+
+#: Connections a listener has at once, in all and from one address
+#: (counted_address; this machine itself has only the first limit, as a
+#: reverse proxy here is everyone). More are closed at once. The sync port
+#: and the admin page count apart, so one cannot use up the other.
+MAX_CONNECTIONS = 512
+MAX_CONNECTIONS_PER_ADDRESS = 64
+ADMIN_MAX_CONNECTIONS = 64
+ADMIN_MAX_CONNECTIONS_PER_ADDRESS = 32
+
 #: At most this many connections are kept open between requests at once.
 #: Beyond it every answer says "Connection: close" and the connection ends
 #: after that one request, as before 5.1.7, so one client opening many
@@ -1740,7 +2196,104 @@ MAX_KEEPALIVE_CONNECTIONS = 64
 KEEPALIVE_DRAIN_BYTES = 64 * 1024
 
 
-class Handler(BaseHTTPRequestHandler):
+def accounts_of(sync) -> AccountStore:
+    """The sync server's AccountStore, made on first use from its store, so
+    a server set up in code (the tests, the clients' test copies) gets v2
+    without extra wiring."""
+    found = getattr(sync, "accounts", None)
+    if found is None:
+        found = sync.accounts = AccountStore(
+            sync.store.root, getattr(sync, "log_addresses", "full"),
+            getattr(sync, "log_days", 0))
+    return found
+
+
+class _TimedReader(io.RawIOBase):
+    """What a client sends, read against two clocks: ``allow`` says how long
+    the whole of the next part may take, and STALL_SECONDS how long it may
+    send nothing. A timeout ends the connection."""
+
+    def __init__(self, connection):
+        super().__init__()
+        self.connection = connection
+        self.allow(STALL_SECONDS)
+
+    def allow(self, seconds: float, rate: float = 0, stall: float = None) -> None:
+        """From now: ``seconds`` in all, and with ``rate`` one more for every
+        ``rate`` bytes that arrive."""
+        self.ends = time.monotonic() + seconds
+        self.rate = rate
+        self.stall = STALL_SECONDS if stall is None else stall
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        left = self.ends - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("timed out")
+        self.connection.settimeout(min(left, self.stall))
+        got = self.connection.recv_into(buffer)
+        if self.rate:
+            self.ends += got / self.rate
+        return got
+
+
+class TimedHandler(BaseHTTPRequestHandler):
+    """What the sync port and the admin page share: no part of a request or
+    of its answer can take for ever, and the log holds no line that a client
+    made up."""
+
+    idle_seconds = KEEPALIVE_IDLE_SECONDS
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()              # the socket stays open
+        self._reader = _TimedReader(self.connection)
+        self.rfile = io.BufferedReader(self._reader)
+
+    def handle_one_request(self):
+        # The wait for the first byte is the idle wait, and its end is not an
+        # error. From then on the headers are timed.
+        self._reader.allow(self.idle_seconds, stall=self.idle_seconds)
+        try:
+            begun = self.rfile.peek(1)
+        except OSError:
+            begun = b""
+        if not begun:
+            self.close_connection = True
+            return
+        self._reader.allow(HEADER_SECONDS)
+        super().handle_one_request()
+
+    def _read_timed(self, length: int) -> bytes:
+        """``length`` bytes of the body, or fewer when the client ended."""
+        self._reader.allow(TRANSFER_SECONDS, MIN_BYTES_PER_SECOND)
+        return self.rfile.read(length)
+
+    def _write_timed(self, body: bytes) -> None:
+        self.connection.settimeout(
+            TRANSFER_SECONDS + len(body) / MIN_BYTES_PER_SECOND)
+        self.wfile.write(body)
+
+    def flush_headers(self):
+        self.connection.settimeout(TRANSFER_SECONDS)
+        super().flush_headers()
+
+    def log_error(self, fmt, *args):
+        """As the access line: a refused request is quoted in it too."""
+        self.log_message("%s", (fmt % args)[:LOG_REQUEST_MAX]
+                         .replace('"', "\\x22"))
+
+    def log_request(self, code="-", size="-"):
+        """The standard access line, with the query string cut out."""
+        if isinstance(code, HTTPStatus):
+            code = code.value
+        self.log_message('"%s" %s %s', logged_request(self.requestline),
+                         str(code), str(size))
+
+
+class Handler(TimedHandler):
     server_version = "SecretSpaceSync/2"
 
     # HTTP/1.1 (5.1.7): a connection carries many requests, so a sync is one
@@ -1751,28 +2304,16 @@ class Handler(BaseHTTPRequestHandler):
     # from a client is honoured. An app that does not reuse connections
     # (5.0/5.1) works as before: it closes after each answer.
     protocol_version = "HTTP/1.1"
-    idle_seconds = KEEPALIVE_IDLE_SECONDS
 
     # -- keep-alive -----------------------------------------------------------
     def handle_one_request(self):
-        # The wait for a request line is the idle wait: bounded. Reading a
-        # body and writing the answer run without a timeout, as before.
         self._body_left = 0
         self._said_close = False
-        try:
-            self.connection.settimeout(self.idle_seconds)
-        except OSError:
-            self.close_connection = True
-            return
         super().handle_one_request()
 
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        try:
-            self.connection.settimeout(None)
-        except OSError:
-            self.close_connection = True
         if self.headers.get("Transfer-Encoding"):
             # Never sent by a SecretSpace app: no body length to go by, so
             # the connection cannot carry another request after this one.
@@ -1784,12 +2325,23 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         if getattr(self.server, "open_connections", 0) >                 MAX_KEEPALIVE_CONNECTIONS:
             self.close_connection = True
+        if self._is_2x():
+            # Here and not in each do_...: one answer for every method, given
+            # before the token, the app's version or the store is looked at,
+            # so it says nothing about any of them.
+            self._error(410, GONE_2X)
+            return False                # answered; the connection carries on
         return True
+
+    def _is_2x(self) -> bool:
+        """A route of SecretSpace 2.x: /vault and everything under it."""
+        parts = [p for p in self.path.split("?")[0].split("/") if p]
+        return parts[:1] == ["vault"]
 
     def _read_exact(self, length: int) -> bytes:
         """The request body (``length`` bytes); counted, so end_headers knows
         whether any of it is left unread."""
-        data = self.rfile.read(length)
+        data = self._read_timed(length)
         self._body_left = max(0, getattr(self, "_body_left", 0) - len(data))
         return data
 
@@ -1805,8 +2357,9 @@ class Handler(BaseHTTPRequestHandler):
             # one), or end the connection after this answer -- left in the
             # stream it would be taken for the next request.
             if left <= KEEPALIVE_DRAIN_BYTES:
+                self._reader.allow(UNREAD_BODY_SECONDS)
                 try:
-                    self._read_exact(left)
+                    self._body_left -= len(self.rfile.read(left))
                 except OSError:
                     pass
             if self._body_left:
@@ -1823,10 +2376,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self._write_timed(body)
 
     def _error(self, status: int, message: str) -> None:
         self._send(status, {"error": message})
+
+    def address_string(self) -> str:
+        """The client's address as the log may hold it."""
+        return logged_address(self.client_address[0], getattr(
+            self.server, "log_addresses", "full")) or "-"
 
     def log_message(self, fmt, *args):
         """
@@ -1836,45 +2395,23 @@ class Handler(BaseHTTPRequestHandler):
         Flushed per line: under systemd stderr is a pipe, and before Python
         3.9 a pipe is block-buffered, so the journal would lag behind.
         """
-        line = "%s - %s" % (self.address_string(), fmt % args)
+        line = "%s - %s" % (self.address_string(), log_safe(fmt % args))
         sys.stderr.write(line + "\n")
         sys.stderr.flush()
         recent = getattr(self.server, "recent_log", None)
         if recent is not None:
             recent.append(utc_now() + " " + line)
 
-    def log_error(self, fmt, *args):
-        # An idle connection ending (KEEPALIVE_IDLE_SECONDS) is not an error.
-        if fmt.startswith("Request timed out"):
-            return
-        super().log_error(fmt, *args)
-
-    def log_request(self, code="-", size="-"):
-        """The standard access line, with the query string cut out."""
-        if isinstance(code, HTTPStatus):
-            code = code.value
-        line = re.sub(r"\?\S*", "", self.requestline, count=1)
-        self.log_message('"%s" %s %s', line, str(code), str(size))
-
-    def _authorised(self) -> bool:
+    def _has_token(self) -> bool:
+        """The server's token, the sign-up code until an admin sets one."""
         header = self.headers.get("Authorization", "")
         prefix = "Bearer "
         if not header.startswith(prefix):
             return False
         # Constant-time: a timing oracle on the token would let it be guessed
         # byte by byte by anyone who can reach the port.
-        return hmac.compare_digest(header[len(prefix):], self.server.token)
-
-    def _user_from_path(self):
-        """Parse /vault/<user>[/meta] and reject anything else."""
-        parts = [p for p in self.path.split("?")[0].split("/") if p]
-        if not parts or parts[0] != "vault" or not 2 <= len(parts) <= 3:
-            return None, None
-        user = parts[1]
-        tail = parts[2] if len(parts) > 2 else ""
-        if not valid_username(user) or tail not in ("", "meta"):
-            return None, None
-        return user, tail
+        return hmac.compare_digest(header[len(prefix):].encode("utf-8"),
+                                   self.server.token.encode("utf-8"))
 
     def _refused(self) -> bool:
         """Answer an app that is too old (426), before anything else."""
@@ -1886,6 +2423,7 @@ class Handler(BaseHTTPRequestHandler):
     # -- routes -----------------------------------------------------------
     def do_GET(self):
         if self.path.split("?")[0] == "/health":
+            # "api" lost its 1 (the 2.x routes) in 5.1.9.
             # "features" lets a 3.0 client say "this server is too old for
             # that" instead of failing half-way: "vaults" = several vaults
             # per account (2.0.0-alpha.2).
@@ -1913,7 +2451,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "service": SERVICE_NAME,
                                     "version": SERVER_VERSION,
                                     "min_client": MIN_CLIENT,
-                                    "api": [1, 2],
+                                    "api": [2],
                                     "features": ["vaults", "sharing",
                                                  "recovery", "signed-keys",
                                                  "format-2", "admin", "pq1",
@@ -1925,34 +2463,21 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if self._is_v2():
             return self._v2("GET")
-
-        if not self._authorised():
-            return self._error(401, "Bad or missing token.")
-
-        user, tail = self._user_from_path()
-        if user is None:
-            return self._error(404, "No such endpoint.")
-        return self._send_blob(self.server.store, user, tail)
+        return self._error(404, "No such endpoint.")
 
     def do_PUT(self):
         if self._refused():
             return None
         if self._is_v2():
             return self._v2("PUT")
-        if not self._authorised():
-            return self._error(401, "Bad or missing token.")
-
-        user, tail = self._user_from_path()
-        if user is None or tail:
-            return self._error(404, "No such endpoint.")
-        return self._store_blob(self.server.store, user)
+        return self._error(404, "No such endpoint.")
 
     def do_POST(self):
         if self._refused():
             return None
         if self._is_v2():
             return self._v2("POST")
-        # 2.x never used POST: answer as before, when there was no do_POST.
+        # Only /v2/ takes POST and DELETE.
         self.send_error(501, "Unsupported method ('POST')")
 
     def do_DELETE(self):
@@ -1960,62 +2485,75 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if self._is_v2():
             return self._v2("DELETE")
-        # Nor DELETE: a 2.x vault is never removed over the network.
         self.send_error(501, "Unsupported method ('DELETE')")
 
-    # -- one blob, for 2.x users and v2 vaults alike ------------------------
+    # -- one blob -------------------------------------------------------------
     def _send_blob(self, store, name, tail):
-        meta = store.meta(name)
+        with _lock:                     # the blob its metadata is about
+            meta = store.meta(name)
+            if tail == "meta" or not store.exists(name):
+                blob = None
+            else:
+                try:
+                    blob = store.read(name)
+                except OSError as e:
+                    raise V2Error(500, "Could not read the stored vault: "
+                                       f"{e}") from None
         if tail == "meta":
             return self._send(200, meta)
-
-        if not store.exists(name):
+        if blob is None:
             # Not an error: it is how a client learns it is the first to push.
             return self._send(200, {**meta, "blob": None})
-        try:
-            blob = store.read(name)
-        except OSError as e:
-            return self._error(500, f"Could not read the stored vault: {e}")
         return self._send(200, {**meta, "blob": blob.decode("ascii")})
 
-    def _read_body(self):
-        """The request's JSON body, or (None, already answered)."""
+    def _read_body(self, limit: int = MAX_BODY) -> dict:
+        """The request's JSON body, or V2Error."""
         try:
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
-            self._error(400, "Bad Content-Length.")
-            return None
+            raise V2Error(400, "Bad Content-Length.") from None
         if length <= 0:
-            self._error(400, "Empty body.")
-            return None
-        if length > MAX_BODY:
-            self._error(413, "That is far larger than a vault.")
-            return None
+            raise V2Error(400, "Empty body.")
+        if length > limit:
+            raise V2Error(413, "That is far larger than a vault."
+                          if limit == MAX_BODY else
+                          "That is far larger than this call needs.")
+        # Outside the try: a client that is too slow gets no answer.
+        data = self._read_exact(length)
         try:
-            payload = json.loads(self._read_exact(length).decode("utf-8"))
+            payload = json.loads(data.decode("utf-8"))
         except Exception:
-            self._error(400, "Body must be JSON.")
-            return None
+            raise V2Error(400, "Body must be JSON.") from None
         if not isinstance(payload, dict):
-            self._error(400, "Body must be a JSON object.")
-            return None
+            raise V2Error(400, "Body must be a JSON object.")
         return payload
 
-    def _store_blob(self, store, name, check=None, stored=None):
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-        except ValueError:
-            return self._error(400, "Bad Content-Length.")
-        if length <= 0:
-            return self._error(400, "Empty body.")
-        if length > MAX_BODY:
-            return self._error(413, "That is far larger than a vault.")
+    def _change(self, token: str, username: str, act, vault=None):
+        """
+        Carry out a change and send its answer. The request was allowed when
+        it arrived, but its body may have come much later (a client can hold
+        it back), so everything it was allowed for is looked at again here,
+        in the same lock as the change itself: the session, and with
+        ``vault`` (still_member's arguments after the user) the place in the
+        vault. ``act()`` returns (status, payload), sent once the lock is
+        free, so a slow client keeps nobody waiting.
+        """
+        with _lock:
+            self.accounts.still_allowed(token, username)
+            if vault is not None:
+                self.accounts.still_member(username, *vault)
+            status, payload = act()
+        return self._send(status, payload)
 
+    def _upload(self, token, username, vault_id, address):
+        """PUT /v2/vaults/<id>: a new revision of the vault's blob."""
+        store, accounts = self.accounts.vaults, self.accounts
+        payload = self._read_body()
         try:
-            payload = json.loads(self._read_exact(length).decode("utf-8"))
             blob = payload["blob"].encode("ascii")
         except Exception:
-            return self._error(400, "Body must be JSON: {\"blob\": \"<base64>\"}")
+            raise V2Error(400, "Body must be JSON: {\"blob\": \"<base64>\"}"
+                          ) from None
 
         # A light sanity check. The server cannot validate a vault it cannot
         # decrypt, but it can refuse something that is plainly not one, so a
@@ -2023,60 +2561,57 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = base64.b64decode(blob, validate=True)
         except Exception:
-            return self._error(400, "Blob is not valid base64.")
+            raise V2Error(400, "Blob is not valid base64.") from None
         if len(raw) < MIN_BLOB_BYTES:
-            return self._error(400, "Blob is too short to be a vault.")
-        if check is not None:
-            try:
-                check(raw)
-            except V2Error as e:
-                return self._error(e.status, str(e))
+            raise V2Error(400, "Blob is too short to be a vault.")
 
         # Optional, and absent from clients older than password-change
         # support; the store then keeps what it had.
-        generation = self.headers.get(HEADER_KEY_GENERATION)
-        if generation is None:
-            generation = self.headers.get(LEGACY_HEADER_KEY_GENERATION)
-        if generation is not None:
+        noted = self.headers.get(HEADER_KEY_GENERATION)
+        if noted is None:
+            noted = self.headers.get(LEGACY_HEADER_KEY_GENERATION)
+        if noted is not None:
             try:
-                generation = int(generation)
+                noted = int(noted)
             except ValueError:
-                generation = -1
-            if generation < 0:
-                return self._error(400, "The key generation header must be a "
-                                        "whole number, 0 or more.")
+                noted = -1
+            if noted < 0:
+                raise V2Error(400, "The key generation header must be a "
+                                   "whole number, 0 or more.")
         drop_history = "1" in (self.headers.get(HEADER_DROP_HISTORY),
                                self.headers.get(LEGACY_HEADER_DROP_HISTORY))
+        expected = self.headers.get("If-Match", "").strip().strip('"')
 
-        # One writer at a time: check-then-write has to be atomic, or two
-        # simultaneous pushes could both pass the revision check.
-        with _lock:
-            current = int(store.meta(name)["revision"])
-            expected = self.headers.get("If-Match", "").strip().strip('"')
-
+        def store_it():
+            # One writer at a time (_change holds the lock): check-then-write
+            # has to be atomic, or two simultaneous pushes could both pass
+            # the revision check -- and a copy under an old key the
+            # generation check.
+            blob_format = accounts.check_blob(
+                raw, vault_id, accounts.key_generation(vault_id))
+            current = int(store.meta(vault_id)["revision"])
             if not expected:
                 # Only a first push may omit If-Match. Requiring it thereafter
                 # is what stops a client that never read from clobbering.
                 if current != 0:
-                    return self._error(
-                        428, "Include If-Match with the revision you merged "
-                             "against.")
+                    raise V2Error(428, "Include If-Match with the revision "
+                                       "you merged against.")
             elif expected == "*":
                 pass                        # explicit "I mean to overwrite"
             elif expected != str(current):
-                return self._error(
-                    409, f"Vault has moved on: server is at revision "
-                         f"{current}, you merged against {expected}. "
-                         f"Pull and merge again.")
-
+                raise V2Error(409, f"Vault has moved on: server is at revision "
+                                   f"{current}, you merged against {expected}. "
+                                   "Pull and merge again.")
             try:
-                meta = store.write(name, blob, generation, drop_history)
+                meta = store.write(vault_id, blob, noted, drop_history)
             except OSError as e:
-                return self._error(500, f"Could not store the vault: {e}")
-
-        if stored is not None:
-            stored(meta)
-        return self._send(200, meta)
+                raise V2Error(500, f"Could not store the vault: {e}") from None
+            accounts.note_vault_format(vault_id, blob_format)
+            accounts.audit(vault_id, "upload", username, address,
+                           revision=meta["revision"])
+            return 200, meta
+        return self._change(token, username, store_it,
+                            (vault_id, ROLES_THAT_WRITE))
 
     # -- API v2: SecretSpace 3 accounts -------------------------------------
     def _is_v2(self) -> bool:
@@ -2084,13 +2619,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @property
     def accounts(self) -> AccountStore:
-        # Made on first use from the 2.x store, so a server set up in code
-        # (the tests, the clients' test copies) gets v2 without extra wiring.
-        found = getattr(self.server, "accounts", None)
-        if found is None:
-            found = AccountStore(self.server.store.root)
-            self.server.accounts = found
-        return found
+        return accounts_of(self.server)
 
     def _bearer(self) -> str:
         header = self.headers.get("Authorization", "")
@@ -2107,64 +2636,79 @@ class Handler(BaseHTTPRequestHandler):
         except V2Error as e:
             return self._error(e.status, str(e))
 
+    def _within(self, limit: AddressLimit) -> None:
+        """Count one try of this address against ``limit``; 429 when it has
+        none left, before anything is read or looked up."""
+        address = self.client_address[0]
+        if limit.take(address):
+            return
+        if limit.first_refusal(address):
+            self.accounts.audit(None, "address_paused", "", address)
+        raise V2Error(429, TOO_MANY_FROM_ADDRESS)
+
+    def _open_try(self, call, failed: str, address: str) -> dict:
+        """A login or a recovery: counted against the address before anything
+        is read, off the count again when it was right, and logged as
+        ``failed`` when not -- for a pause once, not for every try in it."""
+        accounts = self.accounts
+        self._within(accounts.tries)
+        body = self._read_body(OPEN_BODY_MAX)
+        tried = body.get("username")
+        tried = tried if isinstance(tried, str) and valid_username(tried) else "?"
+        try:
+            reply = call(body, address)
+        except V2Error as e:
+            if e.status == 429:             # the name's own pause
+                accounts.tries.give_back(address, 1 - PAUSED_TRY_COST)
+            if not e.repeated:
+                accounts.audit(None, failed, tried, address, status=e.status)
+            raise
+        accounts.tries.give_back(address)
+        return reply
+
     def _v2_route(self, method, parts):
         accounts = self.accounts
         route = (method, parts[0] if parts else "", len(parts))
 
         # -- no login needed ---------------------------------------------------
+        # Limited per address: _within counts the try, and give_back takes it
+        # off the count again where it did not fail.
         if route == ("GET", "prelogin", 2):
+            self._within(accounts.lookups)
             return self._send(200, accounts.prelogin(parts[1]))
         address = self.client_address[0]
         if route == ("POST", "login", 1):
-            body = self._read_body()
-            if body is None:
-                return None
-            tried = body.get("username")
-            tried = tried if isinstance(tried, str) and valid_username(tried) else "?"
-            try:
-                reply = accounts.login(body)
-            except V2Error as e:
-                accounts.audit(None, "login_failed", tried, address,
-                               status=e.status)
-                raise
+            reply = self._open_try(accounts.login, "login_failed", address)
             accounts.audit(None, "login", reply["username"], address)
             return self._send(200, reply)
         if route == ("GET", "recovery", 2):
+            self._within(accounts.lookups)
             return self._send(200, accounts.recovery_copy(parts[1]))
         if route == ("POST", "recovery", 1):
-            body = self._read_body()
-            if body is None:
-                return None
-            tried = body.get("username")
-            tried = tried if isinstance(tried, str) and valid_username(tried) else "?"
-            try:
-                done = accounts.recover(body)
-            except V2Error as e:
-                accounts.audit(None, "recovery_failed", tried, address,
-                               status=e.status)
-                raise
+            done = self._open_try(accounts.recover, "recovery_failed", address)
             accounts.audit(None, "account_recovered", done["username"], address)
             return self._send(200, done)
         if route == ("POST", "accounts", 1):
-            # The sign-up code: the one an admin set, else the server's token
-            # (whoever was given it may make an account here, as whoever has
-            # it may sync a 2.x vault).
-            signup = accounts.signup()
-            if signup is not None and not signup["open"]:
-                return self._error(403, "Sign-up is closed on this server. "
-                                        "Ask its admin for a sign-up code.")
-            if signup is not None:
-                given = self._bearer()
-                if not hmac.compare_digest(given.encode("utf-8"),
-                                           signup["code"].encode("utf-8")):
-                    return self._error(401, "Bad or missing sign-up code.")
-            elif not self._authorised():
-                return self._error(401, "Bad or missing sign-up code (the "
-                                        "server's token).")
-            body = self._read_body()
-            if body is None:
-                return None
-            made = accounts.create_account(body)
+            self._within(accounts.tries)
+
+            def may_sign_up():
+                # The sign-up code: the one an admin set, else the server's
+                # token (whoever was given it may make an account here).
+                signup = accounts.signup()
+                if signup is not None and not signup["open"]:
+                    raise V2Error(403, "Sign-up is closed on this server. "
+                                       "Ask its admin for a sign-up code.")
+                if signup is not None:
+                    if not hmac.compare_digest(self._bearer().encode("utf-8"),
+                                               signup["code"].encode("utf-8")):
+                        raise V2Error(401, "Bad or missing sign-up code.")
+                elif not self._has_token():
+                    raise V2Error(401, "Bad or missing sign-up code (the "
+                                       "server's token).")
+            may_sign_up()
+            made = accounts.create_account(self._read_body(OPEN_BODY_MAX),
+                                           may_sign_up)
+            accounts.tries.give_back(address)
             accounts.audit(None, "account_created", made["username"], address)
             return self._send(201, made)
 
@@ -2187,48 +2731,39 @@ class Handler(BaseHTTPRequestHandler):
         if route == ("POST", "logout", 1):
             accounts.logout(token)
             return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "keyset":
+        if route == ("PUT", "me", 2) and parts[1] in (
+                "keyset", "signing-key", "pq-keys", "recovery-proof",
+                "recovery"):
             body = self._read_body()
-            if body is None:
-                return None
-            converted = accounts.change_keyset(username, body, keep_token=token)
-            accounts.audit(None, "account_converted" if converted
-                           else "password_changed", username, address)
-            return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "signing-key":
-            body = self._read_body()
-            if body is None:
-                return None
-            accounts.set_signing_key(username, body)
-            return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "pq-keys":
-            body = self._read_body()
-            if body is None:
-                return None
-            accounts.set_pq_keys(username, body)
-            return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "recovery-proof":
-            body = self._read_body()
-            if body is None:
-                return None
-            accounts.set_recovery_proof(username, body)
-            return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "recovery":
-            body = self._read_body()
-            if body is None:
-                return None
-            accounts.set_recovery_copy(username, body)
-            accounts.audit(None, "recovery_phrase_changed", username, address)
-            return self._send(200, {})
+
+            def keyset():
+                converted = accounts.change_keyset(username, body,
+                                                   keep_token=token)
+                accounts.audit(None, "account_converted" if converted
+                               else "password_changed", username, address)
+
+            def recovery():
+                accounts.set_recovery_copy(username, body)
+                accounts.audit(None, "recovery_phrase_changed", username,
+                               address)
+            change = {
+                "keyset": keyset, "recovery": recovery,
+                "signing-key": lambda: accounts.set_signing_key(username, body),
+                "pq-keys": lambda: accounts.set_pq_keys(username, body),
+                "recovery-proof":
+                    lambda: accounts.set_recovery_proof(username, body),
+            }[parts[1]]
+            return self._change(token, username, lambda: (change(), (200, {}))[1])
         if route == ("GET", "accounts", 3) and parts[2] == "public-key":
             return self._send(200, accounts.public_keys(parts[1]))
         if route == ("POST", "vaults", 1):
             body = self._read_body()
-            if body is None:
-                return None
-            made = accounts.create_vault(username, body)
-            accounts.audit(made["id"], "vault_created", username, address)
-            return self._send(201, made)
+
+            def create():
+                made = accounts.create_vault(username, body)
+                accounts.audit(made["id"], "vault_created", username, address)
+                return 201, made
+            return self._change(token, username, create)
         if parts and parts[0] == "vaults" and len(parts) in (2, 3, 4):
             vault_id = parts[1]
             tail = parts[2] if len(parts) >= 3 else ""
@@ -2241,14 +2776,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(404, "No such vault.")
             if len(parts) == 4 and tail != "members":
                 return self._error(404, "No such endpoint.")
-            owners_only = self._v2_vault_owner_call(
+            call = self._v2_vault_call(
                 method, tail, len(parts), parts[3] if len(parts) == 4 else "",
-                username)
-            if owners_only is not None:
-                if role != "owner" and not owners_only["anyone"]:
+                vault_id, username, address)
+            if call is not None:
+                if role not in call["roles"]:
                     return self._error(403, "Only an owner of this vault can "
                                             "do that.")
-                return owners_only["run"](accounts, vault_id, username, address)
+                # What the body says about a key (a wrapped one, a name sealed
+                # under it) is about the one the vault has now.
+                generation = accounts.key_generation(vault_id) \
+                    if call["keyed"] else None
+                body = (self._read_body(),) if call["body"] else ()
+                return self._change(token, username,
+                                    lambda: call["run"](*body),
+                                    (vault_id, call["roles"], generation))
             if tail == "members" and method == "GET" and len(parts) == 3:
                 return self._send(200, accounts.members(vault_id, username))
             if method == "GET" and tail in ("", "meta") and len(parts) <= 3:
@@ -2257,106 +2799,96 @@ class Handler(BaseHTTPRequestHandler):
                 if role not in ROLES_THAT_WRITE:
                     return self._error(403, "You can read this vault but not "
                                             "change it.")
-                generation = accounts.key_generation(vault_id)
-                seen = {}
-
-                def check(raw):
-                    seen["format"] = accounts.check_blob(raw, vault_id,
-                                                         generation)
-
-                def stored(meta):
-                    accounts.note_vault_format(vault_id, seen.get("format", 0))
-                    accounts.audit(vault_id, "upload", username, address,
-                                   revision=meta["revision"])
-                return self._store_blob(accounts.vaults, vault_id,
-                                        check=check, stored=stored)
+                return self._upload(token, username, vault_id, address)
         return self._error(404, "No such endpoint.")
 
-    def _v2_vault_owner_call(self, method, tail, count, member, username):
+    def _v2_vault_call(self, method, tail, count, member, vault_id, actor,
+                       address):
         """
         The calls about a vault itself rather than what is in it -- its
         name, its members, its key, its log, deleting it. Returns None for
-        anything else, or {"run": the call, "anyone": may a member who is
-        not an owner make it}.
+        anything else, or {"run": the call, which returns (status, payload),
+        "roles": who may make it, "body": whether it takes the request's
+        body, "keyed": whether that body is about the vault's present key}.
         """
-        def body_then(action):
-            def run(accounts, vault_id, actor, address):
-                body = self._read_body()
-                if body is None:
-                    return None
-                return action(accounts, vault_id, actor, address, body)
-            return run
+        accounts = self.accounts
+        owner = ("owner",)
 
-        def rename(accounts, vault_id, actor, address, body):
+        def rename(body):
             view = accounts.rename_vault(actor, vault_id, body)
             accounts.audit(vault_id, "vault_renamed", actor, address)
-            return self._send(200, view)
+            return 200, view
 
-        def delete(accounts, vault_id, actor, address):
+        def delete():
             # Logged first: the line then leaves with the vault's folder.
             accounts.audit(vault_id, "vault_deleted", actor, address)
             accounts.delete_vault(actor, vault_id)
-            return self._send(200, {})
+            return 200, {}
 
-        def put_member(accounts, vault_id, actor, address, body):
+        def put_member(body):
             done = accounts.put_member(actor, vault_id, member, body)
             accounts.audit(vault_id,
                            "member_added" if done["added"] else "member_role",
                            actor, address, member=done["username"],
                            role=done["role"])
-            return self._send(200, done)
+            return 200, done
 
-        def leave(accounts, vault_id, actor, address):
+        def leave():
             accounts.leave_vault(actor, vault_id)
             accounts.audit(vault_id, "member_left", actor, address)
-            return self._send(200, {})
+            return 200, {}
 
-        def rotate(accounts, vault_id, actor, address, body):
+        def rotate(body):
             view = accounts.rotate(actor, vault_id, body)
             accounts.audit(vault_id, "key_changed", actor, address,
                            generation=view["key_generation"],
                            removed=list(body.get("remove") or []))
-            return self._send(200, view)
+            return 200, view
 
-        def log(accounts, vault_id, actor, address):
-            return self._send(200, accounts.audit_lines(vault_id))
+        def key_sig(body):
+            accounts.set_key_sig(actor, vault_id, body)
+            return 200, {}
 
-        if (method, tail, count) == ("PUT", "name", 3):
-            return {"run": body_then(rename), "anyone": False}
-        if (method, tail, count) == ("DELETE", "", 2):
-            return {"run": delete, "anyone": False}
-        if (method, tail, count) == ("PUT", "members", 4):
-            return {"run": body_then(put_member), "anyone": False}
-        if (method, tail, count) == ("DELETE", "members", 4):
+        def key_sig_pq(body):
+            accounts.set_key_sig_pq(actor, vault_id, body)
+            return 200, {}
+
+        def refuse(status, message):
+            def run():
+                raise V2Error(status, message)
+            return run
+
+        def call(run, roles, body=False, keyed=False):
+            return {"run": run, "roles": roles, "body": body, "keyed": keyed}
+
+        what = (method, tail, count)
+        if what == ("PUT", "name", 3):
+            return call(rename, owner, body=True, keyed=True)
+        if what == ("DELETE", "", 2):
+            return call(delete, owner)
+        if what == ("PUT", "members", 4):
+            return call(put_member, owner, body=True, keyed=True)
+        if what == ("DELETE", "members", 4):
             # Only yourself; an owner removes others by changing the key.
-            if member != username:
-                return {"run": lambda *a: self._error(
+            if member != actor:
+                return call(refuse(
                     400, "Remove a member by changing the vault's key "
                          "(rotate), so they cannot read what is written "
-                         "afterwards."), "anyone": False}
-            return {"run": leave, "anyone": True}
-        if (method, tail, count) == ("POST", "rotate", 3):
-            return {"run": body_then(rotate), "anyone": False}
-        def key_sig(accounts, vault_id, actor, address, body):
-            accounts.set_key_sig(actor, vault_id, body)
-            return self._send(200, {})
-
-        def key_sig_pq(accounts, vault_id, actor, address, body):
-            accounts.set_key_sig_pq(actor, vault_id, body)
-            return self._send(200, {})
-
-        if (method, tail, count) == ("GET", "log", 3):
-            return {"run": log, "anyone": False}
-        if (method, tail, count) == ("PUT", "key-sig", 3):
-            return {"run": body_then(key_sig), "anyone": True}
+                         "afterwards."), owner)
+            return call(leave, ROLES)
+        if what == ("POST", "rotate", 3):
+            return call(rotate, owner, body=True)   # checks the key itself
+        if what == ("GET", "log", 3):
+            return call(lambda: (200, accounts.audit_lines(vault_id)), owner)
+        if what == ("PUT", "key-sig", 3):
+            return call(key_sig, ROLES, body=True, keyed=True)
         # Any member may call it; set_key_sig_pq lets only the key's signer.
-        if (method, tail, count) == ("POST", "key-sig-pq", 3):
-            return {"run": body_then(key_sig_pq), "anyone": True}
+        if what == ("POST", "key-sig-pq", 3):
+            return call(key_sig_pq, ROLES, body=True, keyed=True)
         if tail in ("name", "rotate", "log", "key-sig", "key-sig-pq") \
                 or method == "DELETE" \
                 or (tail == "members" and (count == 4 or method != "GET")):
-            return {"run": lambda *a: self._error(404, "No such endpoint."),
-                    "anyone": True}
+            return call(refuse(404, "No such endpoint."), ROLES)
         return None
 
 
@@ -2407,6 +2939,10 @@ ADMIN_MAX_FAILURES = 5
 ADMIN_FAILURE_WINDOW = 15 * 60
 ADMIN_BACKOFF_SECONDS = 30
 
+#: Addresses, and names, whose failed logins are counted at once; the ones
+#: quiet for longest make room.
+ADMIN_MAX_COUNTED = 10000
+
 ADMIN_COOKIE = "__Host-ssadmin"
 #: The login form's own token (there is no session yet to hold one).
 ADMIN_LOGIN_COOKIE = "__Host-sslogin"
@@ -2426,8 +2962,9 @@ RELEASE_REPOS = {"linux": "usermaneGermane/SecretSpace-Server-Linux",
 BACKUP_NAME = re.compile(r"secretspace-backup-\d{8}T\d{6}Z\.tar\.gz")
 
 #: The privileged helper: the only actions it takes.
-HELPER_ACTIONS = ("set-port", "set-admin-networks", "firewall-allow",
-                  "firewall-remove", "tls-new", "update", "restart")
+HELPER_ACTIONS = ("set-port", "set-admin-networks", "set-log",
+                  "firewall-allow", "firewall-remove", "tls-new", "update",
+                  "restart")
 #: set-admin-networks: at most this many networks, in at most this many
 #: characters, written with nothing but these (no space, no dash, no letter
 #: past f: nothing a command line could take for an option or a word).
@@ -2488,6 +3025,8 @@ def check_helper_request(action, args) -> list:
     - set-admin-networks CIDRS: who may open the admin page, one argument
       of comma-separated networks (check_admin_networks), as
       "10.0.0.0/8,192.168.1.0/24";
+    - set-log full|short|off DAYS: the addresses in the logs, and the days
+      the audit logs keep their lines (0 = no limit);
     - firewall-allow CIDR / firewall-remove CIDR: one IPv4 address or
       network, never everyone (/0);
     - tls-new [HOST]: a new certificate, also for HOST (an IP address or a
@@ -2515,6 +3054,11 @@ def check_helper_request(action, args) -> list:
         if len(args) != 1:
             raise ValueError("set-admin-networks takes one list of networks.")
         return [",".join(str(n) for n in check_admin_networks(args[0]))]
+    if action == "set-log":
+        if len(args) != 2:
+            raise ValueError("set-log takes full, short or off, and a number "
+                             "of days.")
+        return [check_log_addresses(args[0]), str(check_log_days(args[1]))]
     if action in ("firewall-allow", "firewall-remove"):
         if len(args) != 1 or not re.fullmatch(r"[0-9./]{7,18}", args[0]):
             raise ValueError(f"{action} takes one IPv4 address or network, "
@@ -2598,19 +3142,22 @@ def admin_moved_message(host_header: str, admin_port) -> str:
 # -- web admins --------------------------------------------------------------
 def hash_admin_password(password: str, salt: bytes = None) -> dict:
     salt = salt or os.urandom(16)
-    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt,
-                            n=ADMIN_SCRYPT["n"], r=ADMIN_SCRYPT["r"],
-                            p=ADMIN_SCRYPT["p"], maxmem=_ADMIN_MAXMEM, dklen=32)
+    with _admin_scrypt_slots:
+        digest = hashlib.scrypt(password.encode("utf-8"), salt=salt,
+                                n=ADMIN_SCRYPT["n"], r=ADMIN_SCRYPT["r"],
+                                p=ADMIN_SCRYPT["p"], maxmem=_ADMIN_MAXMEM,
+                                dklen=32)
     return {"salt": _b64(salt), "hash": _b64(digest), **ADMIN_SCRYPT}
 
 
 def admin_password_matches(password: str, stored) -> bool:
     try:
-        digest = hashlib.scrypt(password.encode("utf-8"),
-                                salt=base64.b64decode(stored["salt"]),
-                                n=int(stored["n"]), r=int(stored["r"]),
-                                p=int(stored["p"]), maxmem=_ADMIN_MAXMEM,
-                                dklen=32)
+        with _admin_scrypt_slots:
+            digest = hashlib.scrypt(password.encode("utf-8"),
+                                    salt=base64.b64decode(stored["salt"]),
+                                    n=int(stored["n"]), r=int(stored["r"]),
+                                    p=int(stored["p"]), maxmem=_ADMIN_MAXMEM,
+                                    dklen=32)
         return hmac.compare_digest(digest, base64.b64decode(stored["hash"]))
     except Exception:
         return False
@@ -2630,7 +3177,9 @@ def admin_password_problem(password, again=None) -> str:
 
 
 _admin_file_lock = threading.Lock()
-_dummy_admin_hash = []
+#: What the password of a name that is no admin is checked against: nothing
+#: has this hash, and checking takes as long as for a real one.
+_NO_ADMIN = {"salt": _b64(bytes(16)), "hash": _b64(bytes(32)), **ADMIN_SCRYPT}
 
 
 class AdminUsers:
@@ -2655,12 +3204,10 @@ class AdminUsers:
 
     def _save(self, admins: dict) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        # Made readable by its owner only (mkstemp). No chmod afterwards: root
+        # runs this too (the setup), in a folder the service may write.
         write_atomic(self.path, json.dumps({"admins": admins}, indent=2,
                                            sort_keys=True).encode("utf-8"))
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
 
     def names(self) -> list:
         return sorted(self._load(), key=str.lower)
@@ -2710,10 +3257,8 @@ class AdminUsers:
         not exist, so the answer's timing does not tell which names do."""
         record = self._load().get(name) if isinstance(name, str) else None
         stored = record.get("scrypt") if record else None
-        if not _dummy_admin_hash:
-            _dummy_admin_hash.append(hash_admin_password("\0" * 16))
         ok = admin_password_matches(password if isinstance(password, str)
-                                    else "", stored or _dummy_admin_hash[0])
+                                    else "", stored or _NO_ADMIN)
         return ok and stored is not None
 
 
@@ -2875,47 +3420,84 @@ class AdminSessions:
 class AdminLimiter:
     """Failed logins (and failed password re-asks) per address and per
     name: ADMIN_MAX_FAILURES in ADMIN_FAILURE_WINDOW, then a wait that
-    doubles with each further failure."""
+    doubles with each further failure. A try is counted before its password
+    is checked (take), so tries at the same time do not all pass."""
+
+    #: The newest failures remembered of one address or name: after so many
+    #: the wait is as long as the window.
+    MOST = ADMIN_MAX_FAILURES + 8
 
     def __init__(self, clock=time.time):
         self.clock = clock
-        self._failures = {}
+        # ("address" or "name", which) -> [times]
+        self._failures = collections.OrderedDict()
+        self._announced = {}            # the same -> the pause last logged
         self._lock = threading.Lock()
 
     @staticmethod
     def _keys(address, name):
-        keys = [("address", str(address))]
+        keys = [("address", counted_address(address))]
         if name:
             keys.append(("name", str(name).lower()))
         return keys
 
+    def _waiting(self, keys, now) -> list:
+        """[(seconds left, key, its newest failure)] of the keys that must
+        wait. Changes nothing: anyone can ask."""
+        found = []
+        for key in keys:
+            recent = [t for t in self._failures.get(key, ())
+                      if now - t < ADMIN_FAILURE_WINDOW]
+            if len(recent) >= ADMIN_MAX_FAILURES:
+                pause = min(ADMIN_FAILURE_WINDOW, ADMIN_BACKOFF_SECONDS *
+                            2 ** (len(recent) - ADMIN_MAX_FAILURES))
+                left = recent[-1] + pause - now
+                if left > 0:
+                    found.append((int(left) + 1, key, recent[-1]))
+        return found
+
     def wait(self, address, name="") -> int:
         """Seconds until another try is allowed (0: now)."""
-        now = self.clock()
-        longest = 0
         with self._lock:
-            for key in self._keys(address, name):
-                recent = [t for t in self._failures.get(key, [])
-                          if now - t < ADMIN_FAILURE_WINDOW]
-                self._failures[key] = recent
-                if len(recent) >= ADMIN_MAX_FAILURES:
-                    pause = min(ADMIN_FAILURE_WINDOW, ADMIN_BACKOFF_SECONDS *
-                                2 ** (len(recent) - ADMIN_MAX_FAILURES))
-                    left = recent[-1] + pause - now
-                    if left > 0:
-                        longest = max(longest, int(left) + 1)
-        return longest
+            return max([left for left, _, _ in self._waiting(
+                self._keys(address, name), self.clock())], default=0)
+
+    def _count(self, keys, now) -> None:
+        for key in keys:
+            recent = [t for t in self._failures.pop(key, ())
+                      if now - t < ADMIN_FAILURE_WINDOW]
+            self._failures[key] = [*recent, now][-self.MOST:]
+            self._announced.pop(key, None)
+        while len(self._failures) > ADMIN_MAX_COUNTED:
+            self._announced.pop(self._failures.popitem(last=False)[0], None)
+
+    def take(self, address, name="") -> tuple:
+        """One try, counted now: (0, False), or (the seconds to wait, whether
+        this is the first refusal of that pause: one line in the log)."""
+        now = self.clock()
+        keys = self._keys(address, name)
+        with self._lock:
+            waiting = self._waiting(keys, now)
+            if not waiting:
+                self._count(keys, now)
+                return 0, False
+            first = False
+            for _, key, since in waiting:
+                if self._announced.get(key) != since:
+                    self._announced[key] = since
+                    first = True
+            return max(left for left, _, _ in waiting), first
 
     def failed(self, address, name="") -> None:
-        now = self.clock()
+        """A failure, counted without asking whether it was allowed."""
         with self._lock:
-            for key in self._keys(address, name):
-                self._failures.setdefault(key, []).append(now)
+            self._count(self._keys(address, name), self.clock())
 
     def cleared(self, address, name="") -> None:
         with self._lock:
             for key in self._keys(address, name):
                 self._failures.pop(key, None)
+                self._announced.pop(key, None)
 
 
 # -- the helper, seen from the server --------------------------------------------
@@ -3129,10 +3711,12 @@ def read_settings_file(path) -> dict:
 # -- the page ------------------------------------------------------------------
 # The look of the SecretSpace desktop app in its dark mode ("Soft", the
 # app's DESIGN-LOOK.md): every colour is the dark half of a token of the
-# app's theme.py, named beside it; sizes are its type scale (T), space comes
-# in its steps of 4 (SP) and corners are its radii (R). Cards have no
-# outline, as in the app. Green is for the one main action of a screen and
-# for what is selected; red is for what deletes or refuses.
+# app's theme.py, named beside it, or one of the page's own two tints.
+# 5.1.8 (the owner-approved mockups A): a compact menu in sentence case,
+# cards with a thin line around them, lists with a ⋯ menu per row, names in
+# bold. Green is for the one main action of a page and for what is
+# selected; red is for what deletes, refuses or is wrong; amber for what
+# wants a look.
 ADMIN_CSS = """\
 @font-face{font-family:"Manrope";font-style:normal;font-weight:400;
 font-display:swap;src:url("/admin/fonts/Manrope-Regular.ttf") format("truetype")}
@@ -3140,12 +3724,12 @@ font-display:swap;src:url("/admin/fonts/Manrope-Regular.ttf") format("truetype")
 font-display:swap;src:url("/admin/fonts/Manrope-Bold.ttf") format("truetype")}
 :root{color-scheme:dark;
 --bg:#15161A;           /* theme.BG, the window */
---bar:#1A1C21;          /* theme.HEADER_BG, the menu on the left */
+--bar:#1A1C21;          /* theme.HEADER_BG, the menu */
 --card:#1F2127;         /* theme.CARD */
---hover:#2A2D36;        /* theme.CARD_HOVER, also a quiet button */
+--hover:#2A2D36;        /* theme.CARD_HOVER: lines in a list, a menu */
 --selected:#1F3128;     /* theme.SELECTED, the page you are on; success */
 --input:#191B20;        /* theme.INPUT_BG, a field */
---line:#2E313A;         /* theme.BORDER, lines inside a card */
+--line:#2E313A;         /* theme.BORDER, around a card or a field */
 --fg:#F0F1F4;           /* theme.TEXT */
 --muted:#A2A8B3;        /* theme.MUTED, quiet text */
 --green:#56E39F;        /* theme.GREEN, the accent */
@@ -3154,321 +3738,283 @@ font-display:swap;src:url("/admin/fonts/Manrope-Bold.ttf") format("truetype")}
 --danger:#F2766E;       /* theme.DANGER */
 --danger-hover:#FF938A; /* theme.DANGER_HOVER */
 --on-danger:#2A0603;    /* theme.ON_DANGER, text on the red */
---danger-bg:#3A2523;    /* admin page only: a red chip (Disabled) */
+--danger-bg:#3A2523;    /* admin page only: under a red message */
+--warn-bg:#3A2E14;      /* admin page only: an amber badge */
 --warn:#F2B955}         /* theme.WARN */
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
 font:14px/1.5 "Manrope","Segoe UI","DejaVu Sans",system-ui,sans-serif}
 body.app{display:flex;min-height:100vh}
-.side{flex:none;width:288px;background:var(--bar)}
-.side-in{position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;
-flex-direction:column;padding:36px 24px}
-.server{background:var(--card);border-radius:16px;padding:18px;
-margin:0 0 32px}
-.server strong{display:block;font-size:16px;line-height:1.3}
-.server span{display:block;margin-top:4px;font-size:13px;color:var(--muted);
-overflow-wrap:anywhere}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;
-margin:0 8px 1px 0;background:var(--green)}
-.side nav{display:flex;flex-direction:column;gap:32px}
-.group{display:flex;flex-direction:column;gap:6px}
-.group p{margin:0 0 2px 14px;font-size:11px;font-weight:700;
-letter-spacing:1.2px;text-transform:uppercase;color:var(--muted)}
-.group a{display:block;color:var(--muted);text-decoration:none;font-size:14px;
-font-weight:600;padding:11px 14px;border-radius:10px}
-.group a:hover{color:var(--fg);background:var(--card)}
-.group a.on,.group a.on:hover{color:var(--green);background:var(--selected)}
-.who{margin-top:auto;padding:32px 14px 0;font-size:13px;color:var(--muted)}
-.who span{display:block;overflow-wrap:anywhere}
-button.link{color:var(--green);background:transparent;padding:0;
-min-height:0;font-size:13px}
-button.link:hover{background:transparent;text-decoration:underline}
-main{flex:1;min-width:0;max-width:1184px;padding:64px 72px}
-.head{display:flex;flex-wrap:wrap;align-items:flex-end;
-justify-content:space-between;gap:16px 24px;margin:0 0 32px}
-.head form{margin:0}
-.over{margin:0 0 8px;font-size:13px;font-weight:700;color:var(--muted)}
-h1{font-size:34px;line-height:1.2;letter-spacing:-0.5px;margin:0}
-h2{font-size:17px;line-height:1.3;margin:0 0 16px}
-p{margin:0 0 12px}
+h1,h2,p,dl,dd,pre{margin:0}
+h1{font-size:32px;font-weight:700;line-height:1.1;letter-spacing:-0.3px}
+h2{font-size:17px;font-weight:700;line-height:1.3}
 a{color:var(--green)}
-.card{background:var(--card);border-radius:18px;padding:32px 34px;
-margin:0 0 20px;min-width:0}
-.card>:last-child{margin-bottom:0}
-.scroll{overflow-x:auto}
-.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;
-margin:0 0 20px}
-.tile{background:var(--card);border-radius:18px;padding:26px;min-width:0}
-.tile span,.tile small{display:block;font-size:13px;color:var(--muted)}
-.tile strong{display:block;font-size:32px;line-height:1.25;margin:6px 0 2px;
-overflow-wrap:anywhere}
-.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;
-align-items:start}
-.pair>.card{margin:0}
-.pair+.card{margin-top:20px}
-table{border-collapse:collapse;width:100%}
-th,td{text-align:left;padding:16px 12px;border-bottom:1px solid var(--line);
-vertical-align:top}
-th:first-child,td:first-child{padding-left:0}
-th:last-child,td:last-child{padding-right:0}
-tr:last-child td{border-bottom:0}
-th{color:var(--muted);font-size:12px;font-weight:700;white-space:nowrap;
-padding-top:0}
-td form.row{margin:0 0 8px;flex-wrap:nowrap}
-td form.row:last-child{margin:0}
-dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:10px 24px;
-margin:0 0 16px}
-dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
-code.hash{font-size:12px;overflow-wrap:anywhere;word-break:break-all}
-.nw{white-space:nowrap}
-.card>form.row:first-child{margin-bottom:20px}
-form.row input:not([size]){flex:1 1 200px;min-width:0;max-width:320px}
-.flash{padding:12px 16px;border-radius:12px;margin:0 0 20px;
-background:var(--selected);color:var(--fg);border:1px solid var(--green);
-white-space:pre-wrap;overflow-wrap:anywhere}
-.flash.error{background:var(--card);color:var(--danger);
-border-color:var(--danger)}
-.muted{color:var(--muted)}.warn{color:var(--warn)}
-.bad{color:var(--danger);font-weight:700}.good{color:var(--green);font-weight:700}
-p.muted{font-size:13px}
+b,strong{font-weight:700}
 code,pre{font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;
 font-size:13px}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:var(--muted)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}
+.muted{color:var(--muted)}.warn{color:var(--warn)}
+.bad{color:var(--danger);font-weight:700}.good{color:var(--green);font-weight:700}
+:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+/* the menu on the left */
+.side{flex:none;width:248px;background:var(--bar)}
+.side-in{position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;
+flex-direction:column;padding:24px 16px}
+.brand-s strong{display:block;margin:0 10px;font-size:16px;line-height:1.3}
+.brand-s span{display:block;margin:4px 10px 6px;font-size:13px;
+color:var(--muted);overflow-wrap:anywhere}
+.group{display:flex;flex-direction:column;gap:2px}
+.group p{margin:14px 10px 4px;font-size:13px;color:var(--muted)}
+.group a{display:block;padding:8px 10px;border-radius:8px;color:var(--fg);
+font-weight:600;text-decoration:none}
+.group a:hover{background:var(--card)}
+.group a.on,.group a.on:hover{color:var(--green);background:var(--selected);
+font-weight:700}
+.who{margin-top:auto;padding:20px 10px 0;display:flex;flex-wrap:wrap;
+align-items:center;gap:4px 6px;font-size:13px;color:var(--muted)}
+.who b{color:var(--fg);overflow-wrap:anywhere}
+.top{display:none}
+/* the page */
+main{flex:1;min-width:0;max-width:1120px;padding:36px 44px 48px;display:flex;
+flex-direction:column;gap:20px}
+.head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:16px}
+.head>div{flex:1 1 240px;min-width:0}
+.sub{margin:6px 0 0;color:var(--muted);max-width:76ch}
+.foot{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.foot code{color:var(--fg)}
+.flash{padding:12px 16px;border-radius:12px;background:var(--selected);
+color:var(--fg);border:1px solid var(--green);white-space:pre-wrap;
+overflow-wrap:anywhere}
+.flash.error{background:var(--danger-bg);color:var(--danger);
+border-color:var(--danger)}
+.card{display:flex;flex-direction:column;gap:12px;min-width:0;padding:20px 24px;
+background:var(--card);border:1px solid var(--line);border-radius:16px}
+.card>p.muted,.card>.muted{font-size:13px}
+.card>p.state{font-size:14px;max-width:72ch}
+.card>p b{color:var(--fg)}
+.list{min-width:0;background:var(--card);border:1px solid var(--line);
+border-radius:16px}
+.item{display:flex;flex-wrap:wrap;align-items:center;gap:12px 16px;
+padding:16px 22px;border-bottom:1px solid var(--hover)}
+.item:last-child{border-bottom:0}
+.list>p.muted{padding:18px 22px}
+.info{flex:1 1 240px;min-width:0}
+.info>strong{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;
+font-size:16px;overflow-wrap:anywhere}
+.info>span{display:block;margin-top:4px;font-size:13px;color:var(--muted);
+overflow-wrap:anywhere}
+.info b{color:var(--fg)}
+.info code{font-size:13px;font-weight:400;color:var(--muted)}
+.info .nolabel{color:var(--muted)}
+.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:6px;
+font-size:12px;font-weight:700;line-height:1.5;white-space:nowrap;
+background:var(--hover);color:var(--muted)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.you{background:var(--selected);color:var(--green)}
+/* buttons and fields */
 form{margin:0}
-form.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 12px}
-input,select{font:inherit;font-size:15px;color:var(--fg);background:var(--input);
-border:1px solid var(--line);border-radius:12px;padding:8px 12px;max-width:100%;
-min-height:40px}
-input[size]{box-sizing:content-box;min-height:0;min-width:8em}
+form.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+form.row input:not([size]){flex:1 1 200px;max-width:300px}
+form.row input.wide{flex:1 1 100%;max-width:none}
+form.row.wide{flex:1 1 100%;min-width:0}
+input,select{font:inherit;font-size:15px;font-weight:400;color:var(--fg);
+background:var(--input);
+border:1px solid var(--line);border-radius:9px;height:40px;padding:0 12px;
+max-width:100%;min-width:0}
 input::placeholder{color:var(--muted);opacity:1}
 input:focus,select:focus{border-color:var(--green)}
-button,.btn{font:inherit;font-size:13px;font-weight:700;cursor:pointer;
-color:var(--fg);background:var(--hover);border:0;border-radius:10px;
-padding:8px 16px;min-height:40px;white-space:nowrap}
-button:hover,.btn:hover{background:var(--line)}
-button.main{color:var(--on-green);background:var(--green)}
+button,.btn{font:inherit;font-size:14px;font-weight:600;cursor:pointer;
+display:inline-flex;align-items:center;justify-content:center;gap:6px;height:38px;
+padding:0 14px;border-radius:9px;border:1px solid var(--line);
+background:transparent;color:var(--fg);white-space:nowrap;text-decoration:none;
+user-select:none}
+button:hover,.btn:hover{background:var(--hover)}
+button.main{height:40px;padding:0 18px;border:0;font-weight:700;
+color:var(--on-green);background:var(--green)}
 button.main:hover{background:var(--green-hover)}
-button.danger{color:var(--on-danger);background:var(--danger)}
+button.danger{border:0;font-weight:700;color:var(--on-danger);
+background:var(--danger)}
 button.danger:hover{background:var(--danger-hover)}
-button.plain{color:var(--fg);background:transparent;border:1px solid var(--line)}
-button.plain:hover{background:var(--hover)}
-.btn.plain{background:transparent;color:var(--muted)}
-.btn.plain:hover{background:transparent;color:var(--fg)}
-:focus-visible{outline:2px solid var(--green);outline-offset:2px}
-main.alone{max-width:468px;min-height:100vh;margin:0 auto;padding:48px 24px;
-display:flex;flex-direction:column;justify-content:center}
-.brand{display:flex;flex-direction:column;align-items:center;gap:18px;
-text-align:center;margin:0 0 36px}
-.mark{display:flex;align-items:center;justify-content:center;width:56px;
-height:56px;border-radius:16px;background:var(--green);color:var(--on-green)}
-.brand h1{font-size:28px;letter-spacing:-0.4px}
-.brand p{margin:8px 0 0;font-size:14px;color:var(--muted);overflow-wrap:anywhere}
-.login{border-radius:22px;padding:40px}
-.login label{display:flex;flex-direction:column;gap:10px;margin:0 0 22px;
-font-size:13px;font-weight:600;color:var(--muted)}
-.login input{width:100%;min-height:48px;padding:0 16px}
-.login button{margin-top:8px;width:100%;min-height:50px;font-size:15px}
-.login .flash,.login p{margin:0 0 22px}
-/* 5.1.4: the pages as lists and cards (the approved mockups) */
-.sub{margin:8px 0 0;font-size:14px;line-height:1.6;color:var(--muted);
-max-width:720px}
-.btn{display:inline-flex;align-items:center;justify-content:center;
-text-decoration:none;user-select:none}
 button.red,.btn.red{color:var(--danger)}
 button:disabled,button:disabled:hover{opacity:.5;cursor:not-allowed;
-background:var(--hover)}
+background:transparent}
+button.link{height:auto;padding:0;border:0;font-size:13px;font-weight:700;
+color:var(--green);background:transparent}
+button.link:hover{background:transparent;text-decoration:underline}
+.btn.icon{width:40px;padding:0;font-size:16px;line-height:1}
+.btn.plain{border-color:transparent;color:var(--muted)}
+.btn.plain:hover{background:transparent;color:var(--fg)}
 summary{list-style:none;cursor:pointer}
 summary::-webkit-details-marker{display:none}
-details[open]>summary.btn{background:var(--line)}
-.chip{display:inline-flex;align-items:center;height:26px;padding:0 10px;
-border-radius:13px;font-size:12px;font-weight:600;white-space:nowrap;
-background:var(--hover);color:var(--muted)}
-.chip.ok{background:var(--selected);color:var(--green)}
-.chip.bad{background:var(--danger-bg);color:var(--danger)}
-.av{flex:none;display:flex;align-items:center;justify-content:center;
-width:44px;height:44px;border-radius:50%;background:var(--hover);
-color:var(--green);font-size:16px;font-weight:700}
-.list{background:var(--card);border-radius:18px;padding:8px 0;margin:0 0 20px;
-min-width:0}
-.item{display:flex;flex-wrap:wrap;align-items:center;gap:20px;
-padding:22px 32px;border-bottom:1px solid var(--hover)}
-.item:last-child{border-bottom:0}
-.list>p.muted{margin:0;padding:22px 32px;font-size:14px}
-.info{flex:1 1 260px;min-width:0;display:flex;flex-direction:column;gap:6px}
-.info strong{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;
-font-size:15px;overflow-wrap:anywhere}
-.info span{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
-.acts{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
-.acts form{margin:0}
-.panel{display:none;flex:1 1 100%;flex-wrap:wrap;align-items:center;gap:14px;
-margin-top:4px;padding:20px 22px;border-radius:14px;background:var(--bg)}
+details[open]>summary.btn{background:var(--hover)}
+.acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+/* a row's menu (a <details>: it works without the script) */
+.menu{position:relative}
+.pop{position:absolute;right:0;top:calc(100% + 6px);z-index:5;width:260px;
+display:flex;flex-direction:column;padding:6px;border-radius:12px;
+background:var(--hover);border:1px solid var(--line)}
+.pop form{display:block}
+.pop>a,.pop>button,.pop>form>button,.pop>details>summary{display:flex;width:100%;
+justify-content:flex-start;height:38px;padding:0 12px;border:0;border-radius:8px;
+font-weight:600;color:var(--fg);background:transparent;text-decoration:none}
+.pop>a:hover,.pop>form>button:hover,.pop>details>summary:hover{
+background:var(--line)}
+.pop>button:disabled:hover{background:transparent}
+.pop .red,.pop>details>summary.red{color:var(--danger)}
+.pop hr{height:1px;margin:4px 6px;border:0;background:var(--line)}
+.pop>p{padding:6px 12px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.pop>p code{color:var(--fg);word-break:break-all}
+/* a panel under its row or card, shown while its toggle is open */
+.panel{display:none;flex:1 1 100%;flex-wrap:wrap;align-items:center;gap:12px 14px;
+padding:16px 18px;border-radius:12px;background:var(--input)}
 .hold:has(details.p1[open]) .panel.p1,
 .hold:has(details.p2[open]) .panel.p2,
 .hold:has(details.p3[open]) .panel.p3{display:flex}
+.hold:has(details.p1[open]) .menu>.pop,
+.hold:has(details.p2[open]) .menu>.pop,
+.hold:has(details.p3[open]) .menu>.pop{display:none}
 @supports not selector(:has(a)){.panel{display:flex}}
-.panel>p{flex:1 1 320px;margin:0;font-size:13px;line-height:1.6;
-color:var(--muted)}
-.panel b{color:var(--fg);font-weight:600}
-.panel form.row{margin:0;flex:1 1 auto}
-.panel form.row:only-of-type{flex:0 1 auto}
-.panel input:not([size]){max-width:220px}
-.panel form.wide{flex:1 1 100%;min-width:0}
-.panel input.wide{box-sizing:border-box;flex:1 1 100%;width:100%;max-width:none;min-width:0}
+.panel>p{flex:1 1 100%;font-size:13px;line-height:1.6;color:var(--muted)}
+.panel>p.title{font-size:14px;color:var(--fg);font-weight:700}
+.panel b{color:var(--fg)}
+.panel form.row{flex:0 1 auto}
+.panel form.row.wide{flex:1 1 100%}
 .find{margin:0}
-.find input{width:280px;max-width:100%;min-height:44px;padding:0 16px;
-font-size:14px}
-.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;
-margin:0 0 20px}
-.vault{display:flex;flex-direction:column;gap:20px;min-width:0;
-background:var(--card);border-radius:18px;padding:28px 30px}
-.top{display:flex;flex-wrap:wrap;align-items:center;
-justify-content:space-between;gap:12px}
-.top code{font-size:14px;color:var(--fg)}
-.name{display:flex;flex-direction:column;gap:4px;min-width:0}
-.name h2{margin:0;overflow-wrap:anywhere}
-.name h2+code{font-size:12px;color:var(--muted)}
-.name .muted{font-size:12px}
-.people{display:flex;align-items:center;gap:14px;min-width:0}
-.faces{display:flex;flex:none}
-.faces .av{width:34px;height:34px;margin-right:-8px;font-size:13px;
-border:2px solid var(--card)}
-.people>span{min-width:0;padding-left:10px;font-size:13px;line-height:1.5;
-color:var(--muted);overflow-wrap:anywhere}
-.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;
-padding-top:18px;border-top:1px solid var(--hover)}
-.facts span,.facts small{display:block;font-size:12px;color:var(--muted)}
-.facts strong{display:block;margin:4px 0 0;font-size:14px;font-weight:600;
-overflow-wrap:anywhere}
-.vault .panel{margin:0}
-.big{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;
-gap:32px;padding:40px 44px}
-.big .txt{flex:1 1 420px;min-width:0;display:flex;flex-direction:column;gap:16px}
-.big .txt p{margin:0;max-width:460px;font-size:14px;line-height:1.6;
-color:var(--muted)}
-.state{display:inline-flex;align-items:center;font-size:13px;font-weight:700;
+.find input{width:280px;max-width:100%}
+/* Status */
+.health{gap:16px;padding:22px 24px}
+.title{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.title h2{flex:1 1 200px;font-size:22px}
+.lamp{flex:none;width:12px;height:12px;border-radius:50%;background:var(--green)}
+.lamp.warn{background:var(--warn)}
+.lamp.bad{background:var(--danger)}
+.checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 28px}
+.check{display:flex;gap:10px;min-width:0}
+.check>i{flex:none;width:14px;font-style:normal;font-weight:700;
 color:var(--green)}
-.state.off{color:var(--danger)}
-.state.off .dot{background:var(--danger)}
-.code{font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;
-font-size:40px;font-weight:700;line-height:1.25;letter-spacing:6px;
-word-break:break-all}
-.code.word{font-family:inherit;font-size:30px;letter-spacing:-0.4px}
-form.stackform+p{margin:20px 0 0}
-.stack{display:flex;flex-direction:column;gap:12px}
-.stack form{margin:0}
-.stack button,.stack .btn{width:100%;min-height:44px;font-size:14px}
-.card h2+.sub,.card .lead{margin:-10px 0 18px;font-size:14px}
-.split{display:flex;flex-wrap:wrap;align-items:flex-start;gap:20px;
-margin:0 0 20px}
-.split>.list{flex:3 1 420px;margin:0}
-.split>.card{flex:2 1 300px;margin:0;padding:32px}
-.split .item{padding:22px 30px;gap:18px}
-form.stackform label{display:flex;flex-direction:column;gap:10px;margin:0 0 20px;
-font-size:13px;font-weight:600;color:var(--muted)}
-form.stackform input{width:100%;max-width:none;min-height:46px;font-size:14px}
-form.stackform button{width:100%;min-height:46px;font-size:14px}
-.logcard{padding:24px 30px 10px}
-.logbar{display:flex;flex-wrap:wrap;align-items:center;
-justify-content:space-between;gap:16px;padding:0 0 14px}
-.seg{display:flex;flex-wrap:wrap;gap:4px;padding:4px;border-radius:12px;
-background:var(--bg)}
-.seg a{display:inline-flex;align-items:center;height:36px;padding:0 14px;
-border-radius:10px;font-size:13px;font-weight:600;text-decoration:none;
-color:var(--muted)}
+.check.c-warn>i{color:var(--warn)}
+.check.c-bad>i{color:var(--danger)}
+.check b{display:block}
+.check span{display:block;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.split{display:flex;flex-wrap:wrap;align-items:flex-start;gap:18px}
+.split>.card{flex:3 1 420px}
+.counts{flex:2 1 260px;display:flex;flex-direction:column;gap:12px}
+.count{display:block;padding:16px 20px;border-radius:16px;text-decoration:none;
+color:var(--fg);background:var(--card);border:1px solid var(--line)}
+.count:hover{background:var(--hover)}
+.count strong{font-size:26px;line-height:1.2}
+.count span{color:var(--muted)}
+dl.facts{display:grid;grid-template-columns:150px minmax(0,1fr)}
+dl.facts dt,dl.facts dd{padding:8px 0;border-top:1px solid var(--hover)}
+dl.facts dt{padding-right:16px;color:var(--muted)}
+dl.facts dd{overflow-wrap:anywhere}
+details.fold{padding:14px 22px;background:var(--card);border:1px solid var(--line);
+border-radius:16px}
+details.fold>summary{font-weight:700}
+details.fold>summary::before{content:"\\25B8\\00A0\\00A0"}
+details.fold[open]>summary::before{content:"\\25BE\\00A0\\00A0"}
+details.fold[open]>summary{margin-bottom:12px}
+details.fold>p{margin:0 0 12px;font-size:13px;color:var(--muted)}
+details.fold>form{margin:0 0 10px}
+/* Log */
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.seg{display:flex;flex-wrap:wrap;gap:4px;padding:4px;border-radius:11px;
+background:var(--input);border:1px solid var(--line)}
+.seg a{display:inline-flex;align-items:center;height:34px;padding:0 12px;
+border-radius:8px;font-weight:600;text-decoration:none;color:var(--muted)}
 .seg a:hover{color:var(--fg)}
-.seg a.on{background:var(--selected);color:var(--green)}
-.logbar form{margin:0}
-.logbar input{width:260px;max-width:100%;min-height:42px;padding:0 16px;
-font-size:14px}
-.ev{display:grid;grid-template-columns:24px 150px minmax(0,1fr) 140px;
-align-items:center;gap:16px;padding:16px 0;border-top:1px solid var(--hover);
-font-size:14px}
-.ev>i{width:10px;height:10px;border-radius:50%;background:var(--muted)}
-.ev>i.ok{background:var(--green)}
-.ev>i.bad{background:var(--danger)}
-.ev>time,.ev .what,.ev small{color:var(--muted)}
-.ev>span{min-width:0;overflow-wrap:anywhere}
-.ev small{display:block;font-size:12px}
-.ev>code{text-align:right;color:var(--muted);overflow-wrap:anywhere}
-.logcard>p.muted{margin:0;padding:16px 0;border-top:1px solid var(--hover)}
-.inset{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;
-margin:0 0 18px}
-.inset div{background:var(--bg);border-radius:14px;padding:18px;min-width:0}
-.inset span,.kv span{display:block;font-size:12px;color:var(--muted)}
-.inset strong{display:block;margin-top:6px;font-size:26px;line-height:1.2}
-.cardhead{display:flex;flex-wrap:wrap;align-items:baseline;
-justify-content:space-between;gap:6px 12px;margin:0 0 18px}
-.cardhead h2{margin:0}
-.cardhead strong.good,.cardhead strong.bad{font-size:13px}
-.kv{margin:0 0 18px;min-width:0}
-.kv div{margin-top:6px;font-size:15px;overflow-wrap:anywhere}
-.kv code{font-size:12px;line-height:1.6;color:var(--muted);word-break:break-all}
-.chips{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px;
-margin:0 0 20px}
-details.src summary{display:inline-flex;align-items:center;gap:12px;height:40px;
-padding:0 8px 0 16px;border-radius:20px;background:var(--bg);color:var(--fg);
-font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;font-size:14px}
+.seg a.on{font-weight:700;color:var(--fg);background:var(--hover)}
+.bar form{flex:1 1 220px;display:flex}
+.bar input{flex:1}
+.days{padding:6px 22px 12px}
+.days h2{margin:14px 0 6px;font-size:13px;color:var(--muted)}
+.days>p.muted{padding:12px 0}
+.ev{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 16px;padding:9px 0;
+border-top:1px solid var(--hover)}
+.ev>time{flex:none;width:52px;color:var(--muted)}
+.ev>p{flex:1 1 300px;min-width:0;overflow-wrap:anywhere}
+.ev small{font-size:12px;color:var(--muted)}
+.ev>.addr{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.ev>em{flex:none;min-width:56px;text-align:right;font-style:normal;font-size:13px;
+font-weight:700;color:var(--danger)}
+/* Sign-up, Web admins, Backups */
+.code{font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;
+font-weight:700;color:var(--fg);word-break:break-all}
+.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
+.fields label,form.login label{display:flex;flex-direction:column;gap:6px;
+font-size:13px;font-weight:700}
+.fields input{width:100%}
+form.stack{display:flex;flex-direction:column;align-items:flex-start;gap:14px}
+form.stack .fields{align-self:stretch}
+.stats{flex-direction:row;flex-wrap:wrap;gap:16px 40px}
+.stats span{display:block;font-size:13px;color:var(--muted)}
+.stats strong{display:block;margin-top:4px;font-size:22px}
+/* Network and HTTPS */
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;
+align-items:start}
+.card h2 .lamp{display:inline-block;width:9px;height:9px;margin:0 0 2px 10px}
+dl.kv{display:grid;grid-template-columns:max-content minmax(0,1fr)}
+dl.kv dt,dl.kv dd{padding:6px 0;border-top:1px solid var(--hover)}
+dl.kv dt{padding-right:24px;color:var(--muted)}
+dl.kv dd{font-weight:700;overflow-wrap:anywhere}
+dl.kv code{font-weight:400;word-break:break-all}
+details.more>summary{font-size:13px;color:var(--muted);text-decoration:underline}
+details.more[open]>summary{margin-bottom:8px}
+.chips{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
+.chip,details.src summary{display:inline-flex;align-items:center;gap:8px;
+height:34px;padding:0 12px;border-radius:17px;font-weight:600;color:var(--fg);
+background:var(--input);border:1px solid var(--line)}
+details.src summary{padding:0 5px 0 12px}
 details.src summary i{display:flex;align-items:center;justify-content:center;
-width:28px;height:28px;border-radius:50%;background:var(--hover);
-color:var(--muted);font-style:normal;font-size:14px}
-details.src summary:hover i,details.src[open] summary i{background:var(--line);
-color:var(--fg)}
+width:24px;height:24px;border-radius:12px;font-style:normal;color:var(--fg);
+background:var(--hover)}
+details.src summary:hover i,details.src[open] summary i{background:var(--line)}
 details.src[open]{flex:1 1 100%}
 details.src .panel{display:flex;margin-top:10px}
-.tiles.three{grid-template-columns:repeat(3,minmax(0,1fr))}
-.list.pad{padding:10px 30px}
-.list.pad .item{padding:20px 0;gap:18px}
-.ico{flex:none;display:flex;align-items:center;justify-content:center;width:40px;
-height:40px;border-radius:12px;background:var(--bg);color:var(--green)}
-.info code{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
-.size{min-width:80px;text-align:right;font-size:14px;color:var(--muted)}
-.foot{font-size:13px;line-height:1.6;color:var(--muted)}
-@media (max-height:820px) and (min-width:901px){
-.side-in{padding:24px}
-.server{margin:0 0 20px}
-.side nav{gap:16px}
-.group{gap:2px}
-.group a{padding:8px 14px}
-.who{padding-top:20px}
+.chips>details>summary.btn{height:34px;border-radius:17px}
+.chips+.panel{margin-top:4px}
+/* Log in */
+main.alone{max-width:468px;min-height:100vh;margin:0 auto;padding:48px 24px;
+justify-content:center;gap:22px}
+.brand{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:700}
+.brand svg{flex:none;color:var(--green)}
+.hello h1{font-size:36px;line-height:1.05}
+.hello p{margin-top:8px;color:var(--muted);overflow-wrap:anywhere}
+form.login{display:flex;flex-direction:column;gap:22px}
+form.login input{width:100%;height:46px}
+form.login button{width:100%;height:50px;font-size:16px}
+.forgot{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.forgot code{color:var(--fg)}
+@media (max-width:1100px){
+main{padding:32px 32px 44px}
+.grid2{grid-template-columns:minmax(0,1fr)}
 }
-@media (max-width:1280px){
-main{padding:48px 40px}
-.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
-.pair{grid-template-columns:minmax(0,1fr)}
-.ev{grid-template-columns:24px 120px minmax(0,1fr) 120px}
-}
+/* A phone: a top bar with a Menu instead of the menu on the left. */
 @media (max-width:900px){
 body.app{flex-direction:column}
-.side{width:auto}
-.side-in{height:auto;position:static;overflow:visible;padding:20px}
-.server{margin:0 0 20px}
-.side nav{flex-direction:row;flex-wrap:wrap;gap:12px 20px}
-.group{flex-direction:row;flex-wrap:wrap;align-items:center;gap:4px}
-.group p{flex-basis:100%;margin:0 0 2px 10px}
-.group a{padding:8px 10px}
-.who{margin-top:16px;padding:16px 10px 0;display:flex;flex-wrap:wrap;
-gap:4px 16px;align-items:center}
-main{padding:24px}
-.card{padding:24px 20px}
-.tile{padding:20px}
-.tile strong{font-size:26px}
-h1{font-size:28px}
-.grid,.tiles.three,.inset{grid-template-columns:minmax(0,1fr)}
-.item{padding:18px 20px;gap:14px}
-.info{flex-basis:180px}
-.list.pad{padding:6px 20px}
-.split .item{padding:18px 20px}
-.split>.card{padding:24px 20px}
-.big{padding:28px 22px;gap:24px}
-.code{font-size:26px;letter-spacing:2px}
-.vault{padding:24px 20px}
-.head>form,.find,.find input,.logbar form,.logbar input{width:100%}
-.ev{grid-template-columns:10px minmax(0,1fr);gap:4px 12px;align-items:start}
-.ev>i{margin-top:6px;grid-row:span 3}
-.ev>time,.ev>span,.ev>code{grid-column:2}
-.ev>code{text-align:left}
-.logcard{padding:20px 20px 6px}
-.size{min-width:0}
+.side{display:none}
+.top{position:sticky;top:0;z-index:10;display:flex;align-items:center;
+justify-content:space-between;gap:12px;padding:10px 20px;background:var(--bar);
+border-bottom:1px solid var(--line)}
+.top>div{min-width:0}
+.top>div strong{display:block;font-size:15px;line-height:1.3}
+.top>div span{display:block;font-size:13px;color:var(--muted)}
+.navpop{position:absolute;left:0;right:0;top:100%;max-height:calc(100vh - 64px);
+overflow-y:auto;padding:4px 20px 20px;background:var(--bar);
+border-bottom:1px solid var(--line)}
+.navpop nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+.navpop .who{padding:16px 10px 0}
+main{padding:20px 20px 40px;gap:16px}
+h1{font-size:26px}
+.card{padding:18px}
+.item{padding:14px 18px}
+.list>p.muted{padding:16px 18px}
+.checks,.fields{grid-template-columns:minmax(0,1fr)}
+dl.facts{grid-template-columns:110px minmax(0,1fr)}
+.head>form,.find,.find input{width:100%}
+.days{padding:4px 18px 10px}
+.ev>em{min-width:0;text-align:left}
+.pop{width:min(260px,calc(100vw - 40px))}
 }
 """
 
@@ -3479,13 +4025,13 @@ h1{font-size:28px}
 ADMIN_CONTRAST = (
     [(fg, bg) for fg in ("--fg", "--muted", "--green", "--danger", "--warn")
      for bg in ("--bg", "--bar", "--card", "--input")] +
-    [("--fg", "--hover"), ("--muted", "--hover"),     # quiet button, hover
-     ("--fg", "--line"),                              # a quiet button, hovered
-     ("--muted", "--line"),                           # a source's x, hovered
-     ("--danger", "--hover"), ("--danger", "--line"),  # Delete..., and hovered
-     ("--green", "--hover"),                          # an initial (avatar)
-     ("--danger", "--danger-bg"),                     # the Disabled chip
-     ("--fg", "--selected"), ("--green", "--selected"),   # page on, success
+    [("--fg", "--hover"), ("--muted", "--hover"),     # a menu, a quiet hover
+     ("--fg", "--line"), ("--muted", "--line"),       # a menu item, hovered
+     ("--danger", "--hover"), ("--danger", "--line"),  # Delete... in a menu
+     ("--green", "--hover"),                          # a link in a menu
+     ("--danger", "--danger-bg"),                     # an error message
+     ("--warn", "--warn-bg"),                         # Not post-quantum yet
+     ("--fg", "--selected"), ("--green", "--selected"),   # page on, You
      ("--on-green", "--green"), ("--on-green", "--green-hover"),
      ("--on-danger", "--danger"), ("--on-danger", "--danger-hover")])
 
@@ -3526,7 +4072,9 @@ def admin_asset(name: str):
 
 
 ADMIN_JS = """\
-// SecretSpace Server admin page: asks before a form with data-confirm.
+// SecretSpace Server admin page. Every page works without this script: it
+// only asks before a form with data-confirm, closes what is open, and
+// copies the sign-up code.
 document.addEventListener("submit", function (event) {
   var question = event.target.getAttribute("data-confirm");
   if (question && !window.confirm(question)) {
@@ -3552,6 +4100,29 @@ document.addEventListener("click", function (event) {
     d.open = false;
   });
 });
+// The menus (a row's ... and the phone's Menu): a click outside one, or
+// Escape, closes it; an action in it that opens a panel closes it too.
+function closeMenus(keep) {
+  document.querySelectorAll("details.menu[open], details.navm[open]").forEach(
+    function (menu) {
+      if (!keep || !menu.contains(keep)) {
+        menu.open = false;
+      }
+    });
+}
+document.addEventListener("click", function (event) {
+  closeMenus(event.target);
+  var pick = event.target.closest ? event.target.closest(".pop summary") : null;
+  if (pick) {
+    var menu = pick.closest("details.menu");
+    window.setTimeout(function () { menu.open = false; }, 0);
+  }
+});
+document.addEventListener("keydown", function (event) {
+  if (event.key === "Escape") {
+    closeMenus(null);
+  }
+});
 // Copy code (sign-up): the button stays hidden without this script.
 document.querySelectorAll("button[data-copy]").forEach(function (button) {
   var label = button.textContent;
@@ -3572,17 +4143,22 @@ document.querySelectorAll("button[data-copy]").forEach(function (button) {
 });
 """
 
-#: The menu on the left (5.1.3): its groups, and the pages in each.
+#: The menu (5.1.3; 5.1.8 in sentence case): its groups, and the pages in
+#: each.
 ADMIN_GROUPS = (
     ("Overview", (("status", "Status"), ("log", "Log"))),
     ("People", (("accounts", "Accounts"), ("signup", "Sign-up"),
                 ("admins", "Web admins"))),
     ("Data", (("vaults", "Vaults"), ("backups", "Backups"))),
-    ("System", (("network", "Network & HTTPS"),)))
+    ("System", (("network", "Network and HTTPS"),)))
 ADMIN_NAV = tuple(page for _, pages in ADMIN_GROUPS for page in pages)
-#: The group each page is in, for the small line above its title.
-ADMIN_GROUP_OF = {key: group for group, pages in ADMIN_GROUPS
-                  for key, _ in pages}
+
+#: Status: the disk is a problem above this share in use, the certificate
+#: from this many days before it runs out, the newest backup when it is
+#: older than this many days.
+DISK_FULL_PERCENT = 85
+CERT_SOON_DAYS = 30
+BACKUP_OLD_DAYS = 7
 
 
 def _e(value) -> str:
@@ -3590,12 +4166,22 @@ def _e(value) -> str:
 
 
 def _size(n) -> str:
-    n = float(n or 0)
-    for unit in ("bytes", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
-            return f"{int(n)} bytes" if unit == "bytes" else f"{n:.1f} {unit}"
+    """A size as people read it, never in bytes: "0 KB", "1 KB" (for
+    anything under it), "18 KB", "1.2 MB", "66.9 GB"."""
+    try:
+        n = max(0, int(n or 0))
+    except (TypeError, ValueError):
+        n = 0
+    if n == 0:
+        return "0 KB"
+    if n < 1024 * 1024:
+        return f"{min(1023, max(1, round(n / 1024)))} KB"
+    n = n / (1024 * 1024)
+    for unit in ("MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
         n /= 1024
-    return ""
+    return f"{n:.1f} TB"
 
 
 def _time_left(seconds) -> str:
@@ -3613,26 +4199,15 @@ def _time_left(seconds) -> str:
     return f"{days} day{'s' if days != 1 else ''}"
 
 
-def _when(text) -> str:
-    """A stored time ("2026-12-09T13:53:40Z") for a table cell, escaped:
-    it may break between the date and the time, never inside either."""
-    text = str(text)
-    if re.fullmatch(r"\d{4}-\d\d-\d\dT\S+", text):
-        return (f'<span class="nw">{_e(text[:10])}</span><wbr>'
-                f'<span class="nw">{_e(text[10:])}</span>')
-    return _e(text)
-
-
-def _duration(seconds) -> str:
-    seconds = int(max(0, seconds))
-    days, rest = divmod(seconds, 86400)
-    hours, rest = divmod(rest, 3600)
-    minutes = rest // 60
-    if days:
-        return f"{days} d {hours} h"
-    if hours:
-        return f"{hours} h {minutes} min"
-    return f"{minutes} min"
+def _how_long(seconds) -> str:
+    """A span of time in words: "under a minute", "1 minute", "35
+    minutes", "2 hours", "13 days"."""
+    seconds = max(0, int(seconds or 0))
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size:
+            n = seconds // size
+            return f"{n} {unit}{'s' if n != 1 else ''}"
+    return "under a minute"
 
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
@@ -3652,6 +4227,14 @@ def _date(at, now) -> str:
     """"3 Dec", or "3 Dec 2025" in another year."""
     text = f"{at.day} {_MONTHS[at.month - 1]}"
     return text if at.year == now.year else f"{text} {at.year}"
+
+
+def _full_date(text) -> str:
+    """A stored time as a date with its year (not escaped): "3 Mar 2028"."""
+    at = _parse_at(text)
+    if at is None:
+        return str(text or "")
+    return f"{at.day} {_MONTHS[at.month - 1]} {at.year}"
 
 
 def _ago(text, now=None) -> str:
@@ -3691,6 +4274,52 @@ def _stamp(text, now=None) -> str:
     return f"{_date(at, now)} {clock}"
 
 
+def _said(text, now=None) -> str:
+    """_stamp inside a sentence (not escaped): "today 15:32", "yesterday
+    21:17", "8 Dec 18:40"."""
+    found = _stamp(text, now)
+    if found.startswith(("Today ", "Yesterday ")):
+        return found[:1].lower() + found[1:]
+    return found
+
+
+def _day(text, now=None) -> str:
+    """The day of a stored time (not escaped): "Today", "Yesterday", "3
+    Dec", "3 Dec 2025"; "Undated" for a line without a time."""
+    at = _parse_at(text)
+    if at is None:
+        return "Undated"
+    now = now or datetime.now(timezone.utc)
+    days = (now.date() - at.date()).days
+    if days == 0:
+        return "Today"
+    if days == 1:
+        return "Yesterday"
+    return _date(at, now)
+
+
+def _on_day(text, now=None) -> str:
+    """The day inside a sentence (not escaped): "today", "yesterday",
+    "on 3 Dec"."""
+    found = _day(text, now)
+    if found in ("Today", "Yesterday"):
+        return found.lower()
+    return "on " + found if _parse_at(text) else str(text or "")
+
+
+def _bare_day(text, now=None) -> str:
+    """The day after "since" (not escaped): "today", "yesterday", "3 Dec"."""
+    found = _day(text, now)
+    return found.lower() if found in ("Today", "Yesterday") else (
+        found if _parse_at(text) else str(text or ""))
+
+
+def _clock(text, now=None) -> str:
+    """The clock time of a stored time (not escaped): "15:31"."""
+    at = _parse_at(text)
+    return at.strftime("%H:%M") if at else str(text or "")
+
+
 def _time(text, how=_ago) -> str:
     """A stored time for the page: as people say it, the exact time in the
     tooltip and in datetime=. Escaped."""
@@ -3700,13 +4329,154 @@ def _time(text, how=_ago) -> str:
             f"{_e(how(text))}</time>")
 
 
-def _initial(name) -> str:
-    return _e((str(name or "?")[:1] or "?").upper())
+def _names(parts) -> str:
+    """"bob", "bob and dave", "bob, carol and dave": ``parts`` as they are
+    (escape them first)."""
+    parts = list(parts)
+    if len(parts) <= 1:
+        return "".join(parts)
+    return ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
-def _chip(text, look: str = "") -> str:
-    """A small rounded label: quiet, "ok" (green) or "bad" (red)."""
-    return f'<span class="chip{" " + look if look else ""}">{_e(text)}</span>'
+def _plural(n, word, words=None) -> str:
+    """"1 vault", "3 vaults"."""
+    return f"{n} {word if n == 1 else (words or word + 's')}"
+
+
+#: The apps, in the order Status names them.
+_APP_NAMES = (("windows", "Windows"), ("linux", "Linux"),
+              ("android", "Android"), ("ios", "iPhone"))
+
+
+def _short_version(text) -> str:
+    """"5.0.0" as people say it, "5.0"; "5.1.2" stays."""
+    parts = str(text).split(".")
+    if len(parts) == 3 and parts[2] == "0":
+        return ".".join(parts[:2])
+    return str(text)
+
+
+def apps_served(minimum=None) -> str:
+    """Which apps this server serves, in words (not escaped): "Windows,
+    Linux, Android and iPhone from 5.0"."""
+    minimum = MIN_CLIENT if minimum is None else minimum
+    names = dict(_APP_NAMES)
+    order = [key for key, _ in _APP_NAMES] + sorted(
+        key for key in minimum if key not in names)
+    by_version = {}
+    for key in order:
+        if key in minimum:
+            by_version.setdefault(_short_version(minimum[key]), []).append(
+                names.get(key, key))
+    return "; ".join(f"{_names(apps)} from {version}"
+                     for version, apps in by_version.items())
+
+
+def platform_words() -> str:
+    """The system the server runs on, as people name it (not escaped):
+    "Ubuntu 26.04 · Python 3.13", "Windows 11 · Python 3.13"."""
+    system = ""
+    if os.name == "nt":
+        system = f"Windows {platform.release()}".strip()
+    else:
+        try:
+            with open("/etc/os-release", encoding="utf-8") as f:
+                fields = dict(line.rstrip("\n").split("=", 1) for line in f
+                              if "=" in line and not line.startswith("#"))
+            system = " ".join(fields.get(key, "").strip().strip('"')
+                              for key in ("NAME", "VERSION_ID")).strip()
+        except (OSError, ValueError, UnicodeDecodeError):
+            system = ""
+        system = system or f"{platform.system()} {platform.release()}".strip()
+    python = ".".join(platform.python_version_tuple()[:2])
+    return f"{system} · Python {python}" if system else f"Python {python}"
+
+
+def health_checks(started_at="", started=None, https=False, cert=None,
+                  backups=(), disk=None, update=None, now=None) -> list:
+    """
+    The checks of Status's health panel, from what the server itself knows:
+    each {"look": "ok", "warn" or "bad", "title", "detail"} (plain text).
+    ``cert``: certificate_facts(); ``backups``: list_backups(), newest
+    first; ``disk``: (total, free) bytes or None; ``update``: the last check
+    for an update or None.
+    """
+    now = now or datetime.now(timezone.utc)
+    checks = []
+
+    def check(look, title, detail=""):
+        checks.append({"look": look, "title": title, "detail": detail})
+    # Sync: this page runs in the sync server's own process.
+    since = _parse_at(started_at)
+    if since is not None:
+        ran = (now.timestamp() - started) if started else \
+            (now - since).total_seconds()
+        check("ok", "Sync is running",
+              f"Since {_said(started_at, now)} ({_how_long(ran)})")
+    else:
+        check("ok", "Sync is running", "Its start time is not known.")
+    # HTTPS and its certificate.
+    cert = cert or {}
+    if not https:
+        check("bad", "HTTPS is off",
+              "Turn it on on the server: " + setup_command("tls on"))
+    elif cert.get("expires_at") is None:
+        check("warn", "HTTPS is on", "The certificate's expiry is not known.")
+    else:
+        left = cert["expires_at"] - now.timestamp()
+        on = _full_date(cert.get("expires", ""))
+        if left <= 0:
+            check("bad", "The certificate has expired",
+                  f"On {on}. Make a new one on Network and HTTPS.")
+        elif left <= CERT_SOON_DAYS * 86400:
+            check("bad", f"The certificate expires in {_time_left(left)}",
+                  f"On {on}. Make a new one on Network and HTTPS.")
+        else:
+            check("ok", "HTTPS is on", f"Pinned certificate, valid until {on}")
+    # The newest backup.
+    backups = list(backups or ())
+    kept = _plural(len(backups), "backup") + " kept"
+    at = _parse_at(backups[0]["at"]) if backups else None
+    if not backups:
+        check("warn", "No backup yet", "Make one on Backups.")
+    elif at is None:
+        check("warn", "The last backup's time is not known", kept)
+    else:
+        days = (now.date() - at.date()).days
+        if days > BACKUP_OLD_DAYS:
+            check("warn", f"Last backup {_date(at, now)}",
+                  f"{days} days ago · {kept}")
+        else:
+            day = _day(backups[0]["at"], now)
+            check("ok", "Backed up " + (day.lower() if days <= 1 else day),
+                  f"{at.strftime('%H:%M')} · {kept}")
+    # The disk the store is on.
+    if not disk or not disk[0]:
+        check("warn", "Disk use not known", "The server could not read it.")
+    else:
+        total, free = disk
+        used = 100.0 * (total - free) / total
+        detail = f"{_size(free)} free of {_size(total)}"
+        if used > DISK_FULL_PERCENT:
+            check("bad", f"Disk {int(round(used))}% full", detail)
+        else:
+            check("ok", f"Disk {int(round(used))}% used", detail)
+    # An update, when someone checked and there is one.
+    if update and update.get("newer"):
+        check("warn", "An update is out",
+              f"{update.get('version', '?')} is out; this server runs "
+              f"{SERVER_VERSION or '?'}. Update it below.")
+    return checks
+
+
+def health_title(checks) -> tuple:
+    """(the panel's title, its look): the first red problem, else the
+    first amber one, else "Everything is running"."""
+    for look in ("bad", "warn"):
+        for found in checks:
+            if found["look"] == look:
+                return found["title"], look
+    return "Everything is running", "ok"
 
 
 def _toggle(label: str, n: int = 1, red: bool = False) -> str:
@@ -3722,6 +4492,19 @@ def _panel(inner: str, n: int = 1, cancel: str = "") -> str:
     close = (f'<a class="btn plain" href="{_e(cancel)}" data-close>Cancel</a>'
              if cancel else "")
     return f'<div class="panel p{n}">{inner}{close}</div>'
+
+
+def _row_menu(label: str, items: str) -> str:
+    """A row's ⋯ menu: a <details>, so it opens without the script.
+    ``items``: its links, forms and toggles, as HTML."""
+    return (f'<details class="menu"><summary class="btn icon" '
+            f'aria-label="{_e(label)}" title="{_e(label)}">⋯</summary>'
+            f'<div class="pop">{items}</div></details>')
+
+
+def _badge(text, look: str = "") -> str:
+    """A small label for an exception: quiet, "warn" (amber) or "you"."""
+    return f'<span class="badge{" " + look if look else ""}">{_e(text)}</span>'
 
 
 class AdminState:
@@ -3747,11 +4530,7 @@ class AdminState:
 
     @property
     def accounts(self) -> AccountStore:
-        found = getattr(self.sync, "accounts", None)
-        if found is None:
-            found = AccountStore(self.sync.store.root)
-            self.sync.accounts = found
-        return found
+        return accounts_of(self.sync)
 
     def setting(self, name: str) -> str:
         """A sync.env setting, read fresh (the helper may have changed it),
@@ -3762,7 +4541,7 @@ class AdminState:
         return (found or "").strip() if values else env_setting(os.environ, name)
 
 
-class AdminHandler(BaseHTTPRequestHandler):
+class AdminHandler(TimedHandler):
     """The admin web page. Every request: the network gate first; every
     page but the login needs a session; every POST needs the Origin of
     this page and the session's CSRF token."""
@@ -3779,19 +4558,21 @@ class AdminHandler(BaseHTTPRequestHandler):
         return self.client_address[0]
 
     # -- plumbing -----------------------------------------------------------
+    def _logged_address(self) -> str:
+        """``address`` as a log may hold it."""
+        return logged_address(self.address, getattr(
+            self.state.sync, "log_addresses", "full"))
+
+    def address_string(self) -> str:
+        return self._logged_address() or "-"
+
     def log_message(self, fmt, *args):
-        line = "admin %s - %s" % (self.address_string(), fmt % args)
+        line = "admin %s - %s" % (self.address_string(), log_safe(fmt % args))
         sys.stderr.write(line + "\n")
         sys.stderr.flush()
         recent = getattr(self.state.sync, "recent_log", None)
         if recent is not None:
             recent.append(utc_now() + " " + line)
-
-    def log_request(self, code="-", size="-"):
-        if isinstance(code, HTTPStatus):
-            code = code.value
-        line = re.sub(r"\?\S*", "", self.requestline, count=1)
-        self.log_message('"%s" %s %s', line, str(code), str(size))
 
     def _respond(self, status: int, body: bytes, content_type: str,
                  headers=()) -> None:
@@ -3811,7 +4592,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(body)
+            self._write_timed(body)
 
     def _text(self, status: int, text: str) -> None:
         self._respond(status, text.encode("utf-8"), "text/plain; charset=utf-8")
@@ -3873,7 +4654,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 not 0 <= length <= ADMIN_FORM_MAX:
             return None
         try:
-            text = self.rfile.read(length).decode("utf-8")
+            text = self._read_timed(length).decode("utf-8")
             fields = urllib.parse.parse_qs(text, keep_blank_values=True,
                                            max_num_fields=50)
         except (ValueError, UnicodeDecodeError):
@@ -3886,17 +4667,18 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     # -- the shell of every page --------------------------------------------
     def _shown_host(self) -> str:
-        """The address the browser used, to show in the menu and nowhere
-        else: the Host header (443 left out), or "this server" when it is
-        missing or too long. Always escaped where it is used."""
+        """The address the browser used, to show in the menu and on the
+        login page, and nowhere else: the Host header (443 left out), or
+        "this server" when it is missing or too long. Always escaped where
+        it is used."""
         host = self.headers.get("Host", "").strip()
         if host.endswith(":443"):
             host = host[:-4]
         return host if 0 < len(host) <= 100 else "this server"
 
-    def _menu(self, session, active: str) -> str:
-        """The menu on the left: the server, the pages in their groups, who
-        is logged in and Log out."""
+    @staticmethod
+    def _groups(active: str) -> str:
+        """The pages in their groups, the page ``active`` marked."""
         groups = ""
         for group, pages in ADMIN_GROUPS:
             links = "".join(
@@ -3905,25 +4687,39 @@ class AdminHandler(BaseHTTPRequestHandler):
                 f'<a href="/admin/{key}">{_e(label)}</a>'
                 for key, label in pages)
             groups += f'<div class="group"><p>{_e(group)}</p>{links}</div>'
+        return groups
+
+    def _menu(self, session, active: str) -> str:
+        """The menu on the left (the server, the pages in their groups, who
+        is logged in and Log out), and for a phone the same in a top bar's
+        Menu (a <details>: it opens without the script). CSS shows one of
+        the two, never both."""
+        groups = self._groups(active)
+        who = (f'<div class="who"><b>{_e(session["name"])}</b>'
+               '<span aria-hidden="true">·</span>'
+               '<form method="post" action="/admin/logout">'
+               f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
+               '<button class="link">Log out</button></form></div>')
+        title = dict(ADMIN_NAV).get(active, "")
         return (
-            '<aside class="side"><div class="side-in"><div class="server">'
+            '<aside class="side"><div class="side-in"><div class="brand-s">'
             "<strong>SecretSpace Server</strong>"
-            '<span><i class="dot" aria-hidden="true"></i>'
-            f"{_e(self._shown_host())} · running · {_e(SERVER_VERSION or '?')}"
+            f"<span>{_e(self._shown_host())} · {_e(SERVER_VERSION or '?')}"
             "</span></div>"
-            f'<nav aria-label="Admin pages">{groups}</nav>'
-            f'<div class="who"><span>{_e(session["name"])}</span>'
-            '<form method="post" action="/admin/logout">'
-            f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
-            '<button class="link">Log out</button></form></div></div></aside>')
+            f'<nav aria-label="Admin pages">{groups}</nav>{who}</div></aside>'
+            '<header class="top"><div><strong>SecretSpace Server</strong>'
+            f"<span>{_e(title)}</span></div>"
+            '<details class="navm"><summary class="btn">Menu</summary>'
+            f'<div class="navpop"><nav aria-label="Admin pages">{groups}</nav>'
+            f"{who}</div></details></header>")
 
     def _page(self, title: str, body: str, session=None, active: str = "",
               status: int = 200, headers=(), action: str = "",
               sub: str = "") -> None:
-        """A page: the menu on the left and the content beside it, whose
-        header holds the page's one main action when it is a lone button
-        (``action``), and a line under the title (``sub``, HTML). Without a
-        session (the login page): no menu, the body alone."""
+        """A page: the menu and the content beside it, whose header holds
+        the page's title, a line under it (``sub``, HTML) and an action
+        (``action``, HTML). Without a session (the login page): no menu,
+        the body alone."""
         flash = ""
         if session is not None:
             for kind, text in session["flash"]:
@@ -3931,11 +4727,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                           f' role="status">{_e(text)}</div>')
             session["flash"] = []
         if session is not None:
-            group = ADMIN_GROUP_OF.get(active, "")
-            over = f'<p class="over">{_e(group)}</p>' if group else ""
             sub = f'<p class="sub">{sub}</p>' if sub else ""
             shell = (f'<body class="app">{self._menu(session, active)}<main>'
-                     f'<div class="head"><div>{over}<h1>{_e(title)}</h1>{sub}'
+                     f'<div class="head"><div><h1>{_e(title)}</h1>{sub}'
                      f"</div>{action}</div>{flash}{body}</main></body>")
         else:
             shell = f'<body><main class="alone">{body}</main></body>'
@@ -3979,14 +4773,13 @@ class AdminHandler(BaseHTTPRequestHandler):
         """The admin's password, asked again before a root action or a
         change of who is admin. "" when it is right, else why not."""
         name = session["name"]
-        wait = self.state.limiter.wait(self.address, name)
+        wait, _ = self.state.limiter.take(self.address, name)
         if wait:
             return (f"Too many wrong passwords: wait {wait} s, then try "
                     "again. Nothing was done.")
         if self.state.accounts.admin_users.verify(name, password):
             self.state.limiter.cleared(self.address, name)
             return ""
-        self.state.limiter.failed(self.address, name)
         self._audit(session, "admin_reask_failed")
         return "That is not your admin password. Nothing was done."
 
@@ -4075,36 +4868,42 @@ class AdminHandler(BaseHTTPRequestHandler):
                 section if section in dict(ADMIN_NAV) else "status"), True)
 
     # -- logging in and out ----------------------------------------------------
-    #: The lock of the login page (the app's mark): drawn in currentColor,
+    #: The shield of the login page (the app's mark): drawn in currentColor,
     #: so its colour comes from the style sheet.
-    LOCK = ('<svg width="26" height="26" viewBox="0 0 24 24" fill="none" '
-            'stroke="currentColor" stroke-width="2.2" stroke-linecap="round" '
-            'stroke-linejoin="round" aria-hidden="true" focusable="false">'
-            '<rect x="5" y="11" width="14" height="10" rx="2"></rect>'
-            '<path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>')
+    SHIELD = ('<svg width="26" height="26" viewBox="0 0 24 24" fill="none" '
+              'stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" '
+              'aria-hidden="true" focusable="false">'
+              '<path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"></path>'
+              '<rect x="9" y="11" width="6" height="5" rx="1"></rect>'
+              '<path d="M10 11V9.5a2 2 0 0 1 4 0V11"></path></svg>')
 
     def _login_page(self, error: str = "", status: int = 200) -> None:
         token = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
+        command = _e(admin_password_command("NAME"))
         if self.state.accounts.admin_users.names():
             note = ""
+            forgot = ('<p class="forgot">Forgot it? On the server: '
+                      f"<code>{command}</code></p>")
         else:
             note = ("<p class=warn>No web admin has a password yet. On the "
-                    "server: <code>" + _e(admin_password_command("NAME")) +
-                    "</code></p>")
+                    f"server: <code>{command}</code></p>")
+            forgot = ""
         problem = f'<div class="flash error">{_e(error)}</div>' if error else ""
         self._page("Log in", (
-            f'<div class="brand"><div class="mark">{self.LOCK}</div><div>'
-            "<h1>SecretSpace Server</h1>"
-            f"<p>{_e(self._shown_host())} · admin page</p></div></div>"
-            f'<div class="card login">{problem}{note}'
-            '<form method="post" action="/admin/login">'
+            f'<div class="brand">{self.SHIELD}<span>SecretSpace Server</span>'
+            '</div><div class="hello"><h1>Log in</h1>'
+            f"<p>Admin page of {_e(self._shown_host())}. Web admins are not "
+            "SecretSpace accounts.</p></div>"
+            f"{problem}{note}"
+            '<form class="login" method="post" action="/admin/login">'
             f'{self._hidden("csrf", token)}'
             '<label>Admin name<input id="name" name="name" required '
             'autocomplete="username" placeholder="Your admin name" autofocus>'
             '</label><label>Password<input id="password" name="password" '
             'type="password" required autocomplete="current-password" '
             'placeholder="Your password"></label>'
-            "<button class=main>Log in</button></form></div>"), status=status,
+            f"<button class=main>Log in</button></form>{forgot}"),
+            status=status,
             headers=[self._cookie_header(ADMIN_LOGIN_COOKIE, token)])
 
     def _login(self, form):
@@ -4114,16 +4913,20 @@ class AdminHandler(BaseHTTPRequestHandler):
                 expected.encode("utf-8")):
             return self._text(403, "Refused: the login form's security token "
                                    "does not match. Reload the page.")
+        # A name no admin can have is a wrong one, and is neither kept nor
+        # worth a hash; the try counts for its address all the same.
         name = str(form.get("name", "")).strip()
-        shown = name if VALID_ADMIN.fullmatch(name) else "?"
-        wait = self.state.limiter.wait(self.address, name)
+        name = name if VALID_ADMIN.fullmatch(name) else ""
+        shown = name or "?"
+        wait, first = self.state.limiter.take(self.address, name)
         if wait:
-            self.state.accounts.audit(None, "admin_login_paused", shown,
-                                      self.address)
+            if first:
+                self.state.accounts.audit(None, "admin_login_paused", shown,
+                                          self.address)
             return self._login_page(f"Too many failed logins: wait {wait} s, "
                                     "then try again.", 429)
-        if not self.state.accounts.admin_users.verify(name, form.get("password", "")):
-            self.state.limiter.failed(self.address, name)
+        if not name or not self.state.accounts.admin_users.verify(
+                name, form.get("password", "")):
             self.state.accounts.audit(None, "admin_login_failed", shown,
                                       self.address)
             return self._login_page("Wrong name or password.", 401)
@@ -4141,78 +4944,97 @@ class AdminHandler(BaseHTTPRequestHandler):
                               [self._cookie_header(ADMIN_COOKIE, "", end=True)])
 
     # -- Status -----------------------------------------------------------------
+    #: The mark of each look of a health check (the words say it too).
+    MARKS = {"ok": "✓", "warn": "!", "bad": "✕"}
+
     def _status(self, session):
         state, accounts, sync = self.state, self.state.accounts, self.state.sync
         try:
             usage = shutil.disk_usage(accounts.root if os.path.isdir(accounts.root)
                                       else sync.store.root)
-            disk, disk_of = _size(usage.free), f"free of {_size(usage.total)}"
+            disk = (usage.total, usage.free)
         except OSError:
-            disk, disk_of = "not known", ""
+            disk = None
         cert = getattr(sync, "tls_cert", None)
-        facts = certificate_facts(cert) if cert else {}
-        if cert:
-            https = f"on; expires {_e(facts.get('expires', '?'))}"
-            left = facts.get("expires_at")
-            if left is None:
-                cert_tile, cert_look, cert_note = "?", "", "expiry not known"
-            else:
-                left -= time.time()
-                cert_tile = _time_left(left)
-                # Red from 30 days before it runs out: time to make a new one.
-                cert_look = "good" if left > 30 * 86400 else "bad"
-                cert_note = ("until " if left > 0 else "on ") +                     _e(facts.get("expires", "?")[:10])
-        else:
-            https = "off"
-            cert_tile, cert_look, cert_note = "off", "", "HTTPS is off"
-        started = getattr(sync, "started", None)
-        running = _e(getattr(sync, "started_at", "") or "?")
-        if started:
-            running += f" ({_duration(time.time() - started)})"
+        backups = list_backups(state.backup_dir)
         update = state.update
+        checks = health_checks(getattr(sync, "started_at", ""),
+                               getattr(sync, "started", None), bool(cert),
+                               certificate_facts(cert) if cert else {},
+                               backups, disk, update)
+        title, look = health_title(checks)
+        rows = "".join(
+            f'<div class="check c-{c["look"]}"><i aria-hidden="true">'
+            f'{self.MARKS[c["look"]]}</i><p><b>{_e(c["title"])}</b>'
+            f'<span>{_e(c["detail"])}</span></p></div>' for c in checks)
+        check = self._post_form(session, "/admin/status/check-update", "",
+                                "Check for update", klass="act")
+        body = (f'<section class="card health" aria-labelledby="health">'
+                f'<div class="title"><span class="lamp {look}" '
+                f'aria-hidden="true"></span><h2 id="health">{_e(title)}</h2>'
+                f'{check}</div><div class="checks">{rows}</div></section>')
+        # This server, in plain words.
+        version = _e(SERVER_VERSION or "?")
         if update is None:
-            latest = "<span class=muted>not checked</span>"
+            version += ' <span class="muted">(not checked for updates)</span>'
         elif update.get("error"):
-            latest = f"<span class=bad>could not check: {_e(update['error'])}</span>"
+            version += (' <span class="bad">(could not check: '
+                        f"{_e(update['error'])})</span>")
         elif update.get("newer"):
-            latest = (f"<span class=warn>{_e(update['version'])} is out</span> "
-                      f"(checked {_e(update['at'])})")
+            version += (f' <span class="warn">· {_e(update["version"])} is '
+                        f'out</span> <span class="muted">(checked '
+                        f"{_e(_said(update['at']))})</span>")
         else:
-            latest = (f"<span class=good>up to date</span> (newest "
-                      f"{_e(update['version'])}, checked {_e(update['at'])})")
-
-        def tile(label, value, note="", look=""):
-            klass = f' class="{look}"' if look else ""
-            return (f'<div class="tile"><span>{_e(label)}</span>'
-                    f"<strong{klass}>{_e(value)}</strong>"
-                    f"<small>{note or '&nbsp;'}</small></div>")
-        body = ('<div class="tiles">' +
-                tile("Accounts", len(accounts.usernames())) +
-                tile("Vaults", accounts.vault_count()) +
-                tile("Disk free", disk, _e(disk_of)) +
-                tile("Certificate", cert_tile, cert_note, cert_look) + "</div>")
-        rows = [
-            ("Version", _e(SERVER_VERSION or "?")),
-            ("Running since", running),
-            ("Platform", _e(f"{platform.platform(terse=True)} · Python "
-                            f"{platform.python_version()}")),
-            ("Ports", _e(f"sync {sync.server_address[1]}, admin page "
+            version += (' <span class="muted">(the newest, checked '
+                        f"{_e(_said(update['at']))})</span>")
+        facts = (
+            ("Version", version),
+            ("Platform", _e(platform_words())),
+            ("Ports", _e(f"Sync {sync.server_address[1]} · this page "
                          f"{state.port}")),
-            ("Oldest apps served", _e(", ".join(
-                f"{k} {v}" for k, v in sorted(MIN_CLIENT.items())))),
+            ("Apps it serves", _e(apps_served())),
             ("Store", _e(f"{_size(accounts.store_bytes())} in "
                          f"{os.path.dirname(accounts.root)}")),
-            ("HTTPS", https)]
-        if cert:
-            rows.append(("Certificate SHA-256", '<code class="hash">' +
-                         _e(facts.get("sha256", "?")) + "</code>"))
-        body += ('<div class="pair"><div class="card"><h2>This server</h2><dl>' +
-                 "".join(f"<dt>{label}</dt><dd>{value}</dd>"
-                         for label, value in rows) + "</dl></div>")
-        body += ('<div class="card"><h2>Update and restart</h2>'
-                 "<p class=muted>Both run as root through the admin helper, and "
-                 "ask for your password again.</p>"
-                 f"<p>Update: {latest}</p>")
+            ("Admin networks", _e(", ".join(str(n) for n in state.networks))))
+        server = ('<section class="card"><h2>This server</h2><dl class="facts">' +
+                  "".join(f"<dt>{label}</dt><dd>{value}</dd>"
+                          for label, value in facts) + "</dl></section>")
+        # Small counts that lead to their pages.
+        people = accounts.admin_accounts()
+        off = sum(1 for a in people if a["disabled"])
+        if not people:
+            said = "accounts yet"
+        elif len(people) == 1:
+            said = "account, " + ("disabled" if off else "active")
+        elif not off:
+            said = "accounts, " + ("both" if len(people) == 2 else "all") + \
+                " active"
+        else:
+            said = f"accounts, {len(people) - off} active · {off} disabled"
+        vaults = accounts.admin_vaults()
+        shared = sum(1 for v in vaults if v["kind"] != "personal")
+        vaults_said = ("vaults yet" if not vaults else
+                       ("vault" if len(vaults) == 1 else "vaults") +
+                       (f", {shared} shared" if shared else ", none shared"))
+        if backups:
+            backups_said = (("backup" if len(backups) == 1 else "backups") +
+                            f" kept, newest {_said(backups[0]['at'])}")
+        else:
+            backups_said = "backups yet"
+
+        def count(page, n, words):
+            return (f'<a class="count" href="/admin/{page}"><strong>{n}</strong>'
+                    f" <span>{_e(words)}</span></a>")
+        body += (f'<div class="split">{server}<div class="counts">' +
+                 count("accounts", len(people), said) +
+                 count("vaults", len(vaults), vaults_said) +
+                 count("backups", len(backups), backups_said) + "</div></div>")
+        # Update and restart, folded: rare, and each asks for the password.
+        newer = bool(update and update.get("newer"))
+        body += (f'<details class="fold"{" open" if newer else ""}>'
+                 "<summary>Update or restart the server</summary>"
+                 "<p>Both run as root through the admin helper, and ask for "
+                 "your password again. Every device reconnects by itself.</p>")
         body += self._post_form(
             session, "/admin/helper",
             self._hidden("action", "update") + self._password_field(),
@@ -4223,10 +5045,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             session, "/admin/helper",
             self._hidden("action", "restart") + self._password_field(),
             "Restart the server", confirm="Restart the server now?")
-        body += "</div></div>"
-        check = self._post_form(session, "/admin/status/check-update", "",
-                                "Check for update", main=True, klass="act")
-        return self._page("Status", body, session, "status", action=check)
+        body += "</details>"
+        return self._page("Status", body, session, "status")
 
     def _post_check_update(self, session, form, path):
         state = self.state
@@ -4246,20 +5066,22 @@ class AdminHandler(BaseHTTPRequestHandler):
         args = [str(form[key]).strip() for key in ("arg1", "arg2")
                 if str(form.get(key, "")).strip()]
         back = "/admin/status" if action in ("update", "restart") \
-            else "/admin/network"
+            else "/admin/log" if action == "set-log" else "/admin/network"
         try:
             if action == "set-admin-networks":
                 # Only through Allowed networks, which checks the admin
                 # keeps their own way in.
-                raise ValueError("Change the allowed networks with Allowed "
-                                 "networks….")
+                raise ValueError("Change who may open this page in its "
+                                 "own card on Network and HTTPS.")
             args = check_helper_request(action, args)
         except ValueError as e:
             return self._done(session, f"{e} Nothing was done.", back, True)
         problem = self._reask(session, form.get("password", ""))
         if problem:
             return self._done(session, problem, back, True)
-        return self._call_helper(session, action, args, back)
+        return self._call_helper(session, action, args, back, then=(
+            " The server restarts now: log in again in a minute."
+            if action == "set-log" else ""))
 
     def _post_admin_networks(self, session, form, path):
         """Allowed networks: a new admin_networks list, through the helper
@@ -4292,7 +5114,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         try:
             reply = self.state.helper.call({"action": action, "args": args,
                                             "admin": session["name"],
-                                            "address": self.address})
+                                            "address": self._logged_address()})
         except HelperError as e:
             self._audit(session, "admin_helper", action=action, args=args,
                         ok=False)
@@ -4322,18 +5144,31 @@ class AdminHandler(BaseHTTPRequestHandler):
         off = sum(1 for a in found if a["disabled"])
         here = "/admin/accounts" + (
             "?" + urllib.parse.urlencode({"q": text}) if text else "")
+        # Who disabled each disabled account, and when: the newest line.
+        disabled_by = {}
+        if off:
+            for line in self.state.accounts.login_log(ADMIN_LOG_LINES * 10):
+                if line.get("event") == "admin_disable":
+                    disabled_by.setdefault(str(line.get("account", "")), line)
         rows = ""
         for a in shown:
             name = a["username"]
-            vaults = f"{a['vaults']} vault{'s' if a['vaults'] != 1 else ''}"
-            login = (f"last login {_time(a['last_login'])}" if a["last_login"]
-                     else "never logged in")
-            meta = (f"{_e(vaults)} · {_e(_size(a['bytes']))} · {login}"
-                    + (f" · created {_time(a['created_at'])}"
-                       if a["created_at"] else ""))
-            state = _chip("Disabled", "bad") if a["disabled"] else _chip("Active")
-            keys = (_chip("Post-quantum", "ok") if a["pq_keys"]
-                    else _chip("Classic keys"))
+            meta = [_e(_plural(a["vaults"], "vault"))]
+            meta.append(f"last login {_time(a['last_login'], _said)}"
+                        if a["last_login"] else "never logged in")
+            badges = ""
+            if a["disabled"]:
+                badges += " " + _badge("Disabled")
+                line = disabled_by.get(name)
+                if line:
+                    meta.append(f"disabled by {_e(line.get('by') or '?')} "
+                                f"{_time(line.get('at', ''), _on_day)}")
+            elif a["created_at"]:
+                meta.append(f"since {_time(a['created_at'], _bare_day)}")
+            if not a["pq_keys"]:
+                badges += " " + _badge("Not post-quantum yet", "warn")
+                if not a["disabled"]:
+                    meta.append(f"updates when {_e(name)} next logs in")
             toggle = self._post_form(
                 session, "/admin/accounts/" + ("enable" if a["disabled"]
                                                else "disable"),
@@ -4342,6 +5177,11 @@ class AdminHandler(BaseHTTPRequestHandler):
                 confirm="" if a["disabled"] else
                 f"Disable {name}? Its devices are logged out at once.",
                 klass="act")
+            vaults = "/admin/vaults?" + urllib.parse.urlencode({"q": name})
+            menu = _row_menu(
+                f"Actions for {name}",
+                f'<a href="{_e(vaults)}">Show its vaults</a>{toggle}<hr>' +
+                _toggle("Delete account…", red=True))
             delete = self._post_form(
                 session, "/admin/accounts/delete",
                 self._hidden("name", name) +
@@ -4351,11 +5191,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 confirm=f"Delete the account {name}, its personal vault and "
                         "its place in every shared vault?")
             rows += (
-                f'<div class="item hold"><span class="av" aria-hidden="true">'
-                f"{_initial(name)}</span>"
-                f'<div class="info"><strong>{_e(name)} {state}</strong>'
-                f"<span>{meta}</span></div>{keys}"
-                f'<div class="acts">{toggle}{_toggle("Delete…", red=True)}</div>'
+                f'<div class="item hold"><div class="info"><strong>{_e(name)}'
+                f'{badges}</strong><span>{" · ".join(meta)}</span></div>{menu}'
                 + _panel(
                     f"<p>Deleting <b>{_e(name)}</b> moves its personal vault, "
                     "and every vault only it is in, to <b>_v2/deleted</b> on "
@@ -4367,7 +5204,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             rows = ('<p class="muted">' + (
                 f"No account name has “{_e(text)}” in it." if text
                 else "No accounts yet.") + "</p>")
-        counts = (f"{len(found)} account{'s' if len(found) != 1 else ''} · "
+        counts = (f"{_plural(len(found), 'account')} · "
                   f"{len(found) - off} active · {off} disabled")
         if text:
             counts += (f" · showing {len(shown)} with “{_e(text)}” "
@@ -4377,7 +5214,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 f'value="{_e(text)}" maxlength="{ADMIN_QUERY_MAX}" '
                 'placeholder="Find an account" aria-label="Find an account">'
                 "</form>")
-        body = f'<div class="list">{rows}</div>'
+        body = (f'<div class="list">{rows}</div><p class="foot">Every account '
+                "here uses post-quantum keys unless it says otherwise.</p>")
         return self._page("Accounts", body, session, "accounts", action=find,
                           sub=counts)
 
@@ -4406,68 +5244,84 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/admin/accounts")
 
     # -- Vaults --------------------------------------------------------------------
-    #: The roles in the order the Vaults page names them, and their plurals.
-    ROLES = (("owner", "owners"), ("editor", "editors"), ("reader", "readers"))
-
-    @classmethod
-    def _who_is_in(cls, members) -> str:
-        """"alice (owner) · bob, carol (editors)", escaped; a member whose
-        copy of the key is still classic is marked so."""
-        order = [r for r, _ in cls.ROLES]
-        groups = {}
-        for m in members:
-            groups.setdefault(m["role"], []).append(
-                _e(m["username"]) + (" (classic key)" if m["wrap"] == "classic"
-                                     else ""))
-        parts = []
-        for role in sorted(groups, key=lambda r: (order.index(r) if r in order
-                                                  else len(order), r)):
-            names = groups[role]
-            plural = dict(cls.ROLES).get(role, role + "s")
-            parts.append(f"{', '.join(names)} "
-                         f"({_e(role if len(names) == 1 else plural)})")
-        return " · ".join(parts)
-
     def _vaults(self, session):
         accounts = self.state.accounts
         # Shared vaults first (what an admin acts on), then the personal.
         vaults = sorted(accounts.admin_vaults(),
                         key=lambda v: v["kind"] == "personal")
         labels = accounts.admin_labels.all()
-        cards = ""
-        for v in vaults:
+        # ?q= (Find a vault): a part of its label, its id or a member's name.
+        text = self._query().get("q", "").strip()[:ADMIN_QUERY_MAX]
+        wanted = text.lower()
+
+        def matches(v):
+            return (not wanted or wanted in v["id"] or
+                    wanted in labels.get(v["id"], "").lower() or
+                    any(wanted in m["username"].lower() for m in v["members"]))
+        shown = [v for v in vaults if matches(v)]
+        here = "/admin/vaults" + (
+            "?" + urllib.parse.urlencode({"q": text}) if text else "")
+        now = datetime.now(timezone.utc)
+        rows = ""
+        for v in shown:
             short = v["id"][:8]
             label = labels.get(v["id"], "")
             personal = v["kind"] == "personal"
             members = v["members"]
-            faces = "".join(f'<span class="av">{_initial(m["username"])}</span>'
-                            for m in members[:4])
             if personal:
-                who = _e(", ".join(m["username"] for m in members)) or \
-                    "nobody"
-                owner = accounts.account(members[0]["username"]) \
-                    if members else None
-                pq = "PQ" if owner and owner.get("mlkem_public") else "classic"
+                owners = [m["username"] for m in members[:1]]
+                owner = accounts.account(owners[0]) if owners else None
+                classic = not (owner and owner.get("mlkem_public"))
+                kind = "personal"
             else:
-                who = self._who_is_in(members) or "nobody"
-                pq = "PQ" if v["post_quantum"] == "yes" else "not all PQ"
+                owners = [m["username"] for m in members if m["role"] == "owner"]
+                classic = v["post_quantum"] != "yes"
+                others = [m for m in members if m["username"] not in owners]
+                kind = ("shared with " + _names(
+                    f"{_e(m['username'])} ({_e(m['role'])})" for m in others)
+                        if others else "shared with nobody else yet")
+            who = f"<b>{_e(', '.join(owners) or 'no owner')}</b>"
+            at = _parse_at(v["updated_at"])
+            if at is None:
+                changed = "never changed"
+            elif (now.date() - at.date()).days > 7:
+                changed = "not changed since " + _time(v["updated_at"],
+                                                       _bare_day)
+            else:
+                changed = "changed " + _time(v["updated_at"], _said)
+            meta = f"{who} · {kind} · {_e(_size(v['bytes']))} · {changed}"
+            badge = ""
+            if classic:
+                behind = [m["username"] for m in members
+                          if m["wrap"] == "classic"] if not personal else []
+                badge = (' <span class="badge warn"' +
+                         (f' title="{_e("A classic key for " + ", ".join(behind))}"'
+                          if behind else "") + ">Not post-quantum yet</span>")
+            code = f'<code title="{_e(v["id"])}">{_e(short)}</code>'
+            name = (f'<span class="label">{_e(label)}</span>' if label else
+                    '<span class="nolabel">No label</span>')
             labeller = _panel(
-                "<p>Only seen here, on the admin page: the label is not sent "
-                "to anyone's apps. Each app shows the vault's short id "
-                f"(<b>{_e(short)}</b>) in the vault's settings, which is how "
-                "to tell which vault is which. Leave it empty to take the "
-                "label away.</p>" + self._post_form(
+                f'<p class="title">Label for {_e(short)}</p>' + self._post_form(
                     session, "/admin/vaults/label",
                     self._hidden("vault", v["id"]) +
                     f'<input name="label" value="{_e(label)}" '
                     f'maxlength="{ADMIN_LABEL_MAX}" autocomplete="off" '
                     'placeholder="Label, e.g. Family" '
                     f'aria-label="Label for vault {_e(short)}">',
-                    "Save label"), 3, "/admin/vaults")
+                    "Save label") +
+                '<a class="btn plain" href="' + _e(here) + '" data-close>'
+                "Cancel</a><p>Only seen here, on the admin page: the label is "
+                "not sent to anyone's apps. Each app shows the vault's short "
+                f"id (<b>{_e(short)}</b>) in the vault's settings, which is "
+                "how to tell which vault is which. Leave it empty to take the "
+                "label away.</p>", 3)
             if personal:
-                acts = (_toggle("Label…", 3) +
-                        '<span class="muted">A personal vault goes with its '
-                        "account.</span>")
+                account = "/admin/accounts?" + urllib.parse.urlencode(
+                    {"q": owners[0] if owners else ""})
+                menu = _row_menu(
+                    f"More for vault {short}",
+                    "<p>A personal vault goes with its account.</p>"
+                    f'<a href="{_e(account)}">Show its account</a>')
                 panels = labeller
             else:
                 options = "".join(f'<option value="{_e(m["username"])}">'
@@ -4489,44 +5343,41 @@ class AdminHandler(BaseHTTPRequestHandler):
                     'to delete the vault">', "Delete vault", danger=True,
                     confirm="Delete this vault for every member? It is kept "
                             "in _v2/deleted on the server.")
-                acts = (_toggle("Label…", 3) +
-                        _toggle("Remove a member…", 1) +
-                        _toggle("Delete vault…", 2, red=True))
+                menu = _row_menu(f"More for vault {short}",
+                                 _toggle("Remove a member…", 1) + "<hr>" +
+                                 _toggle("Delete vault…", 2, red=True))
                 panels = (
                     _panel("<p>The member no longer gets the vault. Its key "
                            "is not changed (the server cannot): an owner "
                            "should give the vault a new key from a device "
-                           "afterwards.</p>" + remove, 1, "/admin/vaults") +
+                           "afterwards.</p>" + remove, 1, here) +
                     _panel(f"<p>Deletes vault <b>{_e(short)}</b> for every "
                            "member. It is kept in <b>_v2/deleted</b> on the "
                            "server. Type its short id to confirm.</p>" +
-                           delete, 2, "/admin/vaults") + labeller)
-            code = f'<code title="{_e(v["id"])}">{_e(short)}</code>'
-            name = (f"<h2>{_e(label)}</h2>{code}" if label else
-                    f'{code}<span class="muted">No label</span>')
-            cards += (
-                f'<section class="vault hold"><div class="top">'
-                f'<div class="name">{name}</div>'
-                f'{_chip("Personal") if personal else _chip("Shared", "ok")}'
-                f'</div><div class="people"><div class="faces" '
-                f'aria-hidden="true">{faces}</div><span>{who}</span></div>'
-                '<div class="facts">'
-                f"<div><span>Size</span><strong>{_e(_size(v['bytes']))}"
-                "</strong></div>"
-                f"<div><span>Key</span><strong>Gen {_e(v['key_generation'])}"
-                f" · {_e(pq)}</strong></div>"
-                f"<div><span>Changed</span><strong>"
-                f"{_time(v['updated_at']) if v['updated_at'] else 'never'}"
-                f"</strong><small>revision {_e(v['revision'])}</small></div>"
-                f'</div><div class="acts">{acts}</div>{panels}</section>')
+                           delete, 2, here) + labeller)
+            rows += (
+                f'<div class="item hold"><div class="info"><strong>{name}'
+                f"{code}{badge}</strong><span>{meta}</span></div>"
+                f'<div class="acts">{_toggle("Label…", 3)}{menu}</div>'
+                f"{panels}</div>")
         shared = sum(1 for v in vaults if v["kind"] != "personal")
-        sub = (f"{len(vaults)} vault{'s' if len(vaults) != 1 else ''} · "
-               f"{shared} shared. Names and contents are encrypted: add "
-               "your own label to tell vaults apart (the apps show each "
-               "vault's short id).")
-        body = (f'<div class="grid">{cards}</div>' if cards else
-                '<div class="card"><p class="muted">No vaults yet.</p></div>')
-        return self._page("Vaults", body, session, "vaults", sub=sub)
+        sub = (f"{_plural(len(vaults), 'vault')} · {shared} shared. Names and "
+               "contents are encrypted; your label is only seen here.")
+        if text:
+            sub += (f" Showing {len(shown)} with “{_e(text)}”: "
+                    '<a href="/admin/vaults">Show all</a>')
+        if not rows:
+            rows = ('<p class="muted">' + (
+                f"No vault has “{_e(text)}” in its label, id or members."
+                if text else "No vaults yet.") + "</p>")
+        find = ('<form class="find" method="get" action="/admin/vaults" '
+                'role="search"><input type="search" name="q" '
+                f'value="{_e(text)}" maxlength="{ADMIN_QUERY_MAX}" '
+                'placeholder="Find a label, id or owner" '
+                'aria-label="Find a vault"></form>')
+        body = f'<div class="list">{rows}</div>'
+        return self._page("Vaults", body, session, "vaults", action=find,
+                          sub=sub)
 
     def _post_remove_member(self, session, form, path):
         vault_id = str(form.get("vault", ""))
@@ -4556,7 +5407,7 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     def _post_delete_vault(self, session, form, path):
         vault_id = str(form.get("vault", ""))
-        if not VAULT_ID.match(vault_id) or form.get("confirm", "") != vault_id[:8]:
+        if not VAULT_ID.fullmatch(vault_id) or form.get("confirm", "") != vault_id[:8]:
             return self._done(session, "Type the vault's short id to delete "
                                        "it. Nothing was deleted.",
                               "/admin/vaults", True)
@@ -4578,49 +5429,63 @@ class AdminHandler(BaseHTTPRequestHandler):
                                    "_v2/deleted).", "/admin/vaults")
 
     # -- Sign-up ------------------------------------------------------------------
+    def _last_event(self, event: str):
+        """The newest line of ``event`` in the log of logins, or None."""
+        for line in self.state.accounts.login_log(ADMIN_LOG_LINES * 10):
+            if line.get("event") == event:
+                return line
+        return None
+
     def _signup(self, session):
         signup = self.state.accounts.signup()
-        dot = '<i class="dot" aria-hidden="true"></i>'
         close = self._post_form(session, "/admin/signup/close", "",
                                 "Close sign-up", confirm="Close sign-up?",
                                 klass="act", red=True)
-        copy = ""
-        if signup is None:
-            state = (f'<span class="state">{dot}Sign-up is open</span>'
-                     "<span class=\"code word\">The server's token</span>"
-                     "<p>The server's token is the sign-up code, as it is "
-                     "until an admin makes a code here. Make a new code to "
-                     "give people a code of their own, or close sign-up.</p>")
-        elif signup["open"]:
-            state = (f'<span class="state">{dot}Sign-up is open</span>'
-                     f'<span class="code">{_e(signup["code"])}</span>'
-                     "<p>Give this code to a person who should make an "
-                     "account on this server. Anyone with it can sign up "
-                     "until you make a new code or close sign-up.</p>")
-            copy = (f'<button type="button" data-copy="{_e(signup["code"])}" '
-                    "hidden>Copy code</button>")
-        else:
-            state = (f'<span class="state off">{dot}Sign-up is closed</span>'
-                     "<p>Nobody can make an account on this server. Open "
-                     "sign-up to make a new code.</p>")
-            # Opening is making a new code, as the New code button does.
-            close = self._post_form(
-                session, "/admin/signup/new", "", "Open sign-up",
-                confirm="Open sign-up with a new code?", klass="act")
-        body = (f'<div class="card big"><div class="txt">{state}</div>'
-                f'<div class="stack">{copy}{close}</div></div>')
-        new = self._post_form(session, "/admin/signup/new", "", "New code",
+        new = self._post_form(session, "/admin/signup/new", "",
+                              "Make a new code",
                               confirm="Make a new sign-up code? The old "
                                       "one (or the token) stops working "
                                       "for sign-up.", main=True, klass="act")
-        body += ('<div class="card"><h2>Server token</h2><p class="sub lead">'
-                 "The 2.x vault sync uses it, and older apps join with it; it "
-                 "is the sign-up code until a code is set here. It stays "
-                 "hidden until you type your password.</p>")
-        body += self._post_form(session, "/admin/signup/token",
-                                self._password_field(), "Show the token")
-        body += "</div>"
-        return self._page("Sign-up", body, session, "signup", action=new)
+        if signup is None:
+            look, title = "", "Sign-up is open"
+            text = ("People sign up with the server's token: the server's "
+                    "token is the sign-up code until an admin makes a code "
+                    "here. Make a new code to give people one of their own, "
+                    "or close sign-up.")
+            buttons = close + new
+        elif signup["open"]:
+            look, title = "", "Sign-up is open"
+            made = self._last_event("admin_signup_new")
+            by = (f", made by <b>{_e(made.get('by') or '?')}</b> "
+                  f"{_time(made.get('at', ''), _on_day)}" if made else "")
+            text = (f'People sign up with the code <span class="code">'
+                    f'{_e(signup["code"])}</span>{by}. Anyone with it can make '
+                    "an account until you make a new code or close sign-up.")
+            copy = (f'<button type="button" data-copy="{_e(signup["code"])}" '
+                    "hidden>Copy code</button>")
+            buttons = copy + close + new
+        else:
+            look, title = "bad", "Sign-up is closed"
+            text = ("Nobody can make an account on this server. Open sign-up "
+                    "to make a new code.")
+            # Opening is making a new code, as Make a new code does.
+            buttons = self._post_form(
+                session, "/admin/signup/new", "", "Open sign-up",
+                confirm="Open sign-up with a new code?", main=True,
+                klass="act")
+        body = (f'<section class="card health"><div class="title">'
+                f'<span class="lamp {look}" aria-hidden="true"></span>'
+                f'<h2>{_e(title)}</h2><div class="acts">{buttons}</div></div>'
+                f'<p class="muted state">{text}</p></section>')
+        if signup is None:              # else the token opens nothing
+            body += ('<section class="card"><h2>Server token</h2>'
+                     '<p class="muted">The sign-up code for now. It stays '
+                     "hidden until you type your password.</p>")
+            body += self._post_form(session, "/admin/signup/token",
+                                    self._password_field(), "Show the token")
+            body += "</section>"
+        return self._page("Sign-up", body, session, "signup",
+                          sub="Who may make an account on this server.")
 
     def _post_signup(self, session, form, path):
         accounts = self.state.accounts
@@ -4637,6 +5502,10 @@ class AdminHandler(BaseHTTPRequestHandler):
         problem = self._reask(session, form.get("password", ""))
         if problem:
             return self._done(session, problem, "/admin/signup", True)
+        if self.state.accounts.signup() is not None:
+            return self._done(session, "The server's token is not used any "
+                                       "more: sign-up has its own code, or "
+                                       "is closed.", "/admin/signup", True)
         self._audit(session, "admin_token_shown")
         return self._done(session, "The server's token: " +
                           str(self.state.sync.token), "/admin/signup")
@@ -4655,23 +5524,24 @@ class AdminHandler(BaseHTTPRequestHandler):
             if now:
                 seen = "Logged in now from " + _e(", ".join(now))
             elif last:
-                seen = (f"Last login {_time(last.get('at', ''))}" +
+                seen = (f"Last logged in {_time(last.get('at', ''), _said)}" +
                         (f" from {_e(last.get('address'))}"
                          if last.get("address") else ""))
             else:
                 seen = "Never logged in"
             changed = records[name]["changed_at"]
             if changed:
-                seen += f" · password set {_time(changed)}"
+                seen += f" · password set {_time(changed, _bare_day)}"
             if you or len(names) <= 1:
                 why = ("You cannot remove yourself: another admin can, or "
                        "the setup on the server." if you else
                        "The last web admin stays.")
-                remove = (f'<button class="red" disabled title="{_e(why)}">'
-                          "Remove</button>")
+                items = (f'<button class="red" disabled type="button" '
+                         f'title="{_e(why)}">Remove…</button>'
+                         f"<p>{_e(why)}</p>")
                 panel = ""
             else:
-                remove = _toggle("Remove…", red=True)
+                items = _toggle("Remove…", red=True)
                 panel = _panel(
                     f"<p>Remove the web admin <b>{_e(name)}</b>? It is logged "
                     "out at once. Type your password to confirm.</p>" +
@@ -4681,36 +5551,34 @@ class AdminHandler(BaseHTTPRequestHandler):
                                     danger=True,
                                     confirm=f"Remove the web admin {name}?"),
                     cancel="/admin/admins")
-            rows += (f'<div class="item hold"><span class="av" '
-                     f'aria-hidden="true">{_initial(name)}</span>'
-                     f'<div class="info"><strong>{_e(name)}'
-                     f'{" " + _chip("You", "ok") if you else ""}</strong>'
-                     f"<span>{seen}</span></div>"
-                     f'<div class="acts">{remove}</div>{panel}</div>')
+            rows += (f'<div class="item hold"><div class="info"><strong>'
+                     f'{_e(name)}{" " + _badge("You", "you") if you else ""}'
+                     f"</strong><span>{seen}</span></div>"
+                     f'{_row_menu(f"Actions for {name}", items)}{panel}</div>')
         form = self._post_form(
             session, "/admin/admins/set",
+            '<div class="fields">'
             '<label>Name<input name="name" required placeholder="e.g. maria" '
             'autocomplete="off"></label>'
+            '<label>Your password<input type="password" name="password" '
+            'required autocomplete="current-password" placeholder="To '
+            'confirm it is you"></label>'
             '<label>New password<input type="password" name="new" required '
             'autocomplete="new-password" placeholder="At least '
             f'{ADMIN_PASSWORD_MIN} characters"></label>'
             '<label>New password again<input type="password" name="again" '
             'required autocomplete="new-password" placeholder="The same '
-            'again"></label>'
-            '<label>Your password<input type="password" name="password" '
-            'required autocomplete="current-password" placeholder="To '
-            'confirm it is you"></label>', "Save", main=True,
-            klass="stackform")
-        body = (f'<div class="split"><div class="list">{rows}</div>'
-                '<div class="card"><h2>Add or change a web admin</h2>'
-                '<p class="sub lead">A known name gets the new password, and '
-                "is logged out everywhere else.</p>" + form +
-                '<p class="muted">Web admins are not SecretSpace accounts. On '
-                "the server: <code>" + _e(admin_password_command("NAME")) +
-                "</code></p></div></div>")
+            'again"></label></div>', "Save web admin", main=True,
+            klass="stack")
+        body = (f'<div class="list">{rows}</div>'
+                '<section class="card"><h2>Add or change a web admin</h2>'
+                '<p class="muted">A name that exists gets the new password, '
+                "and is logged out everywhere else.</p>" + form +
+                '<p class="muted">Forgot a password? On the server: <code>' +
+                _e(admin_password_command("NAME")) + "</code></p></section>")
         return self._page("Web admins", body, session, "admins",
-                          sub="Who can log in to this page. They are separate "
-                              "from SecretSpace accounts.")
+                          sub="Who can log in to this page. They are not "
+                              "SecretSpace accounts.")
 
     def _post_set_admin(self, session, form, path):
         name = str(form.get("name", "")).strip()
@@ -4755,49 +5623,68 @@ class AdminHandler(BaseHTTPRequestHandler):
                           "/admin/admins")
 
     # -- Log ------------------------------------------------------------------------
-    LOG_KINDS = {"all": "Everything", "logins": "Logins",
+    LOG_KINDS = {"all": "Everything", "logins": "Sign-ins",
                  "failed": "Failed", "admin": "Admin actions"}
+
+    #: How many of the page's own web requests the Log shows, folded.
+    REQUESTS_SHOWN = 50
 
     #: What each event of the log of logins says, after who did it. {field}
     #: is a field of the line (shown escaped); anything a line has beyond
-    #: these is shown after it.
+    #: these is shown after it. A failure is marked "failed" beside it.
     LOG_TEXT = {
-        "login": "logged in",
-        "login_failed": "failed to log in",
+        "login": "signed in",
+        "login_failed": "tried to sign in",
+        "password_changed": "changed the account's password",
         "account_created": "made an account (signed up)",
         "account_converted": "moved the account to post-quantum keys",
         "account_recovered": "recovered the account",
-        "recovery_failed": "failed to recover the account",
+        "recovery_failed": "tried to recover the account",
         "recovery_phrase_changed": "changed the recovery phrase",
-        "admin_login": "logged in to the admin page",
-        "admin_login_failed": "failed admin login (wrong name or password)",
-        "admin_login_paused": "admin login paused (too many failures)",
-        "admin_logout": "logged out of the admin page",
+        "address_paused": "too many tries from one address: it has to wait",
+        "admin_login": "logged in to this page",
+        "admin_login_failed": "tried to log in to this page",
+        "admin_login_paused": "was paused: too many failed logins to this page",
+        "admin_logout": "logged out of this page",
         "admin_reask_failed": "typed a wrong admin password",
         "admin_disable": "disabled the account {account}",
         "admin_enable": "enabled the account {account}",
         "admin_delete": "deleted the account {account}",
         "admin_member_removed": "took {member} out of vault {vault}",
         "admin_vault_deleted": "deleted vault {vault}",
+        "admin_vault_labelled": "labelled vault {vault}",
         "admin_signup_new": "made a new sign-up code",
         "admin_signup_off": "closed sign-up",
         "admin_token_shown": "showed the server's token",
         "admin_web_admin_added": "added the web admin {admin}",
         "admin_web_admin_removed": "removed the web admin {admin}",
         "admin_web_password_changed": "changed the password of {admin}",
+        "admin_networks_set": "changed who may open this page",
         "admin_log_downloaded": "downloaded the log",
         "admin_update_check": "checked for an update",
-        "admin_helper": "asked the admin helper: {action}",
+        "admin_helper": "asked the admin helper to {action}",
         "admin_backup_made": "made a backup",
         "admin_backup_deleted": "deleted the backup {backup}",
     }
 
+    #: The admin helper's actions, as the Log says them.
+    HELPER_WORDS = {"update": "update the server", "restart": "restart the server",
+                    "set-port": "change a port",
+                    "set-admin-networks": "change who may open this page",
+                    "set-log": "change what the logs keep",
+                    "firewall-allow": "let an address in",
+                    "firewall-remove": "stop letting an address in",
+                    "tls-new": "make a new certificate"}
+
     @classmethod
     def _log_what(cls, line) -> tuple:
-        """(what the line says, escaped HTML; its dot: "ok", "bad" or "")."""
+        """(what the line says, escaped HTML; "bad" for a failure, else "")."""
         event = str(line.get("event", ""))
         rest = {k: v for k, v in line.items()
                 if k not in ("at", "event", "by", "address")}
+        failed = event.endswith(("_failed", "_paused")) or \
+            rest.get("ok") is False
+        rest.pop("ok", None)            # the "failed" mark says it
         pattern = cls.LOG_TEXT.get(event)
         if pattern is None:
             what = _e(event.replace("_", " "))
@@ -4808,20 +5695,21 @@ class AdminHandler(BaseHTTPRequestHandler):
                 value = rest.get(found.group(1), "?")
                 if found.group(1) == "vault" and isinstance(value, str):
                     value = value[:8]
+                if found.group(1) == "action" and event == "admin_helper":
+                    value = cls.HELPER_WORDS.get(str(value), value)
                 return _e(value)
             what = re.sub(r"\{(\w+)\}", field, _e(pattern))
             rest = {k: v for k, v in rest.items() if k not in used}
+
+        def shown(value):
+            if isinstance(value, list):
+                return " ".join(str(v) for v in value)
+            return value if isinstance(value, str) else json.dumps(value)
         if rest:
             what += " <small>" + _e(", ".join(
-                f"{k}: {v if isinstance(v, str) else json.dumps(v)}"
-                for k, v in sorted(rest.items()))) + "</small>"
-        if event.endswith(("_failed", "_paused")) or rest.get("ok") is False:
-            look = "bad"
-        elif event in ("login", "admin_login") or event.startswith("admin_"):
-            look = "ok"
-        else:
-            look = ""
-        return what, look
+                f"{k}: {shown(v)}" for k, v in sorted(rest.items()))) + \
+                "</small>"
+        return what, "bad" if failed else ""
 
     def _log_lines(self):
         query = self._query()
@@ -4844,6 +5732,52 @@ class AdminHandler(BaseHTTPRequestHandler):
             lines.append(line)
         return kind, text, lines
 
+    #: The log_addresses settings, as the Log page says them.
+    ADDRESS_WORDS = {
+        "full": "In full",
+        "short": "Shortened: the network only (192.168.1.0)",
+        "off": "Not written"}
+
+    def _log_settings(self, session) -> str:
+        """What the logs keep: the addresses in them, and for how long."""
+        accounts = self.state.accounts
+        mode, days = accounts.log_addresses, accounts.log_days
+        options = "".join(
+            f'<option value="{key}"{" selected" if key == mode else ""}>'
+            f"{_e(words)}</option>" for key, words in self.ADDRESS_WORDS.items())
+        kept = _plural(days, "day") if days else \
+            "No limit of days (only the size of the files)"
+        return (
+            '<section class="card hold" id="keeps"><h2>What the logs keep</h2>'
+            '<dl class="kv"><dt>Addresses of devices</dt>'
+            f"<dd>{_e(self.ADDRESS_WORDS[mode])}</dd>"
+            "<dt>Lines of this log and of the vaults' logs</dt>"
+            f"<dd>{_e(kept)}</dd></dl>"
+            f'<div class="acts">{_toggle("Change…")}</div>' +
+            _panel(
+                "<p>Addresses: for every log line written from now on. "
+                "<b>Older lines are not rewritten.</b> The limits on failed "
+                "logins and this page's own logins still use the real "
+                "address, in memory only.</p>"
+                "<p>Days: older lines are <b>removed for good</b> when the "
+                "server starts and then once a day; 0 keeps them until the "
+                "files reach their size. Backups made earlier keep their "
+                "copy.</p>"
+                "<p>Saving restarts the server: log in again in a minute. "
+                "Asks for your password.</p>" +
+                self._helper_form(
+                    session, "set-log",
+                    '<label>Addresses in the logs <select name="arg1">'
+                    f"{options}</select></label>"
+                    '<label>Days to keep lines (0: no limit) <input '
+                    'name="arg2" required inputmode="numeric" size="7" '
+                    f'maxlength="4" value="{days}"></label>',
+                    "Save",
+                    confirm="Save what the logs keep? Log lines older than "
+                            "the days you typed are removed for good (0: "
+                            "none). The server restarts."),
+                cancel="/admin/log") + "</section>")
+
     def _log(self, session):
         kind, text, lines = self._log_lines()
         query = urllib.parse.urlencode({"kind": kind, "q": text})
@@ -4853,35 +5787,46 @@ class AdminHandler(BaseHTTPRequestHandler):
                 {"kind": key, **({"q": text} if text else {})})
             on = ' class="on" aria-current="true"' if key == kind else ""
             seg += f'<a href="{_e(where)}"{on}>{_e(label)}</a>'
-        rows = ""
+        # The events by day, newest first; only a failure is marked.
+        rows, day = "", None
         for line in lines[:ADMIN_LOG_SHOWN]:
+            at = line.get("at", "")
+            this = _day(at)
+            if this != day:
+                rows += f"<h2>{_e(this)}</h2>"
+                day = this
             what, look = self._log_what(line)
-            rows += (f'<div class="ev" title="{_e(line.get("event", ""))}">'
-                     f'<i{" class=" + look if look else ""}></i>'
-                     f"{_time(line.get('at', ''), _stamp)}"
-                     f"<span><b>{_e(line.get('by', '') or '-')}</b> "
-                     f'<span class="what">{what}</span></span>'
-                     f"<code>{_e(line.get('address', ''))}</code></div>")
+            rows += (f'<div class="ev" data-event="{_e(line.get("event", ""))}">'
+                     f"{_time(at, _clock)}"
+                     f"<p><b>{_e(line.get('by', '') or '-')}</b> {what}</p>"
+                     f'<span class="addr">{_e(line.get("address", ""))}</span>'
+                     f'<em>{"failed" if look == "bad" else ""}</em></div>')
         if not rows:
             rows = '<p class="muted">Nothing.</p>'
         elif len(lines) > ADMIN_LOG_SHOWN:
             rows += (f'<p class="muted">The newest {ADMIN_LOG_SHOWN} of '
                      f"{len(lines)}: download the CSV for all of them.</p>")
-        access = list(getattr(self.state.sync, "recent_log", []))[::-1][:200]
-        body = ('<div class="card logcard"><div class="logbar">'
+        access = list(getattr(self.state.sync, "recent_log", []))[::-1][
+            :self.REQUESTS_SHOWN]
+        body = ('<div class="bar">'
                 f'<nav class="seg" aria-label="Show">{seg}</nav>'
                 '<form method="get" action="/admin/log" role="search">'
                 f'{self._hidden("kind", kind)}'
                 f'<input type="search" name="q" value="{_e(text)}" '
-                f'maxlength="{ADMIN_QUERY_MAX}" placeholder="Name, address or '
-                'action" aria-label="Filter the log"></form></div>'
-                f'{rows}</div><p class="foot">Times are UTC; the exact time '
-                "is in each time's tooltip.</p>"
-                '<div class="card"><h2>Recent requests</h2>'
-                f"<pre>{_e(chr(10).join(access)) or 'None yet.'}</pre></div>")
+                f'maxlength="{ADMIN_QUERY_MAX}" placeholder="Find a name, '
+                'address or action" aria-label="Find in the log"></form></div>'
+                f'<div class="list days">{rows}</div>'
+                '<details class="fold"><summary>Technical: the last '
+                f"{self.REQUESTS_SHOWN} web requests</summary><p>The raw "
+                "request lines, newest first, for troubleshooting.</p>"
+                f"<pre>{_e(chr(10).join(access)) or 'None yet.'}</pre></details>"
+                '<p class="foot">Times are UTC; hover a time for the exact '
+                "second.</p>" + self._log_settings(session))
         csv_link = (f'<a class="btn" href="/admin/log.csv?{_e(query)}">'
                     "Download CSV</a>")
-        return self._page("Log", body, session, "log", action=csv_link)
+        return self._page("Log", body, session, "log", action=csv_link,
+                          sub="What happened on this server: sign-ins, "
+                              "account changes and admin actions.")
 
     def _log_csv(self, session):
         _, _, lines = self._log_lines()
@@ -4919,15 +5864,12 @@ class AdminHandler(BaseHTTPRequestHandler):
         allow = [a.strip() for a in state.setting("ALLOW_FROM").split(",")
                  if a.strip()]
         ports = (
-            '<section class="card hold"><h2>Ports</h2><div class="inset">'
-            f"<div><span>Sync (apps)</span><strong>"
-            f"{_e(sync.server_address[1])}</strong></div>"
-            f"<div><span>Admin page</span><strong>{_e(state.port)}</strong>"
-            '</div></div><p class="muted">The admin page answers on ' +
-            _e(", ".join(str(n) for n in state.networks)) +
-            ' (admin_networks).</p><div class="acts">' +
-            _toggle("Change a port…") + _toggle("Allowed networks…", 2) +
-            "</div>" +
+            '<section class="card hold"><h2>Ports</h2><dl class="kv">'
+            f"<dt>Sync (apps)</dt><dd>{_e(sync.server_address[1])}</dd>"
+            f"<dt>This admin page</dt><dd>{_e(state.port)}</dd></dl>"
+            '<p class="muted">A new sync port means every device must use the '
+            "new address in Settings, Sync.</p>"
+            f'<div class="acts">{_toggle("Change a port…")}</div>' +
             _panel("<p>A new sync port: every device must then use the new "
                    "address in Settings → Sync. A new admin page port moves "
                    "this page there (0 turns it off). Both ask for your "
@@ -4948,56 +5890,54 @@ class AdminHandler(BaseHTTPRequestHandler):
                        "Change the admin page port",
                        confirm="Change the admin page's port? This page then "
                                "moves there (0 turns it off)."),
-                   cancel="/admin/network") +
-            _panel("<p>Who may open this page: up to "
-                   f"{ADMIN_NETWORKS_MAX} networks, separated by commas. Your "
-                   f"address, <b>{_e(self.address)}</b>, must be in one of "
-                   "them. Saving restarts the server: log in again in a "
-                   "minute. Asks for your password.</p>" +
-                   self._post_form(
-                       session, "/admin/network/admin-networks",
-                       '<input class="wide" name="networks" required '
-                       'autocomplete="off" spellcheck="false" value="' +
-                       _e(", ".join(str(n) for n in state.networks)) +
-                       '" aria-label="Allowed networks, separated by commas">'
-                       + self._password_field(), "Save networks",
-                       confirm="Save the allowed networks? The server "
-                               "restarts; log in again in a minute.",
-                       klass="row wide"),
-                   2, cancel="/admin/network") + "</section>")
+                   cancel="/admin/network") + "</section>")
         cert = getattr(sync, "tls_cert", None)
         facts = certificate_facts(cert) if cert else {}
         if cert:
             left = facts.get("expires_at")
+            expires = facts.get("expires", "?")
+            on = (f'<time datetime="{_e(expires)}" title="{_e(expires)}">'
+                  f"{_e(_full_date(expires))}</time>")
+            names = facts.get("names") or []
+            also = (" · for " + _names(_e(n) for n in names)) if names else ""
             if left is None:
-                look, said = "", "expiry not known"
+                look = "warn"
+                said = ('<p><b>On</b> <span class="muted">· its expiry is not '
+                        f"known{also}</span></p>")
             else:
                 left -= time.time()
                 # Red from 30 days before it runs out, as on Status.
-                look = "good" if left > 30 * 86400 else "bad"
-                said = ("Expired" if left <= 0 else
-                        f"{'Valid' if look == 'good' else 'Expires soon'} · "
-                        f"{_time_left(left)} left")
-            expires = facts.get("expires", "?")
-            at = _parse_at(expires)
-            shown = (f"{at.day} {_MONTHS[at.month - 1]} {at.year}, "
-                     f"{at.strftime('%H:%M')} UTC" if at else expires)
-            state_html = (f'<strong class="{look}">{_e(said)}</strong>'
-                          if look else f'<span class="muted">{_e(said)}</span>')
-            facts_html = (
-                f'<div class="kv"><span>Expires</span><div>'
-                f'<time datetime="{_e(expires)}" title="{_e(expires)}">'
-                f"{_e(shown)}</time></div></div>"
-                '<div class="kv"><span>SHA-256 (devices pin this)</span><div>'
-                f'<code>{_e(facts.get("sha256", "?"))}</code></div></div>'
-                '<div class="kv"><span>File</span><div><code>'
-                f"{_e(cert)}</code></div></div>")
+                look = "ok" if left > CERT_SOON_DAYS * 86400 else "bad"
+                if left <= 0:
+                    said = (f'<p><b class="bad">Expired</b> <span class="muted">'
+                            f"on {on}{also}</span></p>")
+                elif look == "bad":
+                    said = (f'<p><b class="bad">Expires in {_e(_time_left(left))}'
+                            f'</b> <span class="muted">· on {on}{also}</span></p>')
+                else:
+                    said = (f'<p><b>On</b> <span class="muted">· valid until '
+                            f"{on} ({_e(_time_left(left))} left){also}</span></p>")
+            sha = str(facts.get("sha256", "?"))
+            pairs = [sha[i:i + 2].upper() for i in range(0, len(sha), 2)]
+            short = (":".join(pairs[:2]) + ":…:" + ":".join(pairs[-2:])
+                     if len(pairs) > 4 else sha)
+            details = (
+                f'<p class="muted">Fingerprint <code title="{_e(sha)}">'
+                f"{_e(short)}</code>. A new certificate means every device "
+                "needs the new certificate file, or it stops syncing.</p>"
+                '<details class="more"><summary>The whole fingerprint and the '
+                'file</summary><dl class="kv"><dt>SHA-256 (devices pin this)'
+                f"</dt><dd><code>{_e(sha)}</code></dd><dt>File</dt><dd><code>"
+                f"{_e(cert)}</code></dd></dl></details>")
         else:
-            state_html = '<strong class="bad">HTTPS is off</strong>'
-            facts_html = '<p class="bad">HTTPS is off.</p>'
+            look = "bad"
+            said = ('<p><b class="bad">HTTPS is off.</b> <span class="muted">'
+                    "Turn it on on the server: <code>" +
+                    _e(setup_command("tls on")) + "</code></span></p>")
+            details = ""
         certificate = (
-            '<section class="card hold"><div class="cardhead">'
-            f"<h2>HTTPS certificate</h2>{state_html}</div>{facts_html}"
+            '<section class="card hold"><h2>HTTPS certificate<span class="lamp '
+            f'{look}" aria-hidden="true"></span></h2>{said}{details}'
             '<div class="acts">' +
             _toggle("Make a new certificate…", red=True) + "</div>" +
             _panel("<p class=warn>A new certificate replaces this one: every "
@@ -5012,9 +5952,61 @@ class AdminHandler(BaseHTTPRequestHandler):
                        confirm="Make a new certificate? Every device then "
                                "needs the new certificate file."),
                    cancel="/admin/network") + "</section>")
+        # Who may open this page: admin_networks, one chip each. A chip's x
+        # sends the list without it; the one that lets you in has none.
+        listed = [str(n) for n in state.networks]
+        mine = [n for n in state.networks
+                if admin_address_allowed(self.address, [n])]
         chips = ""
-        for source in allow:
+        for network in state.networks:
+            rest = [n for n in state.networks if n != network]
+            if not rest or not admin_address_allowed(self.address, rest):
+                chips += (f'<span class="chip" title="Your own way in: it '
+                          f'stays">{_e(network)}</span>')
+                continue
             chips += (
+                f'<details class="src"><summary aria-label="Remove '
+                f'{_e(network)}…">{_e(network)}<i aria-hidden="true">×</i>'
+                '</summary><div class="panel">'
+                f"<p>Stop letting <b>{_e(network)}</b> open this page? Saving "
+                "restarts the server: log in again in a minute. Type your "
+                "password to confirm.</p>" +
+                self._post_form(
+                    session, "/admin/network/admin-networks",
+                    self._hidden("networks", ",".join(str(n) for n in rest)) +
+                    self._password_field(), "Remove", danger=True,
+                    confirm=f"Stop letting {network} open this page? The "
+                            "server restarts; log in again in a minute.") +
+                '<a class="btn plain" href="/admin/network" data-close>'
+                "Cancel</a></div></details>")
+        where = (f"is in <b>{_e(mine[0])}</b>" if mine else
+                 "is in none of them")
+        admins = (
+            '<section class="card hold"><h2>Who may open this page</h2>'
+            f'<p class="muted state">Your address, <b>{_e(self.address)}</b>, '
+            f"{where}. Saving a change restarts the server; log in again "
+            "after a minute.</p>"
+            f'<div class="chips">{chips}{_toggle("Add a network…", 2)}</div>' +
+            _panel("<p>Who may open this page: up to "
+                   f"{ADMIN_NETWORKS_MAX} networks, separated by commas. Add "
+                   "one at the end, or change the list. Your address, "
+                   f"<b>{_e(self.address)}</b>, must be in one of them. "
+                   "Saving restarts the server: log in again in a minute. "
+                   "Asks for your password.</p>" +
+                   self._post_form(
+                       session, "/admin/network/admin-networks",
+                       '<input class="wide" name="networks" required '
+                       'autocomplete="off" spellcheck="false" value="' +
+                       _e(", ".join(listed)) +
+                       '" aria-label="Allowed networks, separated by commas">'
+                       + self._password_field(), "Save networks",
+                       confirm="Save the allowed networks? The server "
+                               "restarts; log in again in a minute.",
+                       klass="row wide"),
+                   2, cancel="/admin/network") + "</section>")
+        sources = ""
+        for source in allow:
+            sources += (
                 f'<details class="src"><summary aria-label="Remove '
                 f'{_e(source)}…">{_e(source)}<i aria-hidden="true">×</i>'
                 '</summary><div class="panel">'
@@ -5026,61 +6018,69 @@ class AdminHandler(BaseHTTPRequestHandler):
                                   confirm=f"Stop letting {source} in?") +
                 '<a class="btn plain" href="/admin/network" data-close>'
                 "Cancel</a></div></details>")
-        if not chips:
-            chips = ('<p class="muted">Only the networks the server is on (no '
-                     "extra addresses).</p>")
+        if not sources:
+            sources = ('<p class="muted">Only the networks the server is on '
+                       "(no extra addresses).</p>")
         firewall = (
             '<section class="card"><h2>Who can reach the server</h2>'
-            '<p class="sub lead">Firewall sources let in besides the networks '
-            "the server is on, for sync and this page. Everything else is "
-            f'refused.</p><div class="chips">{chips}</div>' +
+            '<p class="muted state">Besides the networks the server is on, the '
+            "firewall lets these in, for sync and this page. Everything else "
+            f'is refused.</p><div class="chips">{sources}</div>' +
             self._helper_form(
                 session, "firewall-allow",
                 '<input name="arg1" required size="18" placeholder="e.g. '
                 '10.20.0.0/24" aria-label="Address or network to allow">',
-                "Allow", main=True) + "</section>")
-        body = f'<div class="pair">{ports}{certificate}</div>{firewall}'
-        return self._page("Network & HTTPS", body, session, "network")
+                "Allow") + "</section>")
+        body = f'<div class="grid2">{ports}{certificate}</div>{admins}{firewall}'
+        return self._page("Network and HTTPS", body, session, "network",
+                          sub="Ports, who may reach the server, and its "
+                              "certificate. Every change asks for your "
+                              "password.")
 
     # -- Backups ----------------------------------------------------------------------
-    #: A database, for a backup in the list (the mockup's icon).
-    DATABASE = ('<svg width="18" height="18" viewBox="0 0 24 24" fill="none" '
-                'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
-                'aria-hidden="true" focusable="false"><ellipse cx="12" cy="5" '
-                'rx="8" ry="3"></ellipse><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 '
-                '8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"></path></svg>')
-
     def _backups(self, session):
         state = self.state
         backups = list_backups(state.backup_dir)
+        # Who made each backup on this page (the log says it).
+        made_by = {}
+        if backups:
+            for line in state.accounts.login_log(ADMIN_LOG_LINES * 10):
+                if line.get("event") == "admin_backup_made":
+                    made_by.setdefault(str(line.get("backup", "")),
+                                       line.get("by") or "?")
         rows = ""
         for b in backups:
-            rows += (f'<div class="item"><span class="ico">{self.DATABASE}</span>'
-                     f'<div class="info"><strong>{_time(b["at"], _stamp)}'
-                     f'</strong><code>{_e(b["name"])}</code></div>'
-                     f'<span class="size">{_e(_size(b["bytes"]))}</span>' +
-                     self._post_form(session, "/admin/backups/delete",
-                                     self._hidden("name", b["name"]), "Delete",
-                                     confirm=f"Delete {b['name']}?",
-                                     klass="act", red=True) + "</div>")
+            by = made_by.get(b["name"])
+            meta = (f"Made by {_e(by)} · " if by else "") + _e(_size(b["bytes"]))
+            menu = _row_menu(
+                f"Actions for the backup of {_stamp(b['at'])}",
+                f"<p><code>{_e(b['name'])}</code></p>" +
+                self._post_form(session, "/admin/backups/delete",
+                                self._hidden("name", b["name"]),
+                                "Delete this backup",
+                                confirm=f"Delete {b['name']}?", klass="act",
+                                red=True))
+            rows += (f'<div class="item"><div class="info"><strong>'
+                     f"{_time(b['at'], _stamp)}</strong><span>{meta}</span>"
+                     f"</div>{menu}</div>")
         if not rows:
             rows = '<p class="muted">No backups yet.</p>'
 
-        def tile(label, value):
-            return (f'<div class="tile"><span>{_e(label)}</span>'
+        def stat(label, value):
+            return (f"<div><span>{_e(label)}</span>"
                     f"<strong>{value}</strong></div>")
         last = _time(backups[0]["at"], _stamp) if backups else "None yet"
-        body = ('<div class="tiles three">' + tile("Last backup", last) +
-                tile("Backups kept", _e(len(backups))) +
-                tile("Space used", _e(_size(sum(b["bytes"] for b in backups))))
-                + f'</div><div class="list pad">{rows}</div>'
-                f'<p class="foot">Backups are copies of the store in '
-                f"<code>{_e(state.backup_dir)}</code> on the server, readable "
-                "by the server's own account only. Vault contents stay "
-                "encrypted in them.</p>")
+        body = ('<section class="card stats">' + stat("Last backup", last) +
+                stat("Kept", _e(_plural(len(backups), "backup"))) +
+                stat("Space used", _e(_size(sum(b["bytes"] for b in backups))))
+                + f'</section><div class="list">{rows}</div>'
+                f'<p class="foot">Kept in <code>{_e(state.backup_dir)}</code> '
+                "on the server, readable by the server's own account only.</p>")
         make = self._post_form(session, "/admin/backups/make", "",
                                "Make a backup now", main=True, klass="act")
-        return self._page("Backups", body, session, "backups", action=make)
+        return self._page("Backups", body, session, "backups", action=make,
+                          sub="Copies of the store on the server. Vault "
+                              "contents stay encrypted in them.")
 
     def _post_make_backup(self, session, form, path):
         try:
@@ -5098,20 +6098,32 @@ class AdminHandler(BaseHTTPRequestHandler):
         return self._done(session, f"Deleted {name}.", "/admin/backups")
 
 
-def admin_password_command(name: str) -> str:
-    """What sets a web admin's password, typed on this server."""
+def setup_command(words: str) -> str:
+    """The setup's command ``words`` ("tls on"), as typed on this server."""
     if os.name == "nt":
         return (f'"C:\\Program Files\\SecretSpace Server\\'
-                f'SecretSpace-Server-Setup.exe" admin password {name}')
-    return f"sudo secretspace-setup admin password {name}"
+                f'SecretSpace-Server-Setup.exe" {words}')
+    return f"sudo secretspace-setup {words}"
+
+
+def admin_password_command(name: str) -> str:
+    """What sets a web admin's password, typed on this server."""
+    return setup_command(f"admin password {name}")
 
 
 def make_admin_server(sync, host: str, state: AdminState) -> "SyncServer":
     """The admin page's listener beside ``sync``, with its certificate."""
     httpd = SyncServer((host, state.port), AdminHandler)
+    httpd.max_connections = ADMIN_MAX_CONNECTIONS
+    httpd.max_per_address = ADMIN_MAX_CONNECTIONS_PER_ADDRESS
+    # Before TLS: who is not on these networks costs no handshake and no
+    # thread. (AdminHandler._gate asks again, for every request.)
+    httpd.serves = lambda address: admin_address_allowed(address,
+                                                         state.networks)
     httpd.admin = state
     httpd.ssl_context = sync.ssl_context
     httpd.tls_cert = getattr(sync, "tls_cert", None)
+    httpd.log_addresses = getattr(sync, "log_addresses", "full")
     return httpd
 
 
@@ -5139,6 +6151,47 @@ def resolve_admin(args, environ=None):
         print(f"{e} The admin page is off.")
         return 0, []
     return port, networks
+
+
+def resolve_log(args, environ=None):
+    """(addresses, days) the logs keep: a flag wins, then
+    $SECRETSPACE_LOG_ADDRESSES / $SECRETSPACE_LOG_DAYS, then "full" and 0.
+    A bad value never stops the server, and is taken as the one that does no
+    harm: no addresses written, no lines removed."""
+    environ = os.environ if environ is None else environ
+
+    def value(flag, name):
+        given = getattr(args, flag, None)
+        return given if given is not None else env_setting(environ, name)
+    try:
+        addresses = check_log_addresses(value("log_addresses", "LOG_ADDRESSES"))
+    except ValueError as e:
+        print(f"{e} Until that is set right, the logs hold no addresses.")
+        addresses = "off"
+    try:
+        days = check_log_days(value("log_days", "LOG_DAYS"))
+    except ValueError as e:
+        print(f"{e} Until that is set right, no log lines are removed.")
+        days = 0
+    return addresses, days
+
+
+def start_pruning(accounts, sleep=time.sleep) -> None:
+    """With log_days set: remove older audit lines now and once a day, in a
+    thread of its own."""
+    def run():
+        while True:
+            try:
+                removed = accounts.prune_audit()
+                if removed:
+                    print(f"Removed {_plural(removed, 'audit log line')} "
+                          f"older than {_plural(accounts.log_days, 'day')}.")
+                    sys.stdout.flush()
+            except Exception:           # never the end of the thread
+                traceback.print_exc()
+            sleep(LOG_PRUNE_SECONDS)
+    if accounts.log_days:
+        threading.Thread(target=run, daemon=True, name="log-days").start()
 
 
 def start_admin(httpd, args) -> None:
@@ -5176,7 +6229,8 @@ def start_admin(httpd, args) -> None:
 
 def load_token(args) -> str:
     """
-    The shared secret, from --token-file, $SECRETSPACE_TOKEN, or server/token.
+    The token, from --token-file, $SECRETSPACE_TOKEN, or server/token: the
+    sign-up code for new accounts until an admin sets one on the admin page.
 
     Deliberately not a command-line --token: arguments are visible in `ps` to
     every user on the box.
@@ -5204,8 +6258,8 @@ def load_token(args) -> str:
     sys.exit("No token. Create one with:\n"
              "    python3 -c \"import secrets;print(secrets.token_urlsafe(32))\""
              " > server/token\n"
-             "then chmod 600 server/token, and give the same value to the "
-             "client.")
+             "then chmod 600 server/token. It is the sign-up code for new "
+             "accounts.")
 
 
 def parse_port(value: str, source: str) -> int:
@@ -5293,8 +6347,23 @@ class SyncServer(ThreadingHTTPServer):
 
     ssl_context = None
     tls_cert = None
+    #: What the logs keep (resolve_log).
+    log_addresses = "full"
+    log_days = 0
+    #: How many connections are answered at once (MAX_CONNECTIONS), and
+    #: whether an address is served at all (None: every one is).
+    max_connections = MAX_CONNECTIONS
+    max_per_address = MAX_CONNECTIONS_PER_ADDRESS
+    serves = None
+    #: Connections the system keeps waiting while others are accepted.
+    request_queue_size = 128
 
     def __init__(self, *args, **kwargs):
+        self._held = collections.Counter()  # counted_address -> connections
+        self._held_lock = threading.Lock()
+        # One line in the log per address and minute about connections that
+        # were closed unanswered.
+        self._refusals = NameLimit(1, 1)
         super().__init__(*args, **kwargs)
         self.started_at = utc_now()
         self.started = time.time()
@@ -5302,6 +6371,68 @@ class SyncServer(ThreadingHTTPServer):
         # Connections open now (MAX_KEEPALIVE_CONNECTIONS).
         self.open_connections = 0
         self._open_lock = threading.Lock()
+
+    def handle_error(self, request, client_address):
+        """An error in a connection's thread, to the log. (Not the standard
+        one, which writes the address whatever log_addresses says.)"""
+        address = logged_address(client_address[0], self.log_addresses) or "-"
+        sys.stderr.write(f"Error while answering {address}:\n"
+                         f"{traceback.format_exc()}")
+        sys.stderr.flush()
+
+    # -- who gets a connection ------------------------------------------------
+    def get_request(self):
+        try:
+            return super().get_request()
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                time.sleep(0.1)         # out of files: do not spin
+            raise
+
+    def _let_in(self, address) -> str:
+        """Count a new connection of ``address``, or say why not."""
+        if self.serves is not None and not self.serves(address):
+            return "it is not on the admin page's networks (admin_networks)"
+        key, ip = counted_address(address), _ip(address)
+        with self._held_lock:
+            if sum(self._held.values()) >= self.max_connections:
+                return "too many connections are open"
+            if self._held[key] >= self.max_per_address and \
+                    not (ip is not None and ip.is_loopback):
+                return "too many connections from this address are open"
+            self._held[key] += 1
+        return ""
+
+    def _let_out(self, address) -> None:
+        key = counted_address(address)
+        with self._held_lock:
+            self._held[key] -= 1
+            if self._held[key] <= 0:
+                del self._held[key]
+
+    def process_request(self, request, client_address):
+        """In the thread that accepts connections: nothing here may wait."""
+        why = self._let_in(client_address[0])
+        if not why:
+            try:
+                return super().process_request(request, client_address)
+            except RuntimeError as e:       # no thread to be had
+                self._let_out(client_address[0])
+                why = str(e)
+        try:
+            request.close()
+        except OSError:
+            pass
+        if self._refusals.take(counted_address(client_address[0])):
+            shown = logged_address(client_address[0], self.log_addresses) or "-"
+            sys.stderr.write(f"Closed a connection from {shown}: {why}.\n")
+            sys.stderr.flush()
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._let_out(client_address[0])
 
     def finish_request(self, request, client_address):
         with self._open_lock:
@@ -5351,13 +6482,17 @@ class SyncServer(ThreadingHTTPServer):
         except OSError:
             pass
         try:
-            request.settimeout(self.DRAIN_SECONDS)
             left = self.DRAIN_BYTES
-            while left > 0:
+            ends = time.monotonic() + self.DRAIN_SECONDS
+            while left > 0 and time.monotonic() < ends:
+                request.settimeout(self.DRAIN_SECONDS)
                 chunk = request.recv(min(65536, left))
                 if not chunk:
                     break
                 left -= len(chunk)
+                # A client still sending in earnest is read to its end.
+                ends = min(ends + len(chunk) / MIN_BYTES_PER_SECOND,
+                           time.monotonic() + UNREAD_BODY_SECONDS)
         except (OSError, ValueError):
             pass
         try:
@@ -5372,7 +6507,8 @@ class SyncServer(ThreadingHTTPServer):
 
 
 def certificate_facts(path: str) -> dict:
-    """The server certificate's expiry and SHA-256, for the admin's Status."""
+    """The server certificate's expiry, SHA-256 and names, for the admin
+    page."""
     facts = {}
     try:
         with open(path, encoding="ascii") as f:
@@ -5388,6 +6524,10 @@ def certificate_facts(path: str) -> dict:
         facts["expires"] = datetime.fromtimestamp(
             expires, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         facts["expires_at"] = expires
+        # The names it is for (Network and HTTPS shows them).
+        facts["names"] = [str(value) for kind, value in
+                          decoded.get("subjectAltName", ())
+                          if kind in ("DNS", "IP Address")][:8]
     except Exception:
         pass
     return facts
@@ -5456,7 +6596,8 @@ def main(argv=None):
                              f"else {DEFAULT_PORT})")
     parser.add_argument("--store", default=os.path.join(here, "store"),
                         help="directory for the encrypted blobs")
-    parser.add_argument("--token-file", help="file holding the shared token")
+    parser.add_argument("--token-file", help="file holding the token (the sign-up "
+                        "code until an admin sets one)")
     parser.add_argument("--cert", help="TLS certificate, PEM (enables HTTPS; "
                         "default: $SECRETSPACE_CERT, which the setup's `tls` "
                         "command writes)")
@@ -5474,6 +6615,14 @@ def main(argv=None):
                         help="who may open the admin page, comma-separated "
                              "(default: $SECRETSPACE_ADMIN_NETWORKS, else "
                              "loopback and the private ranges)")
+    parser.add_argument("--log-addresses", metavar="HOW",
+                        help="the clients' addresses in every log: full, "
+                             "short (the network only) or off (default: "
+                             "$SECRETSPACE_LOG_ADDRESSES, else full)")
+    parser.add_argument("--log-days", metavar="N",
+                        help="remove lines of the audit logs older than N "
+                             "days (default: $SECRETSPACE_LOG_DAYS, else 0: "
+                             "never)")
     parser.add_argument("--settings", metavar="FILE",
                         help="sync.env, read by the admin page to show the "
                              "firewall settings")
@@ -5498,6 +6647,7 @@ def main(argv=None):
     httpd.store = Store(args.store)
     httpd.token = token
     os.makedirs(httpd.store.root, exist_ok=True)
+    httpd.log_addresses, httpd.log_days = resolve_log(args)
 
     scheme = "http"
     cert, key = resolve_tls(args)
@@ -5511,6 +6661,7 @@ def main(argv=None):
                      "command, or check that this user can read them.")
         scheme = "https"
     start_admin(httpd, args)
+    start_pruning(accounts_of(httpd))
 
     # flush: under systemd stdout is a pipe and fully buffered, so without it
     # these lines never reach the journal while the server is running -- and
@@ -5519,9 +6670,13 @@ def main(argv=None):
     print(f"Vault store: {httpd.store.root}")
     if scheme == "http" and args.host not in ("127.0.0.1", "localhost"):
         print("NOTE: plain HTTP on a network address. Vaults are encrypted "
-              "either way, but the sync token travels in the clear -- fine on "
+              "either way, but logins travel in the clear -- fine on "
               "a home network or VPN you trust; the setup's `tls` command "
               "turns HTTPS on.")
+    if (httpd.log_addresses, httpd.log_days) != ("full", 0):
+        print(f"Logs: addresses {httpd.log_addresses}, audit log lines kept " +
+              (_plural(httpd.log_days, "day") if httpd.log_days else
+               "with no limit of days") + ".")
     sys.stdout.flush()
     try:
         httpd.serve_forever()
