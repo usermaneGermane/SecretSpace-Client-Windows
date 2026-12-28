@@ -1523,6 +1523,17 @@ def put_vault_back(account: accounts.Account, vault_id: str) -> str:
 # ---------------------------------------------------------------------------
 # Sharing a vault (phase 4)
 # ---------------------------------------------------------------------------
+def _same_name(asked: str, reply: dict) -> str:
+    """The name in a server's reply, as the server spells it. It must be the
+    one asked for, in any letter case (as the server compares names)."""
+    name = str(reply.get("username") or asked)
+    if name.lower() != asked.lower():
+        raise SyncError(f"The server was asked for “{asked}” and answered "
+                        f"about “{name[:64]}”. Nothing was changed. Do not "
+                        "trust this server with shared vaults.")
+    return name
+
+
 def lookup_contact(account: accounts.Account, server: AccountServer,
                    username: str) -> dict:
     """
@@ -1536,11 +1547,7 @@ def lookup_contact(account: accounts.Account, server: AccountServer,
     Nothing is remembered here; :func:`trust_contact` does that.
     """
     reply = server.public_keys(username)
-    name = str(reply.get("username") or username)
-    if name.lower() != username.lower():    # (the server ignores the case)
-        raise SyncError(f"The server was asked for “{username}” and answered "
-                        f"about “{name[:64]}”. Nothing was changed. Do not "
-                        "trust this server with shared vaults.")
+    name = _same_name(username, reply)
     try:
         public = base64.b64decode(reply["public_key"], validate=True)
         signing = base64.b64decode(reply.get("signing_key") or "", validate=True)
@@ -2072,7 +2079,7 @@ def sign_in(url: str, ca_file: str, username: str, password: str,
     server = AccountServer(url, ca_file)
     server.check_api()
     pre = server.prelogin(username)
-    username = pre.get("username") or username         # the server's spelling
+    username = _same_name(username, pre)               # the server's spelling
 
     if secret_key_text:
         secret = account_crypto.parse_secret_key(secret_key_text)

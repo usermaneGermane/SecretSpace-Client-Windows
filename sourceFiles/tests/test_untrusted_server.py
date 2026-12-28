@@ -832,3 +832,14 @@ def test_a_reply_that_breaks_off_is_an_error(odd, client):
     Odd.reply = (200, {"Content-Length": "100"}, [b"{}"])
     with pytest.raises(SyncError):
         client(odd())._request("GET", "/v2/me")
+
+
+def test_a_sign_in_takes_no_other_name(monkeypatch):
+    """Nor may a server send a sign-in to another account of this computer."""
+    monkeypatch.setattr(account_sync.AccountServer, "check_api",
+                        lambda self: None)
+    monkeypatch.setattr(account_sync.AccountServer, "prelogin",
+                        lambda self, name: {"username": "bob2", "kdf": {}})
+    with pytest.raises(SyncError, match="answered about “bob2”"):
+        account_sync.sign_in("http://127.0.0.1:9", "", "bob", "a password")
+    assert account_sync._same_name("bob", {"username": "Bob"}) == "Bob"
