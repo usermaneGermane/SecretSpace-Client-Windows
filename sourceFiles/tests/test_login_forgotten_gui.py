@@ -38,7 +38,9 @@ def window(app, server, monkeypatch, frame_modal):              # noqa: F811
     server.edit(login_public=None)
     app.asked, app.answer, app.toasts = [], True, []
 
-    def confirm(title, message, danger=True, ok_text=None, cancel_text=None):
+    def confirm(title, message, danger=True, ok_text=None, cancel_text=None,
+                enter_confirms=True):
+        assert not enter_confirms
         app.asked.append((title, message, danger, ok_text, cancel_text))
         return app.answer
     monkeypatch.setattr(app, "_confirm", confirm)

@@ -1244,8 +1244,8 @@ def login_known_here(username: str, keyset: dict, url: str) -> bool:
     try:
         return _login_known(_open_info(username, _read_any_info(username),
                                        keyset), url)
-    except ValueError:          # damaged, which the sign-in says itself
-        return False
+    except ValueError:          # damaged: rather ask than pass it over
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -1453,6 +1453,11 @@ def unlock(username: str, password: str, secret_key_text: str = None,
         if not forget_sealed:
             raise
         info, forgot = _without_sealed(raw, keyset), True
+        # Which servers know the login was in it too: its own counts as one
+        # that does, so that the user is asked and not passed over.
+        url = (info.get("server") or {}).get("url")
+        if url:
+            info["logins_known"] = [_server_name(url)]
     _remove_old_files(username)
     if typed is not None:
         info = dict(info)

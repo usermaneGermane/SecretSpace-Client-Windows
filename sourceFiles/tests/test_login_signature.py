@@ -665,6 +665,22 @@ def test_nor_is_signing_in_on_a_pc_that_has_the_account(server, alice, device): 
     assert server.record()["login_public"] and account.login_known(server.url)
 
 
+def test_damage_to_what_is_remembered_does_not_make_it_unknown(server, alice, device):  # noqa: F811,E501
+    raw = accounts._read_any_info("alice")
+    raw["sealed"] = dict(raw["sealed"], ciphertext="AAAA")
+    accounts._write_raw("alice", raw)
+    server.edit(login_public=None)
+    with pytest.raises(LoginForgotten):         # a sign-in over it
+        account_sync.sign_in(server.url, "", "alice", PW, alice.kit)
+    account = accounts.unlock("alice", PW, forget_sealed=True)
+    with pytest.raises(LoginForgotten):
+        account_sync.logged_in(account)
+    assert "login_public" not in server.record()
+    account_sync.logged_in(account, register_again=True)
+    assert server.record()["login_public"] == account_crypto.login_public_of(
+        account.login_seed)
+
+
 def test_another_server_knows_nothing_and_is_told(server, alice, tmp_path):
     other = Running(str(tmp_path / "other")).start()
     try:

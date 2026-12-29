@@ -526,7 +526,7 @@ def button_width(text, least):
 
 
 def confirm(root, title, message, danger=True, icon_path=None,
-            ok_text=None, cancel_text=None):
+            ok_text=None, cancel_text=None, enter_confirms=True):
     """
     The yes/no box: Cancel at the left, Delete (``danger``) or Confirm at
     the right. ``ok_text`` / ``cancel_text`` name the buttons instead (e.g.
@@ -558,7 +558,8 @@ def confirm(root, title, message, danger=True, icon_path=None,
                                                      CONFIRM_OK_WIDTH))
     ok_button.pack(side="right")
     top.pm_buttons = (cancel_text, ok_text)        # for the smoke test
-    top.bind("<Return>", lambda e: ok())
+    # Where a yes by reflex would do harm, Enter is the way out.
+    top.bind("<Return>", lambda e: ok() if enter_confirms else top.destroy())
     top.bind("<Escape>", lambda e: top.destroy())
     root.wait_window(top)
     return result["ok"]

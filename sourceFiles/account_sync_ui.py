@@ -152,7 +152,7 @@ def ask_register_again(app) -> bool:
         "“Register again”.\n\n"
         "If nobody put back a backup, choose “Cancel”: this may not be the "
         "real server. Your vaults stay on this PC either way.",
-        ok_text="Register again") and getattr(app, "_session", 0) == session
+        ok_text="Register again", enter_confirms=False) and getattr(app, "_session", 0) == session
 
 
 def _next_vault(app, run, attempt):
