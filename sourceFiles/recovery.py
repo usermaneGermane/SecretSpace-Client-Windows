@@ -19,7 +19,8 @@ Key is made and a new Emergency Kit shown. Either way the phrase alone is
 enough, as it must be for someone who lost both password and kit.
 
 An account on a server is changed there first (POST /v2/recovery, proving
-with a secret from the keyset that the phrase really opened it): if
+with a secret from the keyset, and a signature by its signing key, that the
+phrase really opened it): if
 the server cannot be reached, nothing changes anywhere, so this PC and the
 server never disagree about the password. Other devices then sign in again
 with the new password (and the new kit, if one was made).
@@ -55,7 +56,7 @@ class Pending:
     """
 
     def __init__(self, opened, password, secret, new_secret, phrase,
-                 sealed_keyset, login_key, sealed_recovery):
+                 sealed_keyset, login_key, login_seed, sealed_recovery):
         self.username = opened.username
         self.opened = opened
         self.password = password
@@ -65,6 +66,7 @@ class Pending:
         self.recovery_phrase = phrase
         self.sealed_keyset = sealed_keyset
         self.login_key = login_key
+        self.login_seed = login_seed
         self.sealed_recovery = sealed_recovery
 
     def save(self):
@@ -79,8 +81,7 @@ class Pending:
                 raise SyncError("This server cannot recover accounts yet: it "
                                 "needs SecretSpace Server 2.0.0 or "
                                 "newer. Nothing was changed.")
-            remote.recover({
-                "username": self.username,
+            remote.recover(self.username, self.opened.keyset, self.login_seed, {
                 "recovery_proof": _b64(account_crypto.recovery_proof(
                     self.opened.keyset)),
                 "login_key": _b64(self.login_key),
@@ -93,7 +94,7 @@ class Pending:
             try:
                 account, data = account_sync.sign_in(
                     server["url"], server.get("ca_file", ""), self.username,
-                    self.password, self.secret_key_text)
+                    self.password, self.secret_key_text, login_known=True)
             except Exception as e:
                 raise SyncError(
                     "The account was recovered on the server, but this PC "
@@ -186,13 +187,13 @@ def prepare(opened: Opened, new_password: str) -> Pending:
     new_secret = secret is None
     if new_secret:
         secret = account_crypto.new_secret_key()
-    sealed_keyset, login = account_crypto.reseal_with_new_password(
+    sealed_keyset, login, seed = account_crypto.reseal_with_new_password(
         opened.username, opened.keyset, new_password, secret,
         account_crypto.ARGON2_PASSES, account_crypto.ARGON2_MEMORY_KIB,
         account_crypto.ARGON2_LANES)
     phrase = account_crypto.new_recovery_phrase()
     return Pending(opened, new_password, secret, new_secret, phrase,
-                   sealed_keyset, login,
+                   sealed_keyset, login, seed,
                    account_crypto.seal_recovery(phrase, opened.username,
                                                 opened.keyset))
 

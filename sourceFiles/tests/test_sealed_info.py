@@ -313,7 +313,7 @@ def test_forget_does_nothing_to_a_file_that_opens(acc):
 def test_a_recovery_with_damage_changes_the_keys_and_then_says_so(acc):
     put(damage("ciphertext", raw()))
     broken = raw()["sealed"]
-    sealed, _ = account_crypto.reseal_with_new_password(
+    sealed, _, _ = account_crypto.reseal_with_new_password(
         "alice", acc.keyset, NEW_PW, acc._secret, 1, 1024, 1)
     accounts.replace_keys("alice", sealed, acc.sealed_files()["recovery"],
                           acc._secret, NEW_PW, acc.keyset)
@@ -370,7 +370,8 @@ def test_the_command_line(acc, monkeypatch):
     # A session: the agent holds the keyset, the file is opened with it.
     kept = {"username": "alice", "mark": cli_agent._keyset_mark("alice"),
             "keyset": acc.keyset, "until": 9e9,
-            "secret": account_crypto._b64(acc._secret), "login_key": None}
+            "secret": account_crypto._b64(acc._secret), "login_key": None,
+            "login_seed": None}
     monkeypatch.setattr(cli_agent, "_ask",
                         lambda u, q: json.dumps(kept).encode())
     account, _ = cli_agent.opened("alice")

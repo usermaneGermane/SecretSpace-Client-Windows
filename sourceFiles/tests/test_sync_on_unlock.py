@@ -399,7 +399,7 @@ def run_account_sync(monkeypatch, error=None, conflicts=(), **options):
             committed.append(choices)
             return data
 
-    def logged_in(account):
+    def logged_in(account, **_how):
         if error:
             raise error
         return Server()

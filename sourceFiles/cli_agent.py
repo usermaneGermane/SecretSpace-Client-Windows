@@ -63,6 +63,8 @@ def start(account, minutes: int) -> float:
         "secret": account_crypto._b64(account._secret),
         "login_key": account_crypto._b64(account.login_key)
         if account.login_key else "",
+        "login_seed": account_crypto._b64(account.login_seed)
+        if account.login_seed else "",
         "session": session_path(account.username)}
     options = {"creationflags": subprocess.DETACHED_PROCESS
                | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" \
@@ -147,7 +149,9 @@ def opened(username: str):
             kept["keyset"],
             account_crypto._unb64(kept["secret"], "Secret Key"),
             account_crypto._unb64(kept["login_key"], "login key")
-            if kept["login_key"] else None)
+            if kept["login_key"] else None,
+            login_seed=account_crypto._unb64(kept["login_seed"], "login seed")
+            if kept["login_seed"] else None)
         return account, kept["until"]
     except (OSError, ValueError, KeyError, TypeError,
             accounts.NeedsConversion):

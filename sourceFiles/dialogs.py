@@ -1094,7 +1094,8 @@ def _sync_section(app, page, body, hint):
         _page_button(
             setting_row(syn, "Not on a server yet",
                         "Keep this account in step across your devices "
-                        "through your own SecretSpace Server (2.1 or newer).",
+                        "through your own SecretSpace Server "
+                        f"({account_sync.MIN_SERVER} or newer).",
                         hint, first=True),
             "Set up…", lambda: page.after_dialog(
                 lambda: account_sync_ui.server_dialog(app))).pack()

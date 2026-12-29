@@ -24,7 +24,6 @@ import secret_store                                             # noqa: E402
 import sync                                                     # noqa: E402
 import sync_client                                              # noqa: E402
 import secretspace_server                                           # noqa: E402
-import secretspace_server_5_1_7                                 # noqa: E402
 from account_sync import LoginFailed                            # noqa: E402
 from sync_client import SyncError                               # noqa: E402
 
@@ -45,13 +44,20 @@ def server(tmp_path):
 
 @pytest.fixture
 def old_server(tmp_path):
-    """A server of 5.1.7: it keeps no signature on a recovery copy."""
-    yield from run_server(secretspace_server_5_1_7, tmp_path)
+    """A server that keeps no signature on a recovery copy, as those before
+    5.4. (A real one is too old for this app: it does not know the signed
+    login. So this is the current one, which loses that field.)"""
+    class Handler(secretspace_server.Handler):
+        def _read_body(self, *args, **kwargs):
+            body = super()._read_body(*args, **kwargs)
+            body.pop("recovery_sig", None)
+            return body
+    yield from run_server(secretspace_server, tmp_path, Handler)
 
 
-def run_server(module, tmp_path):
+def run_server(module, tmp_path, handler=None):
     """The server in ``module`` on a free port, until the test is over."""
-    httpd = module.SyncServer(("127.0.0.1", 0), module.Handler)
+    httpd = module.SyncServer(("127.0.0.1", 0), handler or module.Handler)
     httpd.store = module.Store(str(tmp_path / "store"))
     httpd.token = TOKEN
     os.makedirs(httpd.store.root, exist_ok=True)
@@ -154,7 +160,7 @@ def test_a_server_without_accounts_says_so(server, device, monkeypatch):
     monkeypatch.setattr(account_sync.AccountServer, "health",
                         lambda self: {"ok": True, "service": "secretspace-sync"})
     account = new_account().save()
-    with pytest.raises(SyncError, match="5.0.0 or newer"):
+    with pytest.raises(SyncError, match="6.0.0 or newer"):
         account_sync.connect(account, server.url, "", TOKEN)
 
 

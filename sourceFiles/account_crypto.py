@@ -9,7 +9,9 @@ The pieces, from what the user types to what opens a vault::
 
     master password --Argon2id(salt)--+
                                       +--HKDF--> AUK (Account Unlock Key)
-    Secret Key (128 bits) ------------+   \\----> Login Key (for the server)
+    Secret Key (128 bits) ------------+   |----> Login Key (for the server)
+                                          \\----> login seed (signs the login;
+                                                  it never leaves the device)
 
     AUK            --AES-GCM--> keyset {X25519 private key, personal vault key,
                                         Ed25519 seed, recovery proof}
@@ -258,7 +260,7 @@ def parse_secret_key(text: str) -> bytes:
 
 
 # ===========================================================================
-# Master password + Secret Key -> AUK and Login Key
+# Master password + Secret Key -> AUK, Login Key and login seed
 # ===========================================================================
 def _normalise(password: str) -> bytes:
     # The same password typed on Windows and on Linux (or pasted) can arrive
@@ -271,10 +273,14 @@ def derive_account_keys(master_password: str, secret_key: bytes, username: str,
                         memory_kib: int = ARGON2_MEMORY_KIB,
                         lanes: int = ARGON2_LANES, fmt: Format = NOW):
     """
-    (AUK, Login Key). Both need the password AND the Secret Key; the HKDF
-    labels keep them independent, so a server that sees the Login Key learns
-    nothing about the AUK. The username is mixed in so two accounts with the
-    same password and (impossibly) the same salt still differ.
+    (AUK, Login Key, login seed). All need the password AND the Secret Key;
+    the HKDF labels keep them independent, so a server that sees the Login
+    Key learns nothing about the other two. The username is mixed in so two
+    accounts with the same password and (impossibly) the same salt still
+    differ.
+
+    The login seed (6.0) is the private half of the key pair that signs a
+    login. Its label is always the current format's: SecretSpace 3 had none.
     """
     if not master_password:
         raise CryptoError("Enter the master password.")
@@ -286,7 +292,8 @@ def derive_account_keys(master_password: str, secret_key: bytes, username: str,
     who = unicodedata.normalize("NFKC", username).encode("utf-8")
     auk = _hkdf(stretched, secret_key, fmt.label("account unlock key|") + who)
     login = _hkdf(stretched, secret_key, fmt.label("login key|") + who)
-    return auk, login
+    seed = _hkdf(stretched, secret_key, NOW.label("login signature|") + who)
+    return auk, login, seed
 
 
 # ===========================================================================
@@ -745,6 +752,50 @@ def verify(signing_key: bytes, message: bytes, signature: str) -> bool:
 
 
 # ===========================================================================
+# What a login, a new password and a recovery sign (6.0, DESIGN-SEC-6.0.md)
+# ===========================================================================
+#: What is signed for. LOGIN by the login seed's key; the other two, which
+#: change how the account logs in, by the account's signing key.
+LOGIN, LOGIN_KEY, RECOVER = "login", "login key", "recover"
+
+
+def login_message(what: str, username: str, nonce: str, certificate: str,
+                  origin: str, extra: str = "-") -> bytes:
+    """
+    The bytes a server checks: they name the account, a one-time number and
+    the server this device is really connected to (the SHA-256 of the
+    certificate it sees there, and its address), so that a signature given
+    to one server is worth nothing at another. No field may hold a line end:
+    it could pass for the next one.
+    """
+    fields = (f"SecretSpace 6 {what}", username, nonce, certificate, origin,
+              extra)
+    if any(c in field for field in fields for c in "\r\n"):
+        raise CryptoError("The login cannot be signed: one of its details has "
+                          "a line end in it.")
+    return "\n".join(fields).encode("utf-8")
+
+
+def login_public_of(login_seed: bytes) -> str:
+    """The public half of the login's key pair, as a server gets it."""
+    return _b64(Ed25519PrivateKey.from_private_bytes(login_seed).public_key()
+                .public_bytes(serialization.Encoding.Raw,
+                              serialization.PublicFormat.Raw))
+
+
+def sign_login(login_seed: bytes, message: bytes) -> str:
+    return _b64(Ed25519PrivateKey.from_private_bytes(login_seed).sign(message))
+
+
+def recover_extra(login_public: str, sealed_keyset: str,
+                  sealed_recovery: str) -> str:
+    """The last field of a recovery's message: all that it replaces."""
+    return " ".join((login_public, *(
+        hashlib.sha256(text.encode("utf-8")).hexdigest()
+        for text in (sealed_keyset, sealed_recovery))))
+
+
+# ===========================================================================
 # A vault's entries under its own key
 # ===========================================================================
 VAULT_MAGIC = NOW.vault_magic
@@ -962,12 +1013,13 @@ def create_account(username: str, master_password: str,
     """
     Everything a new account needs, made on this device. The caller shows
     ``secret_key_text`` (Emergency Kit) and ``recovery_phrase`` once, stores
-    the sealed blobs, and keeps ``login_key`` only to register with a server.
+    the sealed blobs, and keeps ``login_key`` and ``login_seed`` only to
+    register with a server.
     """
     secret = new_secret_key()
     salt = os.urandom(SALT_LEN)
-    auk, login = derive_account_keys(master_password, secret, username, salt,
-                                     passes, memory_kib, lanes)
+    auk, login, seed = derive_account_keys(master_password, secret, username,
+                                           salt, passes, memory_kib, lanes)
     keyset = new_keyset()
     phrase = new_recovery_phrase()
     return {
@@ -977,6 +1029,7 @@ def create_account(username: str, master_password: str,
         "secret_key_text": format_secret_key(secret),
         "recovery_phrase": phrase,
         "login_key": login,
+        "login_seed": seed,
         "sealed_keyset": seal_keyset(auk, keyset, salt, KDF_ARGON2ID, passes,
                                      memory_kib, lanes),
         "sealed_recovery": seal_recovery(phrase, username, keyset),
@@ -986,18 +1039,17 @@ def create_account(username: str, master_password: str,
 def unlock_account(username: str, master_password: str, secret_key: bytes,
                    sealed_keyset: str):
     """
-    (keyset, login key) from the master password and the Secret Key, in
-    whichever format the keyset is sealed. The login key is the one of that
-    format -- what a server that holds this keyset expects.
+    (keyset, login key, login seed) from the master password and the Secret
+    Key, in whichever format the keyset is sealed. The login key is the one
+    of that format -- what a server that holds this keyset expects.
     """
     head = keyset_header(sealed_keyset)
     if head["kdf"] != KDF_ARGON2ID:
         raise CryptoError("That is a recovery copy, not the account file.")
-    auk, login = derive_account_keys(master_password, secret_key, username,
-                                     head["salt"], head["passes"],
-                                     head["memory_kib"], head["lanes"],
-                                     format_of(head["format"]))
-    return open_keyset(auk, sealed_keyset), login
+    auk, login, seed = derive_account_keys(
+        master_password, secret_key, username, head["salt"], head["passes"],
+        head["memory_kib"], head["lanes"], format_of(head["format"]))
+    return open_keyset(auk, sealed_keyset), login, seed
 
 
 def convert_keyset(username: str, master_password: str, secret_key: bytes,
@@ -1010,20 +1062,22 @@ def convert_keyset(username: str, master_password: str, secret_key: bytes,
     others find it already done.
 
     Returns {"keyset", "sealed_keyset", "login_key" (the new one),
-    "old_login_key" (what the server still expects until it is told)}.
+    "old_login_key" (what the server still expects until it is told),
+    "login_seed"}.
     """
     head = keyset_header(sealed_keyset)
     if head["kdf"] != KDF_ARGON2ID:
         raise CryptoError("That is a recovery copy, not the account file.")
     cost = (head["passes"], head["memory_kib"], head["lanes"])
-    keyset, old_login = unlock_account(username, master_password, secret_key,
-                                       sealed_keyset)
-    auk, login = derive_account_keys(master_password, secret_key, username,
-                                     head["salt"], *cost)
+    keyset, old_login, _ = unlock_account(username, master_password,
+                                          secret_key, sealed_keyset)
+    auk, login, seed = derive_account_keys(master_password, secret_key,
+                                           username, head["salt"], *cost)
     return {"keyset": keyset,
             "sealed_keyset": seal_keyset(auk, keyset, head["salt"],
                                          KDF_ARGON2ID, *cost),
-            "login_key": login, "old_login_key": old_login}
+            "login_key": login, "old_login_key": old_login,
+            "login_seed": seed}
 
 
 def login_key_for(username: str, master_password: str, secret_key: bytes,
@@ -1122,10 +1176,10 @@ def reseal_with_new_password(username: str, keyset: dict, new_password: str,
     """
     After a recovery or a password change: the same keyset (so every wrapped
     vault key still opens) under a new password, with a fresh salt.
-    Returns (sealed keyset, new login key).
+    Returns (sealed keyset, new login key, new login seed).
     """
     salt = os.urandom(SALT_LEN)
-    auk, login = derive_account_keys(new_password, secret_key, username, salt,
-                                     passes, memory_kib, lanes)
+    auk, login, seed = derive_account_keys(new_password, secret_key, username,
+                                           salt, passes, memory_kib, lanes)
     return seal_keyset(auk, keyset, salt, KDF_ARGON2ID, passes, memory_kib,
-                       lanes), login
+                       lanes), login, seed

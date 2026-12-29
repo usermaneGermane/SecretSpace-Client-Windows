@@ -256,16 +256,16 @@ def test_a_wrong_phrase_or_an_unknown_name_read_the_same_on_the_server(
 def test_the_server_refuses_a_proof_that_is_not_the_accounts(server, on_server):
     remote = account_sync.AccountServer(server.url)
     other = account_crypto.new_keyset()
-    sealed, login = account_crypto.reseal_with_new_password(
+    sealed, login, seed = account_crypto.reseal_with_new_password(
         "alice", other, NEW_PW, account_crypto.new_secret_key(), 1, 64, 1)
     with pytest.raises(SyncError):
-        remote.recover({"username": "alice",
-                        "recovery_proof": account_crypto._b64(
-                            account_crypto.recovery_proof(other)),
-                        "login_key": account_crypto._b64(login),
-                        "keyset": sealed,
-                        "recovery": account_crypto.seal_recovery(
-                            account_crypto.new_recovery_phrase(), "alice", other)})
+        remote.recover("alice", other, seed, {
+            "recovery_proof": account_crypto._b64(
+                account_crypto.recovery_proof(other)),
+            "login_key": account_crypto._b64(login),
+            "keyset": sealed,
+            "recovery": account_crypto.seal_recovery(
+                account_crypto.new_recovery_phrase(), "alice", other)})
     # alice is untouched: her password still works
     account_sync.logged_in(on_server).logout()
 
@@ -329,7 +329,7 @@ def test_a_new_phrase_through_a_server_that_keeps_no_signature(old_server, devic
     device("a")
     made = recovery.NewPhrase(account)
     made.save()
-    assert "recovery_sig" not in server_record(old_server, "alice")
+    assert not server_record(old_server, "alice").get("recovery_sig")
     assert not accounts.check_recovery_phrase("alice", account.phrase)
     device("b")
     sync_all(other)
