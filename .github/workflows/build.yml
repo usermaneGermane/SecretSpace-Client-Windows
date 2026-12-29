@@ -34,14 +34,18 @@ jobs:
   installer:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         id: python
         with:
           python-version: "3.13"
       - name: Build tools
         run: |
-          python -m pip install -r requirements.txt nuitka==4.3.5
+          # Exact versions by hash, the libraries and the compiler (SEC-87).
+          python -m pip install -r requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip install --no-build-isolation -r requirements-nuitka.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           # Pinned like Nuitka: a new Inno Setup can change the wizard's look.
           choco install innosetup --version 6.7.1 --allow-downgrade -y --no-progress
       - name: The tag is the version
@@ -89,6 +93,18 @@ jobs:
                          'cli\secretspace-cli.exe') {
             if (-not (Test-Path "$app\$f")) { throw "not installed: $f" }
           }
+          # Only this user, administrators and SYSTEM may change the program
+          # (SEC-86); S-1-3-4, a file's owner as such, may only read.
+          $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          foreach ($f in $app, "$app\SecretSpace.exe", "$app\cli\secretspace-cli.exe") {
+            $acl = Get-Acl $f
+            if ($f -eq $app -and -not $acl.AreAccessRulesProtected) { throw "$f takes rights from the folder above" }
+            foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+              $who = $r.IdentityReference.Value
+              if ($who -eq 'S-1-3-4' -and $r.FileSystemRights -eq 'ReadAndExecute, Synchronize') { continue }
+              if ($who -notin $me, 'S-1-5-32-544', 'S-1-5-18') { throw "$f gives $who $($r.FileSystemRights)" }
+            }
+          }
 
           # A missing module or DLL ends the app within a second or two;
           # still running after 15 s means it got as far as its window.
@@ -116,7 +132,7 @@ jobs:
           if (Test-Path "$app\cli") { throw "cli not uninstalled" }
           "installed, started, uninstalled"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: SecretSpace-Client-Installer
           path: |
@@ -138,11 +154,11 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # All of main's history, to tell whether the tagged commit is on it.
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: SecretSpace-Client-Installer
           path: built

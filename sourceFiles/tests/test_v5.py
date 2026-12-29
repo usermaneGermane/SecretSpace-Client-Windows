@@ -35,7 +35,7 @@ from sync_client import SyncError
 from test_account_sync import (PW, TOKEN, alice, cheap_argon2, device,  # noqa: F401
                                new_account, secretspace_server, server)
 from test_account_vaults import sync_all, sync_vault
-from test_account_sharing import (add_entry, bob, rotate, share,  # noqa: F401
+from test_account_sharing import (add_entry, bob, confirm, rotate, share,  # noqa: F401
                                   team, with_server)
 from test_account_key_trust import read_members, write_members
 from test_pq import VECTORS, server_record
@@ -465,6 +465,12 @@ def test_a_classic_vault_is_upgraded_once_every_member_has_pq_keys(
     device("b")
     sync_all(bob)                           # bob's first 5.0 sync
     device("a")
+    # Shared before 5.4: whom alice let in is not on her PC yet. She is asked
+    # once; nothing changes until then.
+    assert not due(alice, vault_id) and upgrade(alice) == {}
+    assert alice.vault_record(vault_id)["check_members"] is True
+    assert set(server_wraps(server, vault_id).values()) == {"classic"}
+    confirm(alice, vault_id, "bob")
     assert due(alice, vault_id)
     done = upgrade(alice)
     assert list(done) == [vault_id]
@@ -649,9 +655,11 @@ def test_a_direct_jump_from_4_14_works_end_to_end(old_team, server, device,
     data = bob.vault_file(vault_id).load()
     assert sorted(s["by"] for s in changelog.seals_of(data)) == ["alice", "bob"]
 
-    # alice's next sync upgrades the vault by itself (U) ...
+    # alice's next sync upgrades the vault by itself (U), once she has said
+    # that bob belongs in it ...
     device("a")
     sync_all(alice)
+    confirm(alice, vault_id, "bob")
     assert list(upgrade(alice)) == [vault_id]
     assert server_wraps(server, vault_id) == {"alice": "pq", "bob": "pq"}
     # ... and bob takes the new key, which is dual-signed and required so.

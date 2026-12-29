@@ -257,7 +257,8 @@ def _clear(app, acc):
             "Clear history",
             f"Forget every earlier version of “{acc['site']}”?\n\n"
             "This cannot be undone, and your other PCs forget them too on "
-            "their next sync. Worth doing if an old password was exposed."):
+            "their next sync. Worth doing if an old password was exposed.",
+            ok_text="Clear"):
         return
     vault.clear_history(acc)
     app._save()

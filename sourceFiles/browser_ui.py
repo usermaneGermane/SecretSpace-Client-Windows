@@ -451,7 +451,8 @@ def settings_dialog(app):
             def remove(pid=p["id"], name=p["browser"]):
                 if app._confirm("Remove this browser?",
                                 f"“{printable(name)}” can then no longer fill "
-                                "from SecretSpace, until it is paired again."):
+                                "from SecretSpace, until it is paired again.",
+                                ok_text="Remove"):
                     guard.gate.remove(account, pid)
                     rebuild()
             small_button(row, "Remove", remove, danger=True, width=90).pack()

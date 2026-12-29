@@ -1299,6 +1299,14 @@ def _open_account_folder(app):
 
 
 def _export_plaintext(app):
+    # Whoever sits down at an unlocked app must not leave with every
+    # password: the master password first, as for one 2FA code.
+    account = app.account
+    if not ask_master_password(
+            app, "Export unencrypted",
+            "The file will hold every stored password in plain text. Enter "
+            "your master password first.") or app.account is not account:
+        return                          # closed, or locked meanwhile
     if not app._confirm(
             "Export unencrypted",
             "This writes every stored password to a file in plain text, "
@@ -1306,14 +1314,15 @@ def _export_plaintext(app):
             "recovers it from the disk later — can read all of them.\n\n"
             "Only do this to move into another password manager, and "
             "delete the file as soon as you are done.\n\n"
-            "Continue?"):
+            "Continue?",
+            ok_text="Export"):
         return
     path = filedialog.asksaveasfilename(
         parent=app.root, title="Export unencrypted",
         defaultextension=".csv",
         initialfile=f"{app.current_user}-passwords.csv",
         filetypes=[("CSV file", "*.csv"), ("JSON file", "*.json")])
-    if not path:
+    if not path or app.account is not account:
         return
     try:
         writer = export_json if path.lower().endswith(".json") else export_csv

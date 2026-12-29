@@ -281,12 +281,31 @@ def test_a_pull_only_merge_does_not_need_pushing():
     """Nothing to send back, so the push is skipped and no revision burnt."""
     base = vlt(entry("a", password="old"))
     local = vlt(entry("a", password="old"))
-    remote = vlt(entry("a", password="new"))
+    remote = vlt(entry("a", password="old"))
+    vault.update_entry(remote["accounts"][0], password="new")  # as an app does
 
     result = sync.merge_vaults(base, local, remote)
 
     assert result.changed and result.pulled == 1
     assert not result.needs_push
+
+
+def test_a_version_the_other_side_did_not_keep_is_kept_and_pushed():
+    """5.4: whatever replaces this PC's version, that version is never just
+    gone -- an old copy of the vault from the server knows nothing of it."""
+    base = vlt(entry("a", password="newest"))
+    local = vlt(entry("a", password="newest"))
+    remote = vlt(entry("a", password="older"))
+
+    result = sync.merge_vaults(base, local, remote)
+
+    merged = result.accounts[0]
+    assert merged["password"] == "older"
+    assert [r["password"] for r in merged["history"]] == ["newest"]
+    assert result.needs_push
+    # ... and the merge after that is quiet, on both sides.
+    again = sync.merge_vaults(vlt(merged), vlt(merged), vlt(merged))
+    assert not again.changed
 
 
 def test_conflicts_always_need_pushing():

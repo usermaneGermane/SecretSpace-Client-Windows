@@ -378,7 +378,9 @@ def main(out_dir):
                     ("BANK_PASS", "bank.example", "a.smith")), 2)]
             command = ["deploy.sh", "--hosts", "pqc 1, pqc 2",
                        "--note", "it's the \"weekly\" run", "--verbose"]
-        wanted = {"command": command, "cwd": "C:\\Users\\demo\\Projects\\pqc-lab",
+        wanted = {"command": command,
+                  "program": "C:\\Tools\\" + command[0] + ".exe",
+                  "cwd": "C:\\Users\\demo\\Projects\\pqc-lab",
                   "client": "claude-code",
                   "reason": "Check that the PQC test server is up",
                   "env": {n: {"entry": e["id"], "field": f}

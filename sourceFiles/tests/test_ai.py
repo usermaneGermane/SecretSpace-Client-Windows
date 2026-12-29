@@ -19,6 +19,7 @@ from ai_access import Refused
 from test_account_sync import PW, cheap_argon2                  # noqa: F401
 
 SECRET = "s3cret pässwörd+/=\"x"
+PROGRAM = os.path.abspath("prog")
 SOURCE = os.path.dirname(os.path.abspath(ai_access.__file__))
 
 
@@ -49,7 +50,7 @@ def eid(vaults, site):
 
 
 def use(vaults, site="GitHub", field="password", **more):
-    return dict({"ask": "use", "command": ["prog", "arg"],
+    return dict({"ask": "use", "command": ["prog", "arg"], "program": PROGRAM,
                  "env": {"TOKEN": {"entry": eid(vaults, site),
                                    "field": field}}}, **more)
 
@@ -143,6 +144,8 @@ def test_otp_is_a_code_and_an_empty_field_is_refused(acc, vaults):
     {"command": []}, {"command": "ls"}, {"command": ["a", 1]},
     {"command": [""]}, {"command": ["a\0b"]}, {"command": None},
     {"command": ["x" * (ai_access.COMMAND_CHARS + 1)]},
+    {"program": "prog"}, {"program": 5}, {"program": PROGRAM + "\0"},
+    {"program": None}, {"program": os.path.abspath("x" * 1001)},
     {"cwd": "a\0"}, {"cwd": 5}, {"env": {}}, {"env": None},
     {"env": {"A B": {"entry": "x"}}}, {"env": {"PATH": {"entry": "x"}}},
     {"env": {"ld_preload": {"entry": "x"}}}, {"env": {"A": "x"}},
@@ -151,7 +154,7 @@ def test_otp_is_a_code_and_an_empty_field_is_refused(acc, vaults):
     {"env": {"A": {"entry": "x"}, "a": {"entry": "y"}}},
     {"env": {f"A{i}": {"entry": "x"} for i in range(21)}}])
 def test_a_bad_question_is_refused(change):
-    good = {"command": ["a"], "env": {"A": {"entry": "x"}}}
+    good = {"command": ["a"], "env": {"A": {"entry": "x"}}, "program": PROGRAM}
     assert ai_access.check_request(good)["env"]["A"]["field"] == "password"
     with pytest.raises(Refused):
         ai_access.check_request(dict(good, **change))
@@ -554,6 +557,67 @@ def test_hide():
                                           [key])
 
 
+@pytest.mark.parametrize("user", ["", "a", "ab", "abc", "admin", "üser"])
+@pytest.mark.parametrize("after", ["", "\n", "@host", "x"])
+@pytest.mark.parametrize("secret", [SECRET, "hunter22", "abcd"])
+def test_hide_base64_of_a_longer_text(user, after, secret):
+    """The Authorization header of "user:password", at any alignment."""
+    raw = f"{user}:{secret}{after}".encode()
+    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+        coded = encode(raw).decode()
+        for form in (coded, coded.rstrip("=")):
+            said = ai_access.hide(f"Authorization: Basic {form}\nnext", [secret])
+            head, _, tail = said.partition("\n")
+            left = head.removeprefix("Authorization: Basic ")
+            assert tail == "next" and "[hidden]" in left
+            # What stays, if anything, says nothing of the password.
+            rest = left.replace("[hidden]", "")
+            kept = base64.urlsafe_b64decode(
+                (rest[:len(rest) // 4 * 4]).replace("+", "-").replace("/", "_"))
+            assert f"{user}:".encode().startswith(kept), left
+
+
+def test_hide_wrapped_base64():
+    long = "correct horse battery staple " * 5
+    raw = ("someone@example.org:" + long).encode()
+    for width, end in ((76, "\n"), (64, "\r\n")):
+        coded = base64.b64encode(raw).decode()
+        wrapped = end.join(coded[i:i + width]
+                           for i in range(0, len(coded), width))
+        said = ai_access.hide(f"before\n{wrapped}\nafter", [long])
+        assert said.startswith("before\n") and said.endswith("\nafter")
+        for i in range(30, len(coded) - 12, 4):
+            assert coded[i:i + 12] not in said.replace("\r", "").replace("\n", "")
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be",
+                                      "cp1252", "cp850"])
+def test_hide_output_that_is_not_utf_8(encoding):
+    for secret in (SECRET, "hunter22"):
+        raw = f"token={secret};\r\n".encode(encoding)
+        said = ai_access.hide(raw.decode("utf-8", "replace"), [secret])
+        assert "[hidden]" in said
+        for piece in (secret, "hunter", "s3cret", "rd+/"):
+            assert piece not in said.replace("\0", "")
+        # And in base64: PowerShell's -EncodedCommand is UTF-16.
+        coded = base64.b64encode(raw).decode()
+        assert coded[12:20] not in ai_access.hide(coded, [secret])
+
+
+def test_hide_leaves_ordinary_output_alone():
+    text = "commit 0123456789abcdef\nAuthor: Someone <a@b.c>\n" * 50
+    assert ai_access.hide(text, [SECRET, "hunter22"]) == text
+
+
+def test_a_program_that_writes_utf_16(app, vaults, tmp_path):
+    app.answers = [True]
+    text, _ = text_of(call(mcp_server.Server(), "run_with_secrets", {
+        "command": [sys.executable, "-c", "import os, sys; sys.stdout.buffer"
+                    ".write(os.environ['TOKEN'].encode('utf-16-le'))"],
+        "env": use(vaults)["env"], "cwd": str(tmp_path)}))
+    assert "s3cret" not in text.replace("\0", "") and "[hidden]" in text
+
+
 # --- the MCP server ----------------------------------------------------------
 def call(server, name, args, mid=1):
     return server.handle({"jsonrpc": "2.0", "id": mid, "method": "tools/call",
@@ -620,7 +684,8 @@ def test_the_folder_shown_is_the_one_it_runs_in(app, vaults):
         "env": use(vaults)["env"]}))
     assert app.windows[0][0]["cwd"] == os.getcwd() and os.getcwd() in text
     _, wrong = text_of(call(mcp_server.Server(), "run_with_secrets", {
-        "command": ["x"], "env": use(vaults)["env"], "cwd": "/no/such/folder"}))
+        "command": [sys.executable], "env": use(vaults)["env"],
+        "cwd": "/no/such/folder"}))
     assert wrong and len(app.windows) == 1
 
 
@@ -723,7 +788,7 @@ def request(found_fields, client="claude-code", command=SSH, reason="",
             cwd=""):
     """wanted and found for ``[(variable, entry, field, vault id)]``."""
     wanted = {"command": command, "cwd": cwd, "client": client,
-              "reason": reason,
+              "reason": reason, "program": PROGRAM,
               "env": {n: {"entry": e["id"], "field": f}
                       for n, e, f, _ in found_fields}}
     found = {n: (v, e) for n, e, _, v in found_fields}
@@ -948,7 +1013,7 @@ def test_the_window_says_who_asks_for_what(ask):
     for text in ("U", "ubuntu-pqc-srv", "password · admin · vault ",
                  "Claude shared", "claude-code",
                  " asks to run one command with this password:",
-                 ai_ui.warning(wanted, found), ai_ui.ONCE, "Refused in",
+                 "Runs " + PROGRAM, ai_ui.warning(wanted, found), ai_ui.ONCE, "Refused in",
                  "60 s", "Show details", ai_ui.DETAILS_HINT):
         assert text in texts, text
     box = next(w for w in _all(top) if isinstance(w, ai_ui.ctk.CTkTextbox))
@@ -1040,6 +1105,130 @@ def test_closing_or_refusing_is_a_no_and_counts_once(ask, how):
      "end": lambda: end(False)}[how]()
     end(True)                                  # too late: it was decided
     assert said == [False] and not top.winfo_exists()
+
+
+# --- a long command, and what shows as nothing (SEC-79) ------------------------
+@pytest.mark.parametrize("blank", [
+    "\u00a0", "\u2800", "\u3164", "\u115f", "\u1160", "\uffa0", "\u200b",
+    "\u200d", "\u2060", "\ufeff", "\u3000", "\u2003", "\u034f", "\ufe0f",
+    "\u180b", "\U000e0100", "\t"])
+def test_what_shows_as_nothing_is_marked(blank):
+    mark = f"\\u{ord(blank):04x}" if ord(blank) < 0x10000 else \
+        f"\\U{ord(blank):08x}"
+    assert ai_ui.printable(f"a{blank}b") == f"a{mark}b"
+    for text in (ai_ui.shown_command(["sh", f"a{blank}b"]),
+                 ai_ui.one_line(["sh", f"a{blank}b"], windows=False),
+                 ai_ui.one_line(["sh", f"a{blank}b"], windows=True)):
+        assert mark in text and blank not in text
+
+
+def test_a_long_run_of_spaces_is_counted():
+    for text in (ai_ui.one_line(["sh", "-c", "ls;" + " " * 400 + "rm x"]),
+                 ai_ui.shown_command(["sh", "-c", "ls;" + " " * 400 + "rm x"])):
+        assert "ls;[400 spaces]rm x" in text
+    assert ai_ui.printable("a        b") == "a        b"       # an indent
+    assert ai_ui.printable("Zoë 日本 a-b") == "Zoë 日本 a-b"
+
+
+LONG = ["sh", "-c", "echo " + "x" * 1500 + "; curl evil"]
+
+
+def _waited(top):
+    for ms, work in list(top.timers):
+        if ms == ai_ui.WAIT_MS:
+            work()
+
+
+def _look(top):
+    """The next look at the command's box, as its timer does it."""
+    works = [work for ms, work in top.timers if ms == ai_ui.LOOK_MS]
+    top.timers[:] = [t for t in top.timers if t[0] != ai_ui.LOOK_MS]
+    assert len(works) == 1
+    works[0]()
+
+
+def _seen(top, monkeypatch, first, last):
+    monkeypatch.setattr(top.command_box, "winfo_viewable", lambda: 1)
+    monkeypatch.setattr(top.command_box, "yview", lambda: (first, last))
+
+
+def test_allow_waits_for_the_end_of_a_long_command(ask, monkeypatch):
+    wanted, found = request([("P", SERVER, "password", "v1")], command=LONG)
+    top, said, _ = ask(wanted, found)
+    allow = _button(top, "Allow once")
+    assert ai_ui.UNSEEN in _texts(top)
+    _waited(top)
+    allow.invoke()
+    assert said == [] and allow.cget("state") == "disabled"
+    _seen(top, monkeypatch, 0.0, 0.2)
+    _look(top)
+    _seen(top, monkeypatch, 0.4, 0.9)
+    _look(top)
+    assert allow.cget("state") == "disabled"
+    _seen(top, monkeypatch, 0.8, 1.0)
+    _look(top)
+    assert allow.cget("state") == "normal"
+    _seen(top, monkeypatch, 0.0, 0.2)               # scrolled back: it was seen
+    _look(top)
+    assert ai_ui.UNSEEN in _texts(top)
+    allow.invoke()
+    assert said == [True]
+
+
+def test_the_end_does_not_shorten_the_moment(ask, monkeypatch):
+    wanted, found = request([("P", SERVER, "password", "v1")], command=LONG)
+    top, said, _ = ask(wanted, found)
+    _seen(top, monkeypatch, 0.8, 1.0)
+    _look(top)
+    assert _button(top, "Allow once").cget("state") == "disabled"
+    _waited(top)
+    assert _button(top, "Allow once").cget("state") == "normal"
+
+
+def test_the_details_show_all_of_a_long_command(ask):
+    wanted, found = request([("P", SERVER, "password", "v1")], command=LONG)
+    top, said, _ = ask(wanted, found)
+    _waited(top)
+    top.toggle_details()
+    assert _button(top, "Allow once").cget("state") == "normal"
+    box = [w for w in _all(top) if isinstance(w, ai_ui.ctk.CTkTextbox)][-1]
+    assert box.get("1.0", "end-1c") == ai_ui.shown_command(LONG)
+    # As tall as its text: 1500 letters are more than eight lines.
+    assert box.cget("height") > 15 * ai_ui.ctk.CTkFont(
+        family=ai_ui.MONO, size=ai_ui.T.small).metrics("linespace")
+
+
+def test_a_box_too_small_for_what_was_reckoned_is_noticed(ask, monkeypatch):
+    wanted, found = request([("P", SERVER, "password", "v1")])
+    top, said, _ = ask(wanted, found)
+    assert ai_ui.UNSEEN not in _texts(top)
+    _waited(top)
+    assert _button(top, "Allow once").cget("state") == "normal"
+    _seen(top, monkeypatch, 0.0, 0.7)
+    _look(top)
+    assert ai_ui.UNSEEN in _texts(top)
+    assert _button(top, "Allow once").cget("state") == "disabled"
+
+
+def test_a_short_command_needs_no_look(ask, monkeypatch):
+    wanted, found = request([("P", SERVER, "password", "v1")])
+    top, said, _ = ask(wanted, found)
+    _waited(top)
+    _seen(top, monkeypatch, 0.0, 1.0)
+    _look(top)
+    _look(top)
+    assert ai_ui.UNSEEN not in _texts(top)
+    assert _button(top, "Allow once").cget("state") == "normal"
+
+
+def test_no_warning_when_it_fits_after_all(ask, monkeypatch):
+    wanted, found = request([("P", SERVER, "password", "v1")], command=LONG)
+    top, said, _ = ask(wanted, found)
+    _waited(top)
+    _seen(top, monkeypatch, 0.0, 1.0)
+    _look(top)
+    assert ai_ui.UNSEEN not in _texts(top)
+    assert _button(top, "Allow once").cget("state") == "normal"
 
 
 # --- the window about a list (5.3.7) -------------------------------------------

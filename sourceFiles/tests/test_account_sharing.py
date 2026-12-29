@@ -69,6 +69,16 @@ def share(owner, vault_id, name, role=accounts.ROLE_EDITOR):
     return with_server(owner, work)
 
 
+def confirm(owner, vault_id, *names):
+    """The user says the fingerprints match, in "Check the members of this
+    vault": needed once per member this device did not share with itself."""
+    def work(session):
+        for member in account_sync.members_to_check(owner, session, vault_id):
+            if member["username"] in names:
+                account_sync.confirm_member(owner, vault_id, member["keys"])
+    with_server(owner, work)
+
+
 def rotate(owner, vault_id, remove=()):
     data = owner.vault_file(vault_id).load()
     return with_server(owner, lambda session: account_sync.change_key(
@@ -766,19 +776,21 @@ def test_a_vault_put_back_starts_as_ones_own_again(team, device):
     assert sites(bob, vault_id) == ["Router"]
 
 
-def test_a_removed_members_put_back_copy_goes_at_the_next_sync(team, device):
+def test_a_removed_members_put_back_copy_does_not_stop_the_sync(team, device):
     # Owner, 2026-11-29: a copy kept and put back by an older version, after
     # its member was removed, made every sync fail ("already has another
-    # vault"). The server still has the vault, so the copy goes instead.
+    # vault"). Until 5.4 the copy was deleted instead; but only the server
+    # says that, and it could say it of any vault made here. So it is kept,
+    # out of the sync, and the user told once.
     alice, bob, vault_id = team
     rotate(alice, vault_id, remove=["bob"])
     device("b")
     account_sync.put_vault_back(bob, vault_id)      # what the old Put back did
     vault_path = bob.vault_file(vault_id).path
     changes = sync_all(bob)
-    assert changes.removed == ["Team"] and changes.uploaded == []
-    assert vault_id not in bob.vault_ids()
-    assert not os.path.exists(vault_path)
+    assert changes.gone == ["Team"]
+    assert changes.removed == [] and changes.uploaded == []
+    assert os.path.exists(vault_path) and sites(bob, vault_id) == ["Router"]
     assert not sync_all(bob)
 
 

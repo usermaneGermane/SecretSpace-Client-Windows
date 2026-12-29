@@ -5,7 +5,7 @@ own file of this name.)
 
 import time
 
-import pyperclip
+import clipboard
 
 
 class NoClipboard(Exception):
@@ -16,10 +16,10 @@ def hold(text: str, seconds: float) -> None:
     """
     Put ``text`` on the clipboard for ``seconds``, then clear it -- at once
     when interrupted. A text copied by something else meanwhile is left
-    alone. Windows clipboard history (Win+V) keeps its own copy.
+    alone. Windows is told to keep it out of its clipboard history.
     """
     try:
-        pyperclip.copy(text)
+        clipboard.copy_secret(text)
     except Exception as e:
         raise NoClipboard(f"The clipboard cannot be used: {e}") from None
     try:
@@ -28,7 +28,7 @@ def hold(text: str, seconds: float) -> None:
         pass
     finally:
         try:
-            if pyperclip.paste() == text:
-                pyperclip.copy("")
+            if clipboard.paste() == text:
+                clipboard.copy("")
         except Exception:
             pass

@@ -85,6 +85,11 @@ Type: files; Name: "{app}\PassMan.exe"
 Type: files; Name: "{autoprograms}\PassMan.lnk"
 Type: files; Name: "{autodesktop}\PassMan.lnk"
 
+[Dirs]
+; ProtectFolder below makes it before anything is copied, and Setup removes
+; only folders it made itself, unless told so. (Only if it is empty.)
+Name: "{app}"; Flags: uninsalwaysuninstall
+
 [Files]
 Source: "..\build\installer\SecretSpace.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\build\installer\SecretSpace-CLI.dist\*"; DestDir: "{app}\cli"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -344,10 +349,117 @@ begin
   SuppressibleMsgBox(Report, mbInformation, MB_OK, IDOK);
 end;
 
+const
+  { Who may do what in the program folder, for icacls (SEC-86): everything
+    for the user who installs (%s, the SID), Administrators and SYSTEM, and
+    nothing for anyone else. Nothing comes from the folder above any more:
+    outside the profile, on E:\ say, that lets every user of the PC change
+    the programs in it. The last one is the owner of a file: someone who put
+    one here before cannot give himself rights on it again. }
+  FolderRights = '/inheritance:r /grant:r *%s:(OI)(CI)F ' +
+    '*S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-3-4:(OI)(CI)RX';
+
+{ The SID of the user Setup runs as, or ''. }
+function UserSid: String;
+var
+  Code, At, I: Integer;
+  Output: TExecOutput;
+begin
+  Result := '';
+  try
+    if not ExecAndCaptureOutput(ExpandConstant('{sys}\whoami.exe'),
+        '/user /fo csv /nh', '', SW_HIDE, ewWaitUntilTerminated, Code, Output)
+       or (Code <> 0) or (GetArrayLength(Output.StdOut) = 0) then
+      Exit;
+  except
+    Log(GetExceptionMessage);
+    Exit;
+  end;
+  { "pc\name","S-1-5-21-..." }
+  At := Pos('","S-1-', Output.StdOut[0]);
+  if At = 0 then
+    Exit;
+  Result := Copy(Output.StdOut[0], At + 3, Length(Output.StdOut[0]));
+  Result := Copy(Result, 1, Pos('"', Result) - 1);
+  for I := 1 to Length(Result) do
+    if Pos(Result[I], 'S-0123456789') = 0 then
+    begin
+      Result := '';
+      Exit;
+    end;
+end;
+
+function Icacls(Name, Params: String): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\icacls.exe'),
+                 '"' + Name + '" ' + Params, '', SW_HIDE,
+                 ewWaitUntilTerminated, Code) and (Code = 0);
+  Log(Format('icacls "%s" %s: %d', [Name, Params, Code]));
+end;
+
+{ Take away every right given on a file or folder in Dir itself, so that only
+  what comes from the program folder is left. Folder by folder, not icacls /T:
+  that goes through a link into whatever folder it leads to. }
+function ResetInside(Dir: String): Boolean;
+var
+  FindRec: TFindRec;
+  Any: Boolean;
+begin
+  Result := True;
+  Any := False;
+  if FindFirst(Dir + '\*', FindRec) then
+  try
+    repeat
+      if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+      begin
+        Any := True;
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and
+           (FindRec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT = 0) then
+          Result := ResetInside(Dir + '\' + FindRec.Name) and Result;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+  if Any then
+    Result := Icacls(Dir + '\*', '/reset /C /Q') and Result;
+end;
+
+{ Before the files are copied, so that they are never open to others, and at
+  every upgrade: earlier versions left the folder as it was. The user owns
+  the folder and may do this without administrator rights. }
+procedure ProtectFolder;
+var
+  Dir, Sid: String;
+  Done: Boolean;
+begin
+  Dir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  ForceDirectories(Dir);
+  Sid := UserSid;
+  Done := Sid <> '';
+  if Done then
+  begin
+    { Rights given on the folder itself go first, then come ours. }
+    Icacls(Dir, '/reset');
+    Done := Icacls(Dir, Format(FolderRights, [Sid]));
+    if Done then
+      Done := ResetInside(Dir);
+  end;
+  if not Done then
+    SuppressibleMsgBox('Setup could not keep the other users of this PC from ' +
+      'changing the files in' + #13#10 + '    ' + Dir + #13#10 + #13#10 +
+      'If others use this PC, install SecretSpace in the folder Setup ' +
+      'suggests, in your own profile.', mbInformation, MB_OK, IDOK);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   FromDir: String;
 begin
+  if CurStep = ssInstall then
+    ProtectFolder;
   if CurStep <> ssPostInstall then
     Exit;
   FromDir := ExpandConstant('{param:MOVEVAULTS|}');

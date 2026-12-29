@@ -88,7 +88,8 @@ py builder\build.py              # build the installer (checks what is missing f
   (`SECRETSPACE_DATA_DIR`) and never touch a real vault.
 - Most modules are shared with SecretSpace-Client-Linux. A fix to shared logic
   (vault, sync, importers, cryptography) belongs in both repositories.
-- `sourceFiles/tests/sync_server/` is a copy of the server for the sync tests;
+- `sourceFiles/tests/sync_server/` is a copy of the server for the sync tests
+  (`sync_server_old/`: one of 5.1.7, which stays as it is);
   refresh it when the server changes.
 - CI (`.github/workflows/tests.yml`) also starts the app and runs
   `tools/smoke_gui.py` on a real desktop.

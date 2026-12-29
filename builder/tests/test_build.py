@@ -98,7 +98,8 @@ def test_install_missing_goes_on_until_everything_is_there(monkeypatch, capsys):
                             "pip" if have else None, ["nuitka"])]
 
     def run(cmd, on_line=None):
-        installed.append("nuitka" if "nuitka" in cmd else "py")
+        installed.append(next((w for w in ("nuitka", "build") if
+                               f"requirements-{w}.txt" in cmd[-1]), "py"))
         return build.Result(0)
     monkeypatch.setattr(build, "check_all", checks)
     monkeypatch.setattr(build, "find_python", lambda: build.Python(
@@ -106,7 +107,7 @@ def test_install_missing_goes_on_until_everything_is_there(monkeypatch, capsys):
     monkeypatch.setattr(build, "run", run)
     monkeypatch.setattr(build, "build", lambda *a: built.append(a) or True)
     assert build.main(["--install-missing"]) == 0
-    assert installed == ["py", "nuitka"] and len(built) == 1
+    assert installed == ["py", "build", "nuitka"] and len(built) == 1
 
     installed.clear()
     monkeypatch.setattr(build, "run",
@@ -138,7 +139,7 @@ def test_everything_present_means_ready():
     assert build.fix_commands(checks, PROJECT) == []
 
 
-def test_missing_libraries_are_installed_from_requirements():
+def test_missing_libraries_are_installed_from_the_lock():
     runner = healthy(**{"import customtkinter": build.Result(1, ""),
                         "import PIL": build.Result(1, "")})
     checks = build.check_all(PROJECT, runner, find_iscc=has_iscc)
@@ -147,15 +148,29 @@ def test_missing_libraries_are_installed_from_requirements():
     assert libs.detail == "missing: customtkinter, Pillow"
     [(label, cmd)] = build.fix_commands(checks, PROJECT,
                                         build.find_python(runner))
-    assert cmd[-2:] == ["-r", os.path.join(PROJECT, "requirements.txt")]
+    assert cmd[-2:] == ["-r", os.path.join(PROJECT, "requirements-build.txt")]
 
 
 def test_missing_nuitka_is_its_own_install():
     runner = healthy(**{"import nuitka": build.Result(1, "")})
     checks = build.check_all(PROJECT, runner, find_iscc=has_iscc)
-    [(label, cmd)] = build.fix_commands(checks, PROJECT,
-                                        build.find_python(runner))
-    assert cmd[-3:] == ["pip", "install", "nuitka"]
+    [(_, first), (label, cmd)] = build.fix_commands(
+        checks, PROJECT, build.find_python(runner))
+    # What builds it comes first, from the lock: pip would fetch that
+    # without looking at a hash.
+    assert first[-1] == os.path.join(PROJECT, "requirements-build.txt")
+    assert label == "Install Nuitka" and cmd[-3:] == [
+        "--no-build-isolation", "-r",
+        os.path.join(PROJECT, "requirements-nuitka.txt")]
+
+
+def test_both_missing_installs_each_file_once():
+    runner = healthy(**{"import nuitka": build.Result(1, ""),
+                        "import PIL": build.Result(1, "")})
+    checks = build.check_all(PROJECT, runner, find_iscc=has_iscc)
+    cmds = build.fix_commands(checks, PROJECT, build.find_python(runner))
+    assert [os.path.basename(cmd[-1]) for _, cmd in cmds] == \
+        ["requirements-build.txt", "requirements-nuitka.txt"]
 
 
 def test_pyinstaller_is_no_longer_needed_for_the_app():

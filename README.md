@@ -145,9 +145,15 @@ one or more vaults.
   own account, by whoever gave you the key you hold, or by someone whose
   fingerprint you checked, and never an older key. So a dishonest sync
   server, or someone who broke into it, cannot hand the app a key of its
-  own making. *Remove* and *Change key* name the members whose fingerprint
-  was never checked on this PC, and an unencrypted `http://` address of
-  another machine asks before it is used.
+  own making. A new key goes only to members you shared this vault with or
+  confirmed on this PC: *Remove* and *Change key* first show the name and
+  fingerprint of anyone else, to confirm or remove. An unencrypted `http://`
+  address of another machine asks before it is used.
+- **The server does not decide about your vaults.** A vault you made or own
+  that the server no longer has stays on this PC, marked *Not on the server
+  any more*: put it back or delete it, as you like. *Check the members of this
+  vault* in **Vaults** means the server names someone you have not confirmed;
+  the vault gets no new key until you have looked.
 - **Who changed what.** Every save adds lines to the vault's own change log
   — *user1 changed the password of “Mail”* — signed with the author's
   account key, encrypted with the vault and synced with it. **Vaults →
@@ -178,6 +184,18 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 5.4.0: a security release
+
+A review of the whole of SecretSpace found weak points, and this version fixes them. We know of nobody who used them. **Please update every device and the server.**
+
+- **A sync server can no longer slip a stranger into a shared vault.** A vault's new key now goes only to people you confirmed for that vault on this computer. For a vault you shared before 5.4 SecretSpace asks once, under *Vaults*: **Check the members of this vault**. Compare the fingerprint with each person, or remove them.
+- **A sync server can no longer make this app delete your own vaults**, hand back an old key or an old password, or replace your recovery copy with a false one. A vault of yours that disappears from the server stays on this computer, and you choose: put it back, or delete it.
+- **AI agents:** the window shows the exact program that will run, and that file is the one that runs. A program in the current folder never takes the place of the one you meant. *Allow* waits until you have seen the end of a long command, and secrets are also taken out of encoded output.
+- **Copied secrets stay out of the Windows clipboard history** (Win+V) and out of clipboard sync between devices.
+- **Exporting without a password asks for your master password first.**
+- **The program folder can be changed only by you** (and administrators), also when you install outside your user profile.
+- **Smaller things:** no redirects are followed with your login, answers of a server have a size limit, only you can open the app's local connections, and the releases are built from fixed versions of everything they use.
 
 ## New in 5.3.11: the entry list scrolls cleanly, however fast
 
@@ -562,7 +580,8 @@ has to be updated to 5.0 before it can sync with that server.
   the sync.
 - **Your vaults upgrade themselves.** A vault you own whose key is still
   wrapped the classic way for someone gets a new, post-quantum key at your
-  sync by itself, once every member has post-quantum keys: the same as
+  sync by itself, once every member has post-quantum keys (and, since 5.4,
+  is confirmed for that vault on this PC): the same as
   **Change key**, and the sync summary names it (*new post-quantum key
   for: …*). The *Upgrade to post-quantum* card in *Members* is gone.
 - **Signatures are required.** A vault key signed by someone whose
@@ -731,7 +750,9 @@ vault, which the server refuses (it still holds that vault for its
 members): *The server already has another vault with the id of …*, and
 nothing synced. Now such a copy is deleted at the next sync, as a removed
 member's copy is (*no longer shared with you, so removed …*), and the sync
-goes on. **Put back** is offered only for a vault you own.
+goes on. **Put back** is offered only for a vault you own. *(Since 5.4 the
+copy is kept and marked instead: only the server says that the vault is
+someone else's. The sync goes on all the same.)*
 
 ## New in 4.13: a removed member keeps no copy
 
@@ -809,6 +830,13 @@ vaults, and copy the configuration into the MCP settings of your AI tool.
 - Agents can ask for a list of the entries in the chosen vaults
   (`list_entries`) and to run a command (`run_with_secrets`). They cannot
   add or change anything. Both are noted in an encrypted log on this device.
+- **Which program:** since 5.4.0 the window names the very file that will
+  run. A name like `git` is looked up on PATH only, never in the project's
+  own folder, and nothing else is started than what was shown. A command too
+  long for its box can be allowed only after its end was in sight or the
+  details were opened.
+- **Batch files** such as `npm.cmd` run, but not with an argument that
+  Windows could read as a command (one with `" % ! ^ & | < >` in it).
 - **What it is not:** an allowed command can do anything with what it gets,
   also send it away or write it down in a form that is not recognised. And,
   as with any password manager, a program that already runs as you is not
@@ -1106,8 +1134,9 @@ the build needs:
 
 - the SecretSpace source files
 - Python 3 and its `tkinter`
-- SecretSpace's libraries (`requirements.txt`)
-- Nuitka (its first build also downloads a C compiler, zig, by itself)
+- SecretSpace's libraries (`requirements-build.txt`: exact versions, by hash)
+- Nuitka (`requirements-nuitka.txt`, the same way; its first build also
+  downloads a C compiler, zig, by itself)
 - that the app imports cleanly
 - Inno Setup 6, for the installer
 
@@ -1193,7 +1222,7 @@ the first one also downloads Nuitka's C compiler, so it needs the internet.
 Copy the **whole project folder** to the other PC. The build needs:
 
 ```
-requirements.txt
+requirements-build.txt, requirements-nuitka.txt
 sourceFiles\    (all of it)
 installer\      (for SecretSpace-Client-Installer.exe)
 LICENSE         (installed beside the program)
@@ -1325,8 +1354,10 @@ SecretSpace-Client-Windows/
     ├── dialogs.py       the modal dialogs
     ├── cli.py           the command line (cli_agent.py: its unlock session,
     │                    cli_clipboard.py: its clipboard)
+    ├── clipboard.py     the clipboard (Linux has its own): marks a secret
     ├── mcp_server.py    AI agents: the MCP server (ai_access.py: what the app
-    │                    answers and its log, ai_ui.py: its windows)
+    │                    answers and its log, ai_ui.py: its windows,
+    │                    run_program.py: which file a command runs)
     ├── browser_access.py  browser autofill: what the app answers, the pairing
     │                    and the log (browser_ui.py: its windows,
     │                    browser_host.py: the helper a browser starts,
@@ -1648,9 +1679,11 @@ Worth knowing about, in the interest of not overselling this:
 - **Locking does not clear a copied password.** It stays pasteable until
   the 30-second auto-clear, so you can lock and then paste. Closing SecretSpace
   still clears it at once, since nothing would be left to clear it later.
-- **Clipboard auto-clear only clears the live clipboard.** Windows clipboard
-  history (Win+V) and cloud clipboard sync keep copies no application can
-  reach. Turn them off if that matters to you.
+- **Clipboard auto-clear only clears the live clipboard.** Since 5.4.0 a
+  copied secret carries the marks that keep it out of Windows' clipboard
+  history (Win+V) and cloud clipboard sync, and that most clipboard managers
+  respect. One that ignores them keeps its own copy, which SecretSpace cannot
+  reach; so does any program that reads the clipboard in those 30 seconds.
 - **A 2FA code next to its password is one factor, not two.** Anyone who
   opens your vault has both. That is the trade-off for convenience; keep
   your most important accounts (email, bank) on a phone authenticator. The

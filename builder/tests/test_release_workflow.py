@@ -40,3 +40,51 @@ def test_the_release_waits_for_every_test_job_of_main():
     assert re.search(r"^  smoke:$", tests, re.M)
     assert re.search(r"^  pytest:$", tests, re.M)
     assert re.search(r"^  installer:$", release, re.M)
+
+
+# --- nothing unseen gets into a release (SEC-87) -------------------------------
+def test_every_action_is_pinned_by_its_commit():
+    for name in os.listdir(WORKFLOWS):
+        for used in re.findall(r"uses:\s*(.*)", read(".github", "workflows",
+                                                     name)):
+            assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+",
+                                used), f"{name}: {used}"
+
+
+def _locked(name):
+    """{package: version} of a lock file; every line must carry a hash."""
+    text = read(name).replace("\\\n", " ")
+    lines = [x for x in text.splitlines() if x and not x.startswith("#")]
+    assert "--require-hashes" in lines
+    out = {}
+    for line in lines:
+        if line.startswith("--"):
+            continue
+        spec, *hashes = line.split()
+        assert hashes and all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", h)
+                              for h in hashes), spec
+        package, version = spec.split("==")
+        out[package.lower()] = version
+    return out
+
+
+def test_the_build_installs_locked_versions_only():
+    libs = _locked("requirements-build.txt")
+    assert {"cffi", "cryptography", "customtkinter", "darkdetect",
+            "packaging", "pillow", "pycparser", "pyperclip", "setuptools",
+            "wheel"} == set(libs)
+    assert set(_locked("requirements-nuitka.txt")) == {"nuitka"}
+    installs = re.findall(r"pip install (.*)", read(".github", "workflows",
+                                                    "build.yml"))
+    assert installs == ["-r requirements-build.txt",
+                        "--no-build-isolation -r requirements-nuitka.txt"]
+
+
+def test_the_lock_is_what_the_source_asks_for():
+    libs = _locked("requirements-build.txt")
+    for line in read("requirements.txt").splitlines():
+        found = re.match(r"([\w-]+)>=([\d.]+)", line)
+        if found:
+            have, least = ([int(n) for n in v.split(".")] for v in
+                           (libs[found[1].lower()], found[2]))
+            assert have >= least, line

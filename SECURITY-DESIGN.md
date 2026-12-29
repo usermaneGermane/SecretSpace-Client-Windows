@@ -3,8 +3,7 @@
 This document is for people who want to judge SecretSpace's security: users
 who care, reviewers, and anyone thinking of reporting a problem. It describes
 the code as it is on the `main` branch of each repository in December 2026:
-Windows app 5.3.11, Linux app 5.3.10, servers 5.1.10, Android app 5.1.12,
-iPhone app 5.1.11, browser extension 5.2.1. If the code and this document disagree, the
+every app, both servers and the browser extension 5.4.0. If the code and this document disagree, the
 code is right and this document has a bug. Please report it.
 
 File paths are given as `<repository>/<path>`. All repositories are public at
@@ -46,11 +45,11 @@ with other people. There is no hosted service.
 | Threat | What protects you |
 |---|---|
 | A lost or stolen device, or a copy of its disk | Vault files are encrypted. Opening them needs your master password, slowed down with Argon2id. The Secret Key is also needed, and it is locked to the device: by Windows (DPAPI), the Linux login keyring, the Android Keystore or the iPhone Keychain. See section 3 for the exceptions. |
-| A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making (section 5). |
+| A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making, and since 5.4 it cannot get one by adding a member of its own, delete your own vaults from your devices, or bring back an old key (sections 4 and 5). |
 | Someone on the network | Use HTTPS with the server's own certificate (section 7). Even over plain HTTP, vault data stays encrypted, but an attacker could take over your account on that server. |
-| Other users of the same computer | Account folders are private to your operating-system user (folder mode 0700 on Linux; your own profile folder on Windows). Local "doors" for the browser and AI agents need a random key kept in a file only you can read. |
+| Other users of the same computer | Account folders are private to your operating-system user (folder mode 0700 on Linux; your own profile folder on Windows). Local "doors" for the browser and AI agents can be opened by your user only, and need a random key kept in a file only you can read. The Windows installer lets only you, administrators and the system change the program's folder, also outside your profile. |
 | A future quantum computer reading today's recordings | Vault keys are wrapped with a hybrid of X25519 and ML-KEM-768, and signed with Ed25519 and ML-DSA-65 (section 3). |
-| A person you removed from a shared vault | The vault gets a new key. They cannot read anything written after their removal. |
+| A person you removed from a shared vault | The vault gets a new key. They cannot read anything written after their removal. The new key goes only to members confirmed on the device that makes it (section 5). |
 
 **Out of scope (SecretSpace cannot protect against these):**
 
@@ -163,7 +162,8 @@ marker and the username (`seal_account_info`).
 | a damaged earlier blob, if you chose to go on without it | still encrypted; it may hold the key of a vault that is on no server |
 
 **Sealed**: vault names, ids and wrapped keys, contacts with their keys and
-whether you checked them, roles, sync state, and the settings for AI agents,
+whether you checked them, who is confirmed for each vault, the vault keys seen
+before (as hashes), roles, sync state, and the settings for AI agents,
 the browser and Windows Hello. The list above is an allow list: a new field is
 sealed unless someone adds it there.
 
@@ -215,8 +215,10 @@ Since 5.0, post-quantum protection is always on.
 - The 5.x server refuses classic (X25519-only) wrapped keys and wrapped keys
   without an ML-DSA signature. Old classic copies stay readable until the
   vault gets a new key. An owner's device gives such a vault a new key by
-  itself at sync, once every member has post-quantum keys (`pq_upgrade_due` in
-  `SecretSpace-Client-Windows/sourceFiles/account_sync.py`).
+  itself at sync, once every member has post-quantum keys and, since 5.4, is
+  confirmed for that vault on that device (section 5). Otherwise the vault is
+  marked "Check the members of this vault" and keeps its key (`upgrade_state`
+  in `SecretSpace-Client-Windows/sourceFiles/account_sync.py`).
 - **Not post-quantum, by choice**: AES-256-GCM, Argon2id and HKDF-SHA256 are
   already considered safe. The Secret Key and the recovery phrase are 128
   bits, which is about 64 bits against a quantum search (the class of
@@ -270,7 +272,8 @@ copy is identical). Its data lives under `<store>/_v2/`.
 - the public keys: X25519, Ed25519, ML-KEM-768, ML-DSA-65, and the signatures
   on the post-quantum keys;
 - the keyset, sealed under the Account Unlock Key (password + Secret Key);
-- the recovery copy of the keyset, sealed under the 12-word phrase;
+- the recovery copy of the keyset, sealed under the 12-word phrase, and since
+  5.4 the account's signature on it;
 - the Argon2id salt and cost;
 - a hash of the recovery proof;
 - the list of its vaults.
@@ -281,8 +284,11 @@ revisions; the sealed name; the key generation; each member's name, role
 
 **Logs (plain text on the server):**
 
-- `logins.log`: logins, failed logins, accounts made, recoveries, password
-  changes, with time, username and IP address;
+- `logins.log`: logins, accounts made, recoveries, password changes and what
+  admins did, with time, username and IP address;
+- `attempts.log` (server 5.4.0): failed logins and recoveries, and pauses (one
+  line each). Before, they were in `logins.log`, where a flood of them could
+  push out who had logged in;
 - `vaults/<id>/audit.log`: vault made, renamed, deleted; each upload with its
   revision; members added, removed or changed; key changes. With time, who,
   and IP address. A vault's owners can read it in the app.
@@ -311,15 +317,32 @@ entry was changed.
 
 **What a dishonest server could still do:**
 
-- Refuse service, delete data, or lock an account.
+- Refuse service, delete data it holds, or lock an account.
+- Say that a vault is gone or not yours. A vault this account made or ever
+  owned then stays on your device, marked "Not on the server any more", and you
+  decide. One that was only ever shared with you as editor or reader is deleted
+  from the device, as after a real removal; its owners still have it.
 - Serve an older revision of a vault (same key). Nothing new becomes readable,
-  but edits could appear undone. Per-entry history helps you notice and repair
-  it.
+  but edits could appear undone. The version that was replaced on your device
+  goes into the entry's history (since 5.4), so the newest password is still
+  there. An entry that is missing from the older revision is not dropped: the
+  app asks (one in the archive goes).
+- Add names to the list of a vault's members. They get no key (section 5); you
+  are asked to check the members.
+- Send a recovery copy that is not yours. With a wrong signature it is ignored;
+  without one it is kept beside the copy your device has, never instead of it
+  (section 6).
 - Invent a new vault "shared with you" by a person it invented. It shows as
   shared by someone whose fingerprint you never checked. Do not put secrets
   into a vault from someone you did not expect one from.
 - Lie about public keys at the first share, if you do not compare fingerprints
   (section 5).
+
+**What the apps do not take from a server** (since 5.4): a vault id that is not
+exactly 32 lower-case hexadecimal digits (it names files on the device); a
+second vault with the Personal vault's id; public keys under another name than
+the one asked for; a reply larger than 4 MiB (a vault: about 10.7 MiB); a
+redirect to another address, which would carry the login with it.
 
 **Other server facts:**
 
@@ -329,21 +352,42 @@ entry was changed.
   made-up answer of the same shape, the same every time, after the same work,
   and a failed login or recovery reads the same for every name. The recovery
   copy opens only with the 128-bit phrase.
-- **Limits on trying**: 10 wrong tries in 15 minutes pause a username for one
-  minute, whether or not it has an account. Since 5.1.10 each address is
-  limited as well: 300 failed tries, then 20 a minute, and 120 questions about
-  names, then 12 a minute. Successful logins and syncing are not counted. This
-  is about noise and collecting names; the Login Key cannot be guessed.
+- **Limits on trying** (server 5.4.0): 10 wrong tries of a username from one
+  address in 15 minutes make that address wait a minute for that name, whether
+  or not it has an account. All addresses together get 100 wrong tries of one
+  name, then 6 a minute; the last 16 addresses the account logged in from do
+  not wait for that. Each address has 300 failed tries of any name, then 20 a
+  minute, and 120 questions about names, then 12 a minute. Successful logins
+  and syncing are not counted. An IPv6 address counts by its /64 network.
+  - *Why by address:* up to 5.3 ten wrong tries by anyone paused the name for
+    everyone, so a stranger could keep the owner out with one request every
+    few seconds. The Login Key is 256 bits and cannot be guessed, so the count
+    is about noise, not about keeping a key safe.
+  - *What it costs:* someone with many addresses gets more tries than before,
+    but never more than about 8,700 a day for one name. And by using those up
+    they can still keep out a device from an address the account has not logged
+    in from. The list of known addresses is in memory only, so for a while
+    after a restart that is every device that logs in again.
+- **Rights are looked at when a change is made** (server 5.4.0), in the same
+  step as the change: session, role, and the key generation the request began
+  with. A request held open from before a removal, a key change or a password
+  change changes nothing.
+- **Connections** (server 5.4.0) are limited in number, in total and per
+  address, and in time: handshake, headers, body and answer. The admin page
+  closes a connection from outside its networks before HTTPS.
+- **On a Windows server** (5.4.0) `C:\ProgramData\SecretSpace Server` is open
+  to administrators and the server only. Up to 5.3 every user of that PC could
+  add files to it, a session or an admin among them. Setup and every upgrade
+  repair it and do not use what another user put there.
 - **What still tells that a name has an account**:
   - the server answers with a name as it was made, because the apps need it for
     the keys, so an unusual spelling (`McDonald`) shows that the account exists;
   - an answer that changes over time, or a recovery copy still in the
     SecretSpace 3 format;
-  - "already an account", for someone with the sign-up code;
-  - a login by the owner clears the name's count of wrong tries, which a patient
-    observer can notice.
+  - "already an account", for someone with the sign-up code.
 - **Behind a reverse proxy** on the same machine all devices share the address
-  127.0.0.1, which has no limit. The proxy must then limit addresses.
+  127.0.0.1, which has no limit for an address, and they share the count of 10
+  wrong tries for a name. The proxy must then limit addresses.
 - Sessions last 12 hours. They are stored under their SHA-256 hash, so a copy
   of the store logs nobody in. Changing the master password ends the other
   sessions.
@@ -389,6 +433,14 @@ can be turned off):
   were taken on first use. A dishonest server could give you its own key
   instead of theirs at that first moment. After that, your device remembers
   their keys and refuses a change.
+- **Who gets a new key** (since 5.4). The server keeps the list of members, so
+  the list alone is not believed. Each device keeps its own list per vault,
+  sealed: the members you shared it with or confirmed on that device, with the
+  fingerprint seen then (`confirmed_members`). A new key goes to those members
+  only, and only if their keys are still the same. Knowing somebody from
+  another vault is not enough. With anyone else in the vault no key is made:
+  the app shows each name and fingerprint, and you confirm or remove them.
+  Vaults shared before 5.4, and an owner's second device, are asked about once.
 - **Roles**: owner, editor, reader. The server refuses an upload by a reader.
   The app shows readers no edit actions.
 
@@ -405,16 +457,21 @@ wrapped key, and the signer. A device takes a vault key only if:
   person who signed the current key, or someone whose fingerprint you
   compared;
 - the key generation never goes back, and the key never changes within the
-  same generation.
+  same generation. The device remembers the generation and a hash of every key
+  it has seen for a vault, also after the vault is gone from it (since 5.4). A
+  lower generation is taken with one key only: the newest one it has seen,
+  which is what a vault that was deleted and put back, or moved to another
+  server, comes with. An older key is refused under any generation.
 
 Otherwise the key is refused and nothing of that vault is sent.
 
 **Removing a member** gives the vault a new key in one step: the owner's device
 re-encrypts the vault and its name, wraps the new key to everyone who stays,
 and the server swaps it all at once and drops the older revisions. Uploads
-under the old key generation are refused. A removed member's device deletes
-its copy at the next sync, unless that account is an owner. What they saw
-before, they may have copied.
+under the old key generation are refused. Everyone who stays must be confirmed
+first (above). A removed member's device deletes its copy at the next sync,
+unless that account made the vault or was ever its owner: that copy stays and is
+marked. What they saw before, they may have copied.
 
 **The change log** inside each vault records who added, edited, archived,
 restored or deleted which entry, and which fields changed, never the values.
@@ -432,6 +489,12 @@ by design.
 - With the phrase alone, on any device, you can open the keyset and set a new
   master password. This works even if you lost both your password and your
   Emergency Kit.
+- **The copy is signed** (since 5.4): with the account's Ed25519 key, over the
+  account name and the copy. Your other devices replace theirs only with a copy
+  whose signature is right, and never go back to one they replaced. A server
+  before 5.4 does not keep the signature, and older apps do not make one. Such a
+  copy is checked for its form and kept beside the earlier one, and a recovery
+  on that device tries both.
 - To change the password on the server, the device also proves it opened the
   keyset (the recovery proof, stored on the server only as a hash). The server
   never sees the phrase.
@@ -465,6 +528,8 @@ by design.
 - Without a certificate file, the system's normal certificate list is used.
 - A new certificate on the server means every device must be given the new
   file. There is no silent trust on first use.
+- **Redirects are never followed** (since 5.4): the login would go along to an
+  address you did not enter. The app says so instead.
 - **Plain HTTP** is possible (for a server on the same PC, for example). The
   desktop app asks before using an `http://` address of another machine
   (`is_plain_remote` in `account_sync.py`). Over HTTP, someone on the network
@@ -548,9 +613,21 @@ web page -- content script -- extension background
 - `run_with_secrets` runs one command with chosen fields (password, username,
   address, notes, 2FA code) as environment variables. The app shows the command
   and what it would get in a window, **every time**. Allow can only be pressed
-  after 1.5 seconds. Nothing is remembered between runs.
+  after 1.5 seconds, and for a command longer than its box only once its end
+  was in sight or the details were opened. Characters that show as nothing are
+  written out, long runs of spaces are counted. Nothing is remembered between
+  runs.
+- Which file a command starts is settled **before** you are asked
+  (`run_program.py`): a bare name such as `git` is looked up in the folders of
+  PATH only, never in the folder the command runs in or the AI tool was
+  started in. The window shows the file's full path, and exactly that file is
+  started, not if it changed while you were asked. What an allowed program
+  starts in turn is up to that program. On Windows a batch file (`npm.cmd`) is
+  run by the system's own `cmd.exe`, and an argument that `cmd.exe` could read
+  as a command (`" % ! ^ & | < >` or a line break) is refused.
 - Secrets go to the command, not to the model. The command's output is
-  returned with the secret values removed, also in common encodings, and with
+  returned with the secret values removed, also in common encodings (URL, JSON,
+  hex, UTF-16, and base64 also of a longer text such as `user:password`), and with
   *Names only* the usernames and addresses it was given too. This is a
   help against accidents, not a wall: an allowed command can do anything with
   what it gets, including send it elsewhere. Read the command before you
@@ -565,7 +642,11 @@ account's open keys in memory, 10 minutes by default and at most 60, until
 disk. Other commands of the same user reach the session through a file only
 that user can read, with an HMAC handshake.
 
-The local doors for the browser, AI agents and the command line are no wall
+The local doors for the browser, AI agents and the command line can be opened
+by the same operating-system user only: on Windows the named pipe's permissions
+name just that user and refuse other computers, on Linux the socket is in a
+folder only that user can enter. A caller that connects and says nothing is
+dropped after 5 seconds and holds up nobody else (`local_door.py`). They are no wall
 against other programs that run as the same user: those can read the same
 files.
 
@@ -616,8 +697,14 @@ files.
 
 **Desktop, for comparison:** the desktop app locks itself after 10 minutes
 without use (configurable, 0 turns it off). A copied password is cleared from
-the clipboard after 30 seconds, if it is still there; Windows clipboard history
-(Win+V) keeps its own copy, which no app can reach. Windows Hello can unlock a
+the clipboard after 30 seconds, if it is still there. Since 5.4.0 it carries the
+marks that keep it out of Windows' clipboard history (Win+V) and cloud
+clipboard (`clipboard.py`: `ExcludeClipboardContentFromMonitorProcessing`,
+`CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` = 0), on Linux
+the hint KDE's and other clipboard managers look for
+(`x-kde-passwordManagerHint`). A clipboard manager that ignores these keeps its
+own copy. Exporting the passwords unencrypted asks for the master password
+again, also while the app is unlocked. Windows Hello can unlock a
 locked app: the master password is kept in memory, encrypted to your Windows
 Hello key, and never written to disk (`SecretSpace-Client-Windows/sourceFiles/hello.py`).
 After the app closes, the master password is needed again. Wrong master
@@ -666,20 +753,27 @@ Said plainly, so nobody is surprised:
 - **The local unlock delay** is not a security boundary.
 - **First share without a fingerprint check** can be intercepted by a dishonest
   server (section 5).
-- **Rollback**: a dishonest server can serve an older revision of a vault.
+- **Rollback**: a dishonest server can serve an older revision of a vault. What
+  your device had is kept in the entries' history (section 4).
 - **The change log can be thinned** by anyone who can write the vault. It cannot
   be forged in another member's name.
 - **Reading is not controlled or recorded.** A reader can copy or export what
   they see.
 - **Whoever holds an unlocked keyset** (or the recovery phrase) can reset the
   account's password on the server.
-- **Lock-out is cheap**: someone who can reach the server can keep a username
-  they know paused with wrong logins. Devices that are logged in keep syncing
-  until their session ends (12 hours).
+- **Lock-out takes many addresses** (server 5.4.0; up to 5.3 one was enough):
+  someone who has them can keep a username they know paused for devices at an
+  address it has not logged in from. The same goes for a stranger behind the
+  same router or proxy as you. Devices that are logged in keep syncing until
+  their session ends (12 hours).
 - **Usernames can leak**: the server tells strangers little about which names
   have an account, but not nothing (section 4).
 - **A device that has not synced** still accepts an old recovery phrase
-  locally, until it syncs.
+  locally, until it syncs. With a server before 5.4 it also does after that,
+  because it cannot tell which copy is the real one (section 6).
+- **A device that was away** while a vault was deleted, put back and given a new
+  key can refuse that vault as having an older key. Nothing is lost; have an
+  owner change the key once more.
 - **Server metadata** (who, when, from where, how much) is visible to whoever
   runs or breaks into the server (section 4).
 - **Subdomains**: an entry for `example.com` is offered on any subdomain of it.

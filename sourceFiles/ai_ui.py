@@ -9,6 +9,7 @@ the same.
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -32,11 +33,28 @@ NAMES, EVERYTHING = "names", "everything"
 #: window appears, must not count.
 WAIT_MS = 1500
 
+#: Characters that count as printable but show as nothing, or as a space:
+#: Unicode's Default_Ignorable_Code_Point (the ones isprintable() lets
+#: through), the fillers and the blank Braille pattern.
+_BLANK = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164"
+    "\ufe00-\ufe0f\uffa0\ufffc\U0001d159\U000e0000-\U000e0fff]")
+#: More spaces than this in a row are counted instead: they could push what
+#: follows out of sight.
+SPACES = 8
+
+
+def _marked(match) -> str:
+    return "".join(f"\\u{ord(c):04x}" if ord(c) < 0x10000
+                   else f"\\U{ord(c):08x}" for c in match[0])
+
 
 def printable(text) -> str:
     """Nothing in what an AI sends may hide what will run."""
-    return "".join(c if c.isprintable() else f"\\u{ord(c):04x}"
-                   for c in str(text))
+    text = "".join(c if c.isprintable() and not _BLANK.match(c)
+                   else _marked([c]) for c in str(text))
+    return re.sub(" {%d,}" % (SPACES + 1),
+                  lambda m: f"[{len(m[0])} spaces]", text)
 
 
 def shown_command(command) -> str:
@@ -176,7 +194,8 @@ class Guard:
         def go():
             found = ai_access.find_entries(self.account, self.app.vaults,
                                            wanted["env"])
-            what = "run: " + " ".join(wanted["command"])[:300] + "  with " + \
+            what = "run: " + " ".join(wanted["command"])[:300] + \
+                "  (" + wanted["program"] + ")  with " + \
                 ", ".join(f"{wanted['env'][n]['field']} of "
                           f"“{found[n][1]['site']}”" for n in found)
 
@@ -212,8 +231,11 @@ FIELD_WORDS = {"password": "password", "username": "username",
 NAMED_ENTRIES = 3
 #: Lines of the command shown at once; a longer one scrolls in its box.
 COMMAND_LINES = 5
-#: Lines of the details' command, one part per line, before it scrolls.
-PART_LINES = 8
+#: Over the command when its end is out of sight. Allow waits for it.
+UNSEEN = ("The command is longer than this box. Scroll to its end, or open "
+          "the details, before you can allow it.")
+#: How often the window looks whether the end is in sight.
+LOOK_MS = 150
 #: Under the buttons' row of the window, over them.
 ONCE = "Allow once: this run only, nothing is remembered."
 DETAILS_HINT = "its reason, folder, each part"
@@ -371,7 +393,8 @@ def request_window(app, wanted, found, decided):
     top.configure(fg_color=CARD)
     width = getattr(top, "pm_width", 600) - 2 * SP.dialog - SP.xs
     groups = by_entry(wanted, found)
-    state = {"over": False, "details": None}
+    # "seen": the command's end; None while nothing says it is out of sight.
+    state = {"over": False, "details": None, "seen": None}
 
     def end(yes):
         if state["over"]:
@@ -381,7 +404,7 @@ def request_window(app, wanted, found, decided):
             top.destroy()
         decided(yes)
 
-    left = _buttons(top, ONCE, lambda: end(False), lambda: end(True))
+    left, hold = _buttons(top, ONCE, lambda: end(False), lambda: end(True))
 
     # The rest scrolls when it must (the details open, a long list); its
     # scroll bar shows only then.
@@ -419,8 +442,40 @@ def request_window(app, wanted, found, decided):
     line = one_line(wanted["command"])
     mono = ctk.CTkFont(family=MONO, size=T.body)
     room = width - 2 * (R.button + SP.xs)
-    _box(body, line, mono, min(COMMAND_LINES, _lines(mono, [line], room)),
-         wrap="char").pack(fill="x", pady=(SP.m, 0))
+    tall = _lines(mono, [line], room)
+    command = _box(body, line, mono, min(COMMAND_LINES, tall), wrap="char")
+    command.pack(fill="x", pady=(SP.m, 0))
+    # The file it comes to: "git" says nothing about which git.
+    note(body, "Runs " + printable(wanted["program"]), width, color=TEXT,
+         size=T.label, pady=(SP.s, 0))
+
+    def look():
+        """Is the end of the command in sight, or was it?"""
+        if state["seen"] is not False or not top.winfo_exists():
+            return
+        top_, bottom = command.yview()
+        state["seen"] = bottom >= 1.0
+        hold(not state["seen"])
+        if state["seen"] and top_ <= 0:         # it all fits after all
+            state["warning"].destroy()
+            fit()
+
+    def unseen():
+        """Part of it is below the edge: say so, and no Allow until it was
+        looked at. ``tall`` is an estimate, so the box itself is asked too."""
+        state["seen"] = False
+        hold(True)
+        state["warning"] = _amber(body, UNSEEN, width, before=command)
+        body.after_idle(fit)
+
+    def watch():
+        if not top.winfo_exists():
+            return
+        if command.winfo_viewable():
+            if state["seen"] is None and command.yview()[1] < 1.0:
+                unseen()
+            look()
+        top.after(LOOK_MS, watch)
 
     _amber(body, warning(wanted, found), width)
 
@@ -457,9 +512,10 @@ def request_window(app, wanted, found, decided):
         caption(f"Command, {parts} part{'' if parts == 1 else 's'}")
         small = ctk.CTkFont(family=MONO, size=T.small)
         shown = shown_command(wanted["command"])
-        _box(box, shown, small,
-             min(PART_LINES, _lines(small, shown.split("\n"), room))).pack(
-            fill="x")
+        # Whole: the window scrolls, not this box, so nothing is below its
+        # edge unnoticed.
+        _box(box, shown, small, _lines(small, shown.split("\n"), room),
+             wrap="char").pack(fill="x")
         caption("It gets")
         for text in gets(wanted, found, app.vault_name):
             note(box, text, width, color=TEXT, size=T.label,
@@ -484,6 +540,8 @@ def request_window(app, wanted, found, decided):
     def toggle(_=None):
         if state["details"] is None:
             state["details"] = details()
+            state["seen"] = True            # every part is in them
+            hold(False)
         if state["details"].winfo_manager():
             state["details"].pack_forget()
             chevron.configure(image=icons.icon("chevron-right", 14))
@@ -498,6 +556,10 @@ def request_window(app, wanted, found, decided):
     for w in (row, chevron, title, hint):
         w.bind("<Button-1>", toggle)
     top.toggle_details = toggle
+    top.command_box = command
+    if tall > COMMAND_LINES:
+        unseen()
+    watch()
     body._parent_canvas.bind("<Configure>", lambda e: fit(), add="+")
     fit()
 
@@ -509,7 +571,8 @@ def _buttons(top, once, refuse, allow_it):
     """
     The row under both windows. Packed first: a long request squeezes the
     middle, never them. Refuse is the easy one; Allow has no key and waits a
-    moment. Returns the label the seconds left go in.
+    moment. Returns the label the seconds left go in, and ``hold(on)``,
+    which keeps Allow from being pressed for another reason.
     """
     foot = ctk.CTkFrame(top, fg_color="transparent")
     foot.pack(side="bottom", fill="x", padx=SP.dialog, pady=(SP.m, SP.l))
@@ -521,8 +584,15 @@ def _buttons(top, once, refuse, allow_it):
     allow = danger_button(buttons, "Allow once", allow_it, width=150)
     allow.pack(side="right")
     allow.configure(state="disabled")
-    top.after(WAIT_MS, lambda: allow.winfo_exists()
-              and allow.configure(state="normal"))
+    waits = {"moment": True, "held": False}
+
+    def renew(which, on):
+        waits[which] = on
+        if allow.winfo_exists():
+            allow.configure(state="disabled" if any(waits.values())
+                            else "normal")
+
+    top.after(WAIT_MS, lambda: renew("moment", False))
     timer = ctk.CTkFrame(buttons, fg_color="transparent")
     timer.pack(side="right", padx=SP.m)
     ctk.CTkLabel(timer, text="Refused in", font=F(T.small), text_color=MUTED,
@@ -530,14 +600,14 @@ def _buttons(top, once, refuse, allow_it):
     left = ctk.CTkLabel(timer, text="", font=F(T.small, "bold"),
                         text_color=TEXT, height=0)
     left.pack(side="left", padx=(SP.xs, 0))
-    return left
+    return left, lambda on: renew("held", on)
 
 
-def _amber(parent, text, width):
-    """The amber box of both windows."""
+def _amber(parent, text, width, **where):
+    """The amber box of both windows. Returns it."""
     warn = ctk.CTkFrame(parent, fg_color=WARN_BG, border_color=WARN_LINE,
                         border_width=1, corner_radius=R.button)
-    warn.pack(fill="x", pady=(SP.l, 0))
+    warn.pack(fill="x", pady=(SP.l, 0), **where)
     ctk.CTkLabel(warn, text="", image=icons.icon("warning", 18, WARN),
                  width=18, height=18).pack(side="left", anchor="n",
                                            padx=(SP.m, SP.s), pady=SP.m)
@@ -545,6 +615,7 @@ def _amber(parent, text, width):
                  wraplength=width - 64, justify="left", anchor="w",
                  height=0).pack(side="left", fill="x", expand=True,
                                 padx=(0, SP.m), pady=SP.m)
+    return warn
 
 
 def _wait(app, top, left, refuse):
@@ -634,8 +705,8 @@ def list_window(app, wanted, counts, names, decided):
             top.destroy()
         decided(answer)
 
-    left = _buttons(top, LIST_ONCE, lambda: end(None),
-                    lambda: end(NAMES if box.get() else EVERYTHING))
+    left, _ = _buttons(top, LIST_ONCE, lambda: end(None),
+                       lambda: end(NAMES if box.get() else EVERYTHING))
     body = ctk.CTkFrame(top, fg_color="transparent")
     body.pack(fill="both", expand=True, padx=SP.dialog, pady=(SP.xs, 0))
     _rich(body, list_heading(wanted), width, T.lead, color=TEXT,
