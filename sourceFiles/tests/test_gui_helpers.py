@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 
+import pytest
+
 import gui
 import history_ui
 import theme
@@ -97,3 +99,46 @@ def test_vault_id_line_shows_the_short_id_or_nothing():
     assert vaults_ui.vault_id_line(full) == "Vault ID  4c7f7ed9"
     assert vaults_ui.vault_id_line("") == ""
     assert vaults_ui.vault_id_line(None) == ""
+
+
+# ---- a message never ends where the window does (6.0) -----------------------
+class Window:
+    """What grow_modal asks a dialog."""
+    pm_width = 560
+
+    def __init__(self, height, needs, screen=1080, y=100):
+        self.height, self.needs, self.screen, self.y = height, needs, screen, y
+
+    def update_idletasks(self): pass
+    def winfo_width(self): return 560
+    def winfo_height(self): return self.height
+    def winfo_reqheight(self): return self.needs
+    def winfo_x(self): return 300
+    def winfo_y(self): return self.y
+    def winfo_screenwidth(self): return 1920
+    def winfo_screenheight(self): return self.screen
+
+
+@pytest.mark.parametrize("window, fits, now", [
+    (Window(640, 720), True, ["560x720+300+100"]),          # grows where it is
+    (Window(640, 720, y=400), True, ["560x720+300+296"]),   # and up, if it must
+    (Window(640, 600), True, []),                           # never shrinks
+    (Window(640, 900, screen=768), False, ["560x704+300+0"]),
+])
+def test_a_dialog_grows_with_its_message(window, fits, now, monkeypatch):
+    import widgets
+    asked = []
+    monkeypatch.setattr(widgets.tk.Toplevel, "geometry",
+                        lambda top, how: asked.append(how))
+    assert widgets.grow_modal(window) is fits
+    assert asked == now
+
+
+def test_every_dialog_that_shows_what_a_server_said_can_grow():
+    import inspect
+    import account_sync_ui
+    import sync_ui
+    import widgets
+    for module in (account_sync_ui, sync_ui):
+        assert "status = ctk.CTkLabel(" not in inspect.getsource(module)
+    assert "MessageLabel(" in inspect.getsource(widgets.error_label)

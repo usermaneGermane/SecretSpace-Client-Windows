@@ -23,8 +23,8 @@ import vault
 from history_ui import local_time
 from theme import (T, SP, R, F, TEXT, MUTED, GREEN, DANGER, INPUT_BG, CARD,
                    CARD_HOVER, CHOICE, WARN, MONO, tile_colors)
-from widgets import (ghost_button, accent_button, small_button, field, note,
-                     check, error_label, dialog_shell)
+from widgets import (MessageLabel, ghost_button, accent_button, small_button,
+                     field, note, check, error_label, dialog_shell)
 
 #: Labels for the three ways out of a conflict. "Keep both" is first and is
 #: the default: it is the only one that cannot hide anything.
@@ -694,7 +694,7 @@ def sync_settings_dialog(app):
          "a self-signed certificate, copy the .crt here and point the field "
          "above at it.", shell.text_width, size=T.caption, pady=(SP.m, 0))
 
-    status = ctk.CTkLabel(wrap, text="", font=F(T.small), text_color=MUTED,
+    status = MessageLabel(wrap, text="", font=F(T.small), text_color=MUTED,
                           wraplength=shell.text_width, justify="left",
                           anchor="w")
     status.pack(anchor="w", fill="x", pady=(SP.m, 0))
@@ -834,7 +834,7 @@ def restore_from_server_dialog(app):
     user_entry = field(wrap, "Username", placeholder="the name on the other PC")
     pw_entry = field(wrap, "Master password", show="•")
 
-    status = ctk.CTkLabel(wrap, text="", font=F(T.small), text_color=DANGER,
+    status = MessageLabel(wrap, text="", font=F(T.small), text_color=DANGER,
                           wraplength=shell.text_width, justify="left",
                           anchor="w")
     status.pack(anchor="w", fill="x", pady=(SP.m, 0))
