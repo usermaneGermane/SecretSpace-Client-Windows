@@ -120,7 +120,7 @@ one or more vaults.
   vault deleted on one device is **kept** on the others, marked and no
   longer synced, until you delete it there too or put it back.
 - **Sync through your own server.** *Settings → Sync and server → Set up…* puts the
-  account on a SecretSpace Server **2.1.0** or newer, with the server's token
+  account on a SecretSpace Server **6.0.0** or newer, with the server's token
   as the sign-up code; after that the **Sync** button keeps every vault in
   step, each with its own merge and conflict questions. On another device,
   *Sign in from a server* on the login screen asks for the address, your
@@ -184,6 +184,18 @@ invites, recovery with an admin's approval), moving an entry from one vault
 to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 6.0.0: a login for one server only
+
+**Update the server and every device.** SecretSpace 6.0 syncs only with SecretSpace Server 6.0 or newer, and that server takes only apps from 6.0 on. Until both are updated a sync says so and changes nothing. Your vaults open as always.
+
+- **A login is now good for one server only.** The app signs which server it is really connected to, and the server checks that. What this app sends to one server is of no use at another.
+- **A new master password and a recovery are signed too**, by your account's own key, which only your devices have.
+- **Your account moves by itself** at the first sync with 6.0. There is nothing to type and nothing to choose. The other devices need no new sign-in.
+- **SecretSpace does not go back to the old login.** If a server says that it does not know your login any more, the app stops and asks you. That is right only when the server's admin put back a backup from before 6.0; then choose **Register again**. If nobody did, choose **Cancel**.
+- **Behind a reverse proxy** the server's admin enters the address you use, once. Until then the app shows what the server says about it.
+
+How it works is under [Logging in to the server](#logging-in-to-the-server-600).
 
 ## New in 5.4.0: a security release
 
@@ -1393,6 +1405,7 @@ SecretSpace-Client-Windows/
     ├── build_version.py the builder exe's version resource, read from version.py
     └── tests/
         └── sync_server/ a copy of the server, for the end-to-end sync tests
+                        (sync_server_old/: older ones, for what came before)
 ```
 
 ## Upgrading a 2.x vault from an earlier build
@@ -1427,7 +1440,7 @@ So once any PC runs 2.0:
 ## Syncing your devices
 
 Run a server — [SecretSpace-Server-Windows](https://github.com/usermaneGermane/SecretSpace-Server-Windows) or [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) says how to set one
-up, version **2.1.0** or newer — then put your account on it. Everything is
+up, version **6.0.0** or newer — then put your account on it. Everything is
 encrypted before it leaves your machine, so the server stores what it has no
 key for and never sees your master password, your Secret Key or a vault key.
 
@@ -1489,6 +1502,30 @@ The app sees that it is the same server (same address and port; only the
 sync is an ordinary one. It checks the server against that certificate
 file only, so a machine pretending to be your server is refused. Do the
 same on each device.
+
+### Logging in to the server (6.0.0)
+
+A login needs two things, and both come from your master password and your
+Secret Key: the **Login Key**, and a **signature** that names the server. For
+the signature the app takes a one-time number from the server, looks at the
+certificate it sees on that very connection and at the address you entered,
+and signs all of it. The server lets the login in only if the certificate is
+its own (behind a reverse proxy: if its admin entered that address). The
+signing key never leaves the device; the server has only its public half.
+
+- **An account from 5.x** has no public half on the server yet. The first
+  login of a 6.0 app sends it, signed with the account's own signing key.
+- **It is sent once.** This device remembers, sealed in the account's file,
+  which servers have it. Should one of them say later that it has none,
+  SecretSpace does not send it again and asks you. The honest cause is a backup from
+  before 6.0 that the admin put back. **Register again** then sends it once
+  more.
+- **“This server does not know the address you use”** is the server's own
+  message: it is behind a reverse proxy whose address its admin has not
+  entered. It says what to do. If there should be no proxy, do not use that
+  connection.
+- **Over plain `http://`** there is no certificate, so only the address is
+  signed. That does not stop someone on the network in between.
 
 ### Changing the master password of an account you sync
 
@@ -1722,14 +1759,15 @@ Worth knowing about, in the interest of not overselling this:
 ## Compatibility
 
 **From 5.0 every SecretSpace app and server has the same version number:**
-the same 5.x works together. Before 5.0 the apps and the servers each had
+6.x works with 6.x, and 5.x with 5.x. Before 5.0 the apps and the servers each had
 their own numbers, and they did not line up: Windows 4.5 and Linux 2.4 are
 the same app. Versions in one row belong together, and each needs a server
 of the version shown **or newer**, for Windows or Linux alike.
 
 | Windows app | Linux app | Server | Worth knowing |
 |---|---|---|---|
-| 5.0 and newer | 5.0 and newer | 5.0.0 | **post-quantum only**: every device and the server on 5.0 |
+| 6.0 and newer | 6.0 and newer | 6.0.0 | **a login is good for one server only**: every device and the server on 6.0 |
+| 5.0 – 5.4 | 5.0 – 5.4 | up to 5.4.0 | post-quantum only; needs a 5.x server. Server 6.0 no longer serves it |
 | 4.6 – 4.17 | 2.5 – 2.15 | 2.1.0 | keeps what a newer version added to your vaults, even if it does not know it |
 | 4.5 | 2.4 | 2.1.0 | the web address: update every device before you use it |
 | 4.4 | 2.3 | 2.1.0 | |
@@ -1743,11 +1781,19 @@ accounts as the Windows and Linux apps, side by side with them:
 
 | Android app | Server | Worth knowing |
 |---|---|---|
-| 5.0 and newer | 5.0.0 | post-quantum only, like every 5.0 app |
+| 6.0 and newer | 6.0.0 | a login is good for one server only, like every 6.0 app |
+| 5.0 – 5.4 | 5.0.0 up to 5.4.0 | post-quantum only, like every 5.x app |
 | 0.13 – 1.3 | 2.1.0 | a removed member's copy is deleted right after unlock (from 0.13.3; before, at the next Sync) |
 | 0.1 – 0.12 | 2.1.0 | a removed member's copy stays, marked; from 0.3 an account can also live on the phone only |
 
 - **Update the server first**, then the apps.
+- **SecretSpace 6.0 needs 6.0 everywhere.** Server 6.0.0 refuses apps older
+  than 6.0, and 6.0 apps need server 6.0.0. An app that is not updated yet
+  says so and does not sync; its vaults open as always and nothing is lost.
+  Accounts move to the new login by themselves at the first sync. Make a
+  backup of the server before the update: a 5.x server must not run on a store
+  that 6.0 has used. Behind a reverse proxy the server's admin enters the
+  address the apps use, once.
 - **Android opens accounts in the current format only** (Windows 4.x /
   Linux 2.x). An account still from 3.x / 1.x is refused until a PC
   converts it. Like 4.7 / 2.6, it tells the server what it is, and it opens
@@ -1823,7 +1869,10 @@ SecretSpace 3.1.0 really wrote: `tests/fixtures/format1/`, made by
 `test_sync_server.py` syncs two simulated PCs through a real server on a
 free port. The server is a copy in `sourceFiles/tests/sync_server/`; refresh
 it from the server repository when the server changes (its README says
-how).
+how). `test_login_signature.py` moves accounts from a real 5.4 server to 6.0,
+and tries the login against dishonest servers with HTTPS certificates of
+their own; what is signed is checked against `fixtures/login-vectors.json`,
+which every app and the server share.
 
 GitHub Actions runs the same tests on Windows with Python 3.12 and 3.13 for
 every pull request and every push to `main`

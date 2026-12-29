@@ -3,7 +3,7 @@
 This document is for people who want to judge SecretSpace's security: users
 who care, reviewers, and anyone thinking of reporting a problem. It describes
 the code as it is on the `main` branch of each repository in December 2026:
-every app, both servers and the browser extension 5.4.0. If the code and this document disagree, the
+every app, both servers and the browser extension 6.0.0. If the code and this document disagree, the
 code is right and this document has a bug. Please report it.
 
 File paths are given as `<repository>/<path>`. All repositories are public at
@@ -45,7 +45,7 @@ with other people. There is no hosted service.
 | Threat | What protects you |
 |---|---|
 | A lost or stolen device, or a copy of its disk | Vault files are encrypted. Opening them needs your master password, slowed down with Argon2id. The Secret Key is also needed, and it is locked to the device: by Windows (DPAPI), the Linux login keyring, the Android Keystore or the iPhone Keychain. See section 3 for the exceptions. |
-| A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making, and since 5.4 it cannot get one by adding a member of its own, delete your own vaults from your devices, or bring back an old key (sections 4 and 5). |
+| A sync server that is malicious, hacked, or copied | The server stores only encrypted data. It never gets your master password, Secret Key, recovery phrase or any vault key. A stolen copy of the server cannot be attacked by guessing your password alone, because the 128-bit Secret Key is also needed. The server also cannot give your devices a vault key of its own making, and since 5.4 it cannot get one by adding a member of its own, delete your own vaults from your devices, or bring back an old key (sections 4 and 5). Since 6.0 a login you make at one server is worth nothing at another (section 4). |
 | Someone on the network | Use HTTPS with the server's own certificate (section 7). Even over plain HTTP, vault data stays encrypted, but an attacker could take over your account on that server. |
 | Other users of the same computer | Account folders are private to your operating-system user (folder mode 0700 on Linux; your own profile folder on Windows). Local "doors" for the browser and AI agents can be opened by your user only, and need a random key kept in a file only you can read. The Windows installer lets only you, administrators and the system change the program's folder, also outside your profile. |
 | A future quantum computer reading today's recordings | Vault keys are wrapped with a hybrid of X25519 and ML-KEM-768, and signed with Ed25519 and ML-DSA-65 (section 3). |
@@ -89,7 +89,9 @@ held byte for byte to test vectors made by the Windows app's own code.
 ```
 master password --Argon2id(salt)--+
                                   +--HKDF-SHA256--> Account Unlock Key (stays on the device)
-Secret Key (128 bits) ------------+   \-----------> Login Key (sent to the server to log in)
+Secret Key (128 bits) ------------+   |-----------> Login Key (sent to the server to log in)
+                                      \-----------> login seed (Ed25519; signs the login,
+                                                    stays on the device)
 
 Account Unlock Key --AES-256-GCM--> keyset
 keyset = X25519 private key, personal vault key, Ed25519 seed, recovery proof
@@ -107,9 +109,9 @@ vault key --AES-256-GCM--> the vault's entries
 - **Secret Key**: 128 random bits made on the device when the account is
   created. It is shown as `A4-` plus 27 characters, on an Emergency Kit you
   save or print. It is never sent to the server.
-- **Account Unlock Key** and **Login Key** come from HKDF-SHA256 with different
-  labels and the username. Knowing the Login Key tells nothing about the
-  Account Unlock Key.
+- **Account Unlock Key**, **Login Key** and **login seed** (since 6.0) come from
+  HKDF-SHA256 with different labels and the username. Knowing the Login Key
+  tells nothing about the other two.
 - **Keyset**: made with fresh random values (`new_keyset`): an X25519 key pair,
   a 256-bit personal vault key, a 32-byte Ed25519 seed and a 32-byte recovery
   proof. It is sealed with AES-256-GCM under the Account Unlock Key.
@@ -268,7 +270,8 @@ copy is identical). Its data lives under `<store>/_v2/`.
 **The server stores, per account:**
 
 - the username, when it was made, and whether it is disabled;
-- a hash of the Login Key (scrypt, N=2^14, r=8, p=1);
+- a hash of the Login Key (scrypt, N=2^14, r=8, p=1), and since 6.0 the public
+  key that belongs to the login seed;
 - the public keys: X25519, Ed25519, ML-KEM-768, ML-DSA-65, and the signatures
   on the post-quantum keys;
 - the keyset, sealed under the Account Unlock Key (password + Secret Key);
@@ -343,6 +346,28 @@ exactly 32 lower-case hexadecimal digits (it names files on the device); a
 second vault with the Personal vault's id; public keys under another name than
 the one asked for; a reply larger than 4 MiB (a vault: about 10.7 MiB); a
 redirect to another address, which would carry the login with it.
+
+**Logging in** (since 6.0). A session needs the Login Key and an Ed25519
+signature by the login seed's key. Signed are: what it is for, the username, a
+one-time number from the server (good once, for two minutes), the SHA-256 of
+the certificate the device sees on that very connection, and the address it
+uses. The server takes only its own certificate, or an address its admin
+entered for a reverse proxy. So a server you log in to cannot use that login
+at another one, and neither can someone who only has the Login Key.
+
+- A new master password and a recovery change how the account logs in. They
+  carry the same kind of signature by the account's signing key from the
+  keyset, whatever session asks.
+- An account from 5.x has no public key for its login on the server. A right
+  Login Key then opens a session that can only hand that key in, and only
+  with a signature by the account's signing key. The app does this once per
+  server and remembers it in the sealed part of `account.json`. A server that
+  asks for it again does not get it until you confirm that a backup from before
+  6.0 was put back (`LoginForgotten` in `account_sync.py`).
+- The signature is not post-quantum: the server has only Python's standard
+  library, and an iPhone before iOS 26 has no ML-DSA. The Login Key is still
+  required and is symmetric.
+- What a message looks like: *Logging in* in the server's README.
 
 **Other server facts:**
 
@@ -533,8 +558,9 @@ by design.
 - **Plain HTTP** is possible (for a server on the same PC, for example). The
   desktop app asks before using an `http://` address of another machine
   (`is_plain_remote` in `account_sync.py`). Over HTTP, someone on the network
-  can capture the Login Key and session, and so act as you on that server
-  (lock you out, delete what it holds). They still cannot read a vault.
+  can take over the session, and so act as you on that server (delete what it
+  holds). There is no certificate to sign, so the signed login does not stop
+  someone in between. They still cannot read a vault.
 
 ## 8. The browser extension
 
