@@ -98,6 +98,8 @@ def test_only_the_user_administrators_and_system_can_change_it(folder):
     protect(folder)
     (folder / "new.dll").write_bytes(b"copied after it")
     sid = user_sid()
+    # Windows writes the built-in Administrator (as on GitHub) as "LA".
+    sid = "LA" if sid.endswith("-500") else sid
     for path in (folder, *folder.rglob("*")):
         found, cut_off = rights(path)
         # OW: the owner of a file has no rights but these by owning it.

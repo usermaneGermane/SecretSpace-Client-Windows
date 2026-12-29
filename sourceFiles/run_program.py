@@ -133,7 +133,11 @@ def mark(path: str):
     digest = None
     try:
         with open(path, "rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
+            # (hashlib.file_digest needs Python 3.11; Ubuntu 22.04 has 3.10.)
+            summed = hashlib.sha256()
+            while part := f.read(1 << 20):
+                summed.update(part)
+            digest = summed.hexdigest()
     except OSError:
         pass                            # may be run but not read
     return at.st_dev, at.st_ino, at.st_size, at.st_mtime_ns, digest

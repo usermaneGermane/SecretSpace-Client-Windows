@@ -105,7 +105,9 @@ def test_a_silent_caller_does_not_hold_up_the_command_line(tmp_path):
 
 # --- Windows: the pipe's own permissions --------------------------------------
 def _only_this_user():
-    return ("A", "FA", local_door.user_sid())
+    # Windows writes the built-in Administrator (as on GitHub) as "LA".
+    sid = local_door.user_sid()
+    return ("A", "FA", "LA" if sid.endswith("-500") else sid)
 
 
 def _entries(address):
