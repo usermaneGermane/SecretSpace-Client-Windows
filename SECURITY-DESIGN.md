@@ -3,8 +3,8 @@
 This document is for people who want to judge SecretSpace's security: users
 who care, reviewers, and anyone thinking of reporting a problem. It describes
 the code as it is on the `main` branch of each repository in December 2026:
-every app, both servers and the browser extension 6.0.0. If the code and this document disagree, the
-code is right and this document has a bug. Please report it.
+every app and both servers 6.0.0, the browser extension 5.4.0. If the code
+and this document disagree, the code is right and this document has a bug. Please report it.
 
 File paths are given as `<repository>/<path>`. All repositories are public at
 `https://github.com/usermaneGermane/`. The desktop apps for Windows and Linux

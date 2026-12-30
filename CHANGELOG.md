@@ -2,7 +2,7 @@
 
 Every released version of SecretSpace-Client-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases). From 5.3.6 on, a release's text is its file in [`release-notes/`](release-notes/). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
-## [6.0.0](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v6.0.0) - 2026-12-29
+## [6.0.0](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v6.0.0) - 2026-12-30
 
 ### New in 6.0.0: a login for one server only
 
@@ -13,6 +13,7 @@ Every released version of SecretSpace-Client-Windows, newest first. Built from t
 - **Your account moves by itself** at the first sync with 6.0. There is nothing to type and nothing to choose. The other devices need no new sign-in.
 - **SecretSpace does not go back to the old login.** If a server says that it does not know your login any more, the app stops and asks you. That is right only when the server's admin put back a backup from before 6.0; then choose **Register again**. If nobody did, choose **Cancel**.
 - **Behind a reverse proxy** the server's admin enters the address you use, once. Until then the app shows what the server says about it.
+- **Use https.** On a plain `http://` address there is no certificate to sign, so this protection works there only when the server's admin entered its address (`public-urls`).
 - **Long messages are no longer cut off** in the sync, sign-in and other windows: the window grows with them.
 
 *Works with:* Server 6.0.0 and newer, and every 6.x app (Windows, Linux, Android, iPhone). Update the server first, then every device. No change to the vault format or its encryption. Restart your AI tools after the update, as they still run the old connection.
