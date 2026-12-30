@@ -214,7 +214,7 @@ def note(parent, text, width, color=MUTED, size=T.small, pady=(0, 0)):
 
 
 def error_label(parent, width):
-    lbl = ctk.CTkLabel(parent, text="", font=F(T.small), text_color=DANGER,
+    lbl = MessageLabel(parent, text="", font=F(T.small), text_color=DANGER,
                        wraplength=width, justify="left", anchor="w")
     lbl.pack(anchor="w", fill="x", pady=(SP.m, 0))
     return lbl
@@ -453,6 +453,53 @@ def fit_modal(root, top):
     tk.Toplevel.geometry(top, f"{cur_w}x{need}+{x}+{y}")
 
 
+class MessageLabel(ctk.CTkLabel):
+    """
+    What a dialog says under its fields: a refusal, a status. The dialog was
+    sized while it was empty, so the window grows with what it is told to
+    say (grow_modal); before 6.0 a long message was cut off. What has no
+    room on a low screen is said in a box of its own.
+    """
+
+    def configure(self, require_redraw=False, **kwargs):
+        super().configure(require_redraw=require_redraw, **kwargs)
+        text, top = kwargs.get("text"), self.winfo_toplevel()
+        if text and not grow_modal(top) and \
+                self.cget("text_color") == DANGER:      # not a "please wait"
+            message_box(top.master, top.title(), text)
+
+
+def message_box(root, title, message):
+    """Something to read, and Close."""
+    top = modal(root, title, CONFIRM_WIDTH, 200)
+    shell = dialog_shell(top, title)
+    note(shell.body, message, shell.text_width, color=TEXT, size=T.label,
+         pady=(SP.l, 0))
+    accent_button(shell.buttons, "Close", top.destroy, width=110).pack(
+        side="right")
+    for key in ("<Return>", "<Escape>"):
+        top.bind(key, lambda e: top.destroy())
+    fit_modal(root, top)
+    return top
+
+
+def grow_modal(top):
+    """Make a dialog as tall as its content, when that grew: never smaller,
+    never taller than the screen, and moved up only as far as it must be.
+    False when the content has no room even so."""
+    if not hasattr(top, "pm_width"):
+        return True                     # the main window, or none of ours
+    top.update_idletasks()
+    width, height = top.winfo_width(), top.winfo_height()
+    wanted = top.winfo_reqheight()
+    need = dialog_height(wanted, height, False, top.winfo_screenheight())
+    if need > height:
+        x, y = on_screen(top.winfo_x(), top.winfo_y(), width, need,
+                         top.winfo_screenwidth(), top.winfo_screenheight())
+        tk.Toplevel.geometry(top, f"{width}x{need}+{x}+{y}")
+    return wanted <= max(need, height)
+
+
 #: Room kept below a dialog for the taskbar and the window's frame.
 SCREEN_MARGIN = 64
 
@@ -526,7 +573,7 @@ def button_width(text, least):
 
 
 def confirm(root, title, message, danger=True, icon_path=None,
-            ok_text=None, cancel_text=None):
+            ok_text=None, cancel_text=None, enter_confirms=True):
     """
     The yes/no box: Cancel at the left, Delete (``danger``) or Confirm at
     the right. ``ok_text`` / ``cancel_text`` name the buttons instead (e.g.
@@ -558,7 +605,8 @@ def confirm(root, title, message, danger=True, icon_path=None,
                                                      CONFIRM_OK_WIDTH))
     ok_button.pack(side="right")
     top.pm_buttons = (cancel_text, ok_text)        # for the smoke test
-    top.bind("<Return>", lambda e: ok())
+    # Where a yes by reflex would do harm, Enter is the way out.
+    top.bind("<Return>", lambda e: ok() if enter_confirms else top.destroy())
     top.bind("<Escape>", lambda e: top.destroy())
     root.wait_window(top)
     return result["ok"]

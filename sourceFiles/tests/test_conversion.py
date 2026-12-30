@@ -216,6 +216,8 @@ def test_the_two_formats_never_make_the_same_keys():
     old = account_crypto.derive_account_keys("pw", secret, "nik", salt, 1, 64, 1,
                                              OLD)
     assert len({new[0], new[1], old[0], old[1]}) == 4
+    # What signs the login (6.0) is new with it: one label for both.
+    assert new[2] == old[2] and new[2] not in (new[:2] + old[:2])
 
 
 def test_the_current_format_carries_the_current_name_everywhere():
@@ -261,8 +263,8 @@ def test_a_keyset_from_secretspace_3_gets_the_keys_it_always_had():
                                "keyset.pmk"), encoding="utf-8") as f:
             sealed = f.read().strip()
         secret = account_crypto.parse_secret_key(facts["secret_key"])
-        keyset, _ = account_crypto.unlock_account(name, facts["password"],
-                                                  secret, sealed)
+        keyset = account_crypto.unlock_account(name, facts["password"],
+                                               secret, sealed)[0]
         assert account_crypto._b64(account_crypto.signing_key_of(keyset)) \
             == facts["signing_key"]
         assert account_crypto._b64(account_crypto.recovery_proof(keyset)) \
@@ -285,6 +287,7 @@ def test_a_converted_keyset_keeps_the_salt_so_every_device_agrees():
     assert (after["passes"], after["memory_kib"]) == \
         (before["passes"], before["memory_kib"])
     assert one["login_key"] == two["login_key"]            # devices converge
+    assert one["login_seed"] == two["login_seed"]
     assert one["login_key"] != one["old_login_key"]
     assert one["sealed_keyset"] != two["sealed_keyset"]    # fresh nonce each
 
@@ -693,7 +696,7 @@ def test_the_old_login_key_no_longer_works_once_the_server_is_told(online):
     sync_all(account)
     server = account_sync.AccountServer(online.server.url)
     with pytest.raises(LoginFailed):
-        server.login("alice", old)
+        server.login("alice", old, account.login_seed)
 
 
 def test_the_personal_vault_goes_to_the_server_in_the_current_format(online):
@@ -754,10 +757,10 @@ def test_a_member_who_has_not_updated_reads_what_a_converted_owner_wrote(online)
         bob_info = json.load(f)
     with open(os.path.join(FIXTURE, "b", "accounts", "bob", "keyset.pmk"),
               encoding="utf-8") as f:
-        bob_keyset, _ = account_crypto.unlock_account(
+        bob_keyset = account_crypto.unlock_account(
             "bob", pw("bob"),
             account_crypto.parse_secret_key(FACTS["accounts"]["bob"]["secret_key"]),
-            f.read().strip())
+            f.read().strip())[0]
     wrapped = bob_info["vaults"][TEAM]["wrapped_key"]
     assert account_crypto.wrap_format(wrapped) is OLD
     key = account_crypto.unwrap_key(bob_keyset, wrapped, bytes.fromhex(TEAM), "bob")
@@ -898,12 +901,12 @@ def test_signing_in_does_not_convert_an_account_without_being_told_to(online):
     # ... and bob's device with SecretSpace 3 still gets in: the login key
     # the server expects is the one it always had.
     server = account_sync.AccountServer(online.server.url)
-    old_login = account_crypto.derive_account_keys(
+    _, old_login, seed = account_crypto.derive_account_keys(
         pw("bob"), account_crypto.parse_secret_key(
             FACTS["accounts"]["bob"]["secret_key"]),
         "bob", base64.b64decode(server.prelogin("bob")["kdf"]["salt"]),
-        1, 64, 1, OLD)[1]
-    server.login("bob", old_login)
+        1, 64, 1, OLD)
+    server.login("bob", old_login, seed)
     server.logout()
 
 
@@ -1044,7 +1047,7 @@ def test_a_server_too_old_for_this_version_is_named_and_nothing_is_sent(
         "ok": True, "service": "passman-sync", "api": [1, 2],
         "features": ["vaults", "sharing", "recovery", "signed-keys"]})
     before = tree(os.path.join(online.root, "store"))
-    with pytest.raises(SyncError, match="5.0.0 or newer"):
+    with pytest.raises(SyncError, match="6.0.0 or newer"):
         sync_all(account)
     assert tree(os.path.join(online.root, "store")) == before
     assert account.server_conversion_pending     # still to be told

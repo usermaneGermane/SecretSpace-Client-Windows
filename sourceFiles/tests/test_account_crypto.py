@@ -115,9 +115,10 @@ def keys(pw="correct horse", secret=SECRET, user="alex", salt=SALT):
 
 
 def test_keys_are_deterministic_and_independent():
-    auk, login = keys()
-    assert (auk, login) == keys()
-    assert auk != login and len(auk) == len(login) == 32
+    auk, login, seed = keys()
+    assert (auk, login, seed) == keys()
+    assert len({auk, login, seed}) == 3
+    assert len(auk) == len(login) == len(seed) == 32
 
 
 @pytest.mark.parametrize("change", [
@@ -320,10 +321,11 @@ def account():
 
 
 def test_create_then_unlock(account):
-    keyset, login = ac.unlock_account("alex", "correct horse",
-                                      account["secret_key"],
-                                      account["sealed_keyset"])
+    keyset, login, seed = ac.unlock_account("alex", "correct horse",
+                                            account["secret_key"],
+                                            account["sealed_keyset"])
     assert keyset == account["keyset"] and login == account["login_key"]
+    assert seed == account["login_seed"]
     assert ac.parse_secret_key(account["secret_key_text"]) == account["secret_key"]
     assert ac.public_key_of(keyset) == account["public_key"]
 
@@ -362,12 +364,13 @@ def test_after_recovery_a_new_password_keeps_every_vault_key(account):
     keyset = ac.recover_account("alex", account["recovery_phrase"],
                                 account["sealed_recovery"])
     wrapped = ac.wrap_key(account["public_key"], b"V" * 32, VID, "alex")
-    resealed, login = ac.reseal_with_new_password(
+    resealed, login, seed = ac.reseal_with_new_password(
         "alex", keyset, "new password 2026", account["secret_key"], **FAST)
-    opened, login2 = ac.unlock_account("alex", "new password 2026",
-                                       account["secret_key"], resealed)
+    opened, login2, seed2 = ac.unlock_account(
+        "alex", "new password 2026", account["secret_key"], resealed)
     assert ac.unwrap_key(opened, wrapped, VID, "alex") == b"V" * 32
     assert login == login2 != account["login_key"]
+    assert seed == seed2 != account["login_seed"]
     with pytest.raises(ac.CryptoError, match="Wrong"):
         ac.unlock_account("alex", "correct horse", account["secret_key"], resealed)
 

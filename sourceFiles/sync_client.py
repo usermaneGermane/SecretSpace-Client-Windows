@@ -73,6 +73,12 @@ class ServerUnreachable(SyncError):
     server, is the problem."""
 
 
+class SignAgain(SyncError):
+    """A signed request has to be made anew: its one-time number is too old
+    or was used, or it went over a connection that shows another certificate
+    than the one it was signed for."""
+
+
 class PasswordMismatch(SyncError):
     """
     The server's copy is encrypted under a different master password.
@@ -228,6 +234,39 @@ def same_server(a: str, b: str) -> bool:
 _same_server = same_server
 
 
+def origin_of(url: str) -> str:
+    """An address as a signature names it (6.0): scheme://host:port, small
+    letters, always with the port, IPv6 in [ ], a name with other letters in
+    its xn-- form, and nothing after it."""
+    parts = urllib.parse.urlsplit((url or "").strip())
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
+    try:
+        port = parts.port
+        if ":" in host:
+            host = f"[{host}]"
+        elif not host.isascii():
+            host = host.encode("idna").decode("ascii").lower()
+    except ValueError:                  # UnicodeError is one
+        host = ""
+    if not host or scheme not in ("http", "https"):
+        raise SyncError("The server's address is not valid. It looks like "
+                        "https://name:port or https://10.0.0.5:port.")
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return f"{scheme}://{host}:{port}"
+
+
+def certificate_of(sock) -> str:
+    """The SHA-256 (hex) of the certificate the other end of this very
+    connection showed; "-" on one without TLS."""
+    if not isinstance(sock, ssl.SSLSocket):
+        return "-"
+    shown = sock.getpeercert(True)
+    if not shown:
+        raise SyncError("The server showed no certificate. Nothing was sent.")
+    return hashlib.sha256(shown).hexdigest()
+
+
 def base_origin_for(url: str, revision: int) -> dict:
     """What save_base records: the server and revision a base was agreed at."""
     return {"url": (url or "").rstrip("/"), "revision": int(revision)}
@@ -312,8 +351,9 @@ _STALE = (http.client.RemoteDisconnected, http.client.BadStatusLine,
           ConnectionAbortedError, BrokenPipeError)
 
 #: Requests other than GET that may be sent again after a kept connection
-#: broke before any of the answer arrived: a login (at worst a second
-#: session, which expires on its own), a logout, and a vault upload --
+#: broke before any of the answer arrived: a login (its one-time number is
+#: good once, so at worst it is refused and made anew), a logout, and a vault
+#: upload --
 #: guarded by If-Match, so an upload that did arrive the first time is
 #: refused (409) the second time and the sync merges again, never stored
 #: twice. Anything else is never sent twice: its error is shown, as it
@@ -359,6 +399,8 @@ class SyncClient:
                 self.context = ssl.create_default_context()
 
         self._conn = None
+        # The certificate of the last connection made through urllib.
+        self._shown = None
         self._last_used = 0.0
         self._lock = threading.Lock()
         #: How many connections this client opened (for tests and timing).
@@ -388,9 +430,18 @@ class SyncClient:
         return headers
 
     def _request(self, method: str, path: str, body=None, headers=None) -> dict:
+        """
+        ``body`` may be a function that makes it from the certificate
+        (certificate_of) of the connection the request goes over: called
+        once that connection is there, and again for another one.
+        """
         if not self._direct:
             return self._request_urllib(method, path, body, headers)
-        data = json.dumps(body).encode("utf-8") if body is not None else None
+        if callable(body):
+            def data(certificate):
+                return json.dumps(body(certificate)).encode("utf-8")
+        else:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
         sent = self._headers(body)
         sent.update(headers or {})
         with self._lock:
@@ -412,11 +463,16 @@ class SyncClient:
     def _new_connection(self):
         parts = urllib.parse.urlsplit(self.url)
         if self._scheme == "https":
-            return http.client.HTTPSConnection(parts.hostname, parts.port,
+            conn = http.client.HTTPSConnection(parts.hostname, parts.port,
                                                timeout=self.timeout,
                                                context=self.context)
-        return http.client.HTTPConnection(parts.hostname, parts.port,
-                                          timeout=self.timeout)
+        else:
+            conn = http.client.HTTPConnection(parts.hostname, parts.port,
+                                              timeout=self.timeout)
+        # Connected in _open only, never by http.client on its own: what is
+        # sent may be signed for the connection _open gave.
+        conn.auto_open = 0
+        return conn
 
     @staticmethod
     def _dropped(sock) -> bool:
@@ -483,8 +539,9 @@ class SyncClient:
         for attempt in (1, 2):
             conn, reused = self._open()
             sent = answered = False
+            body = data(certificate_of(conn.sock)) if callable(data) else data
             try:
-                conn.request(method, path, body=data, headers=headers)
+                conn.request(method, path, body=body, headers=headers)
                 sent = True
                 response = conn.getresponse()
                 answered = True
@@ -531,6 +588,15 @@ class SyncClient:
     # -- the old way: one urllib connection per request ------------------------
     def _request_urllib(self, method: str, path: str, body=None,
                         headers=None) -> dict:
+        signed_for = None
+        if callable(body):
+            # urllib wants the body before it connects: it is made for the
+            # certificate of the connection before, and the new one must show
+            # the same one before anything is sent (_https_handler).
+            signed_for = self._shown if self._scheme == "https" else "-"
+            if signed_for is None:
+                raise SyncError("The server's certificate is not known yet.")
+            body = body(signed_for)
         request = urllib.request.Request(
             f"{self.url}{path}", method=method,
             data=json.dumps(body).encode("utf-8") if body is not None else None)
@@ -541,7 +607,7 @@ class SyncClient:
 
         try:
             opener = urllib.request.build_opener(
-                _NoRedirect, urllib.request.HTTPSHandler(context=self.context))
+                _NoRedirect, self._https_handler(signed_for))
             with opener.open(request, timeout=self.timeout) as response:
                 return json.loads(read_reply(
                     response, reply_limit(method, path)).decode("utf-8"))
@@ -560,6 +626,25 @@ class SyncClient:
                 f"and that this PC is on the server's network or VPN.") from e
         except (ValueError, OSError, http.client.HTTPException) as e:
             raise SyncError(f"Unexpected reply from the server: {e}") from e
+
+    def _https_handler(self, signed_for):
+        """urllib's HTTPS, which notes the certificate of each connection.
+        ``signed_for``: the one a signed request names. A connection that
+        shows another one is closed with nothing sent."""
+        client = self
+
+        class Connection(http.client.HTTPSConnection):
+            def connect(self):
+                super().connect()
+                client._shown = certificate_of(self.sock)
+                if signed_for not in (None, client._shown):
+                    raise SignAgain("The server shows another certificate on "
+                                    "every connection, so nothing was sent.")
+
+        class Handler(urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                return self.do_open(Connection, request, context=client.context)
+        return Handler(context=self.context)
 
     @staticmethod
     def _http_error(e) -> SyncError:

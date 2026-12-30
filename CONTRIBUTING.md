@@ -64,7 +64,7 @@ contribution is published under the same licence.
 ## Versions across the apps
 
 The SecretSpace apps (Windows, Linux, Android, iPhone) and the servers
-(Windows, Linux) share **one version number** (5.x). Apps and a server with the
+(Windows, Linux) share **one version number** (6.x). Apps and a server with the
 same major and minor version (x.y) always work together; the Compatibility
 section of each README says which other combinations do. The browser extension has its
 own version and talks only to the desktop app. A change to a shared format or to
@@ -89,7 +89,7 @@ py builder\build.py              # build the installer (checks what is missing f
 - Most modules are shared with SecretSpace-Client-Linux. A fix to shared logic
   (vault, sync, importers, cryptography) belongs in both repositories.
 - `sourceFiles/tests/sync_server/` is a copy of the server for the sync tests
-  (`sync_server_old/`: one of 5.1.7, which stays as it is);
+  (`sync_server_old/`: those of 5.1.7 and 5.4.0, which stay as they are);
   refresh it when the server changes.
 - CI (`.github/workflows/tests.yml`) also starts the app and runs
   `tools/smoke_gui.py` on a real desktop.

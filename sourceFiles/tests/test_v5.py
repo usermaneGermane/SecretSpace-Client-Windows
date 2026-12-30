@@ -234,7 +234,7 @@ def test_joining_a_server_publishes_missing_keys(server, device, alice):
     assert server_record(server, "alice")[0]["mldsa_public"]
 
 
-def test_a_server_older_than_5_0_is_refused(server, alice, monkeypatch):
+def test_a_server_that_is_not_pq_only_is_refused(server, alice, monkeypatch):
     real = account_sync.AccountServer.health
 
     def health(self):
@@ -242,16 +242,16 @@ def test_a_server_older_than_5_0_is_refused(server, alice, monkeypatch):
         found["features"] = [f for f in found["features"] if f != "pq-only"]
         return found
     monkeypatch.setattr(account_sync.AccountServer, "health", health)
-    with pytest.raises(SyncError, match="5.0.0 or newer"):
+    with pytest.raises(SyncError, match="6.0.0 or newer"):
         sync_all(alice)
 
 
-def test_the_server_says_pq_only_and_5_0(server):
+def test_the_server_says_pq_only_and_6_0(server):
     health = account_sync.AccountServer(server.url).health()
     assert "pq-only" in health["features"]
     # (The version comes from version.py beside the server, which the test
-    # copy has not: the server repositories' own tests check "5.0.0".)
-    assert health["min_client"]["windows"] == "5.0.0"
+    # copy has not: the server repositories' own tests check it.)
+    assert health["min_client"]["windows"] == "6.0.0"
 
 
 # ===========================================================================

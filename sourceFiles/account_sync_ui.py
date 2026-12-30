@@ -20,13 +20,14 @@ import accounts
 import sync_client
 from sync_ui import _in_background, _still_open, _finish, conflict_dialog
 from theme import T, SP, F, MUTED, GREEN, DANGER
-from widgets import ghost_button, accent_button, field, note, dialog_shell
+from widgets import (MessageLabel, ghost_button, accent_button, field, note,
+                     dialog_shell)
 
 
 # ==========================================================================
 # The Sync button
 # ==========================================================================
-def run_sync(app, offline_hint=""):
+def run_sync(app, offline_hint="", register_again=False):
     """
     One press of Sync: log in once, make the list of vaults the same here
     and on the server (account_sync.reconcile_vaults), then sync each vault
@@ -35,6 +36,7 @@ def run_sync(app, offline_hint=""):
     ``offline_hint``: started by itself at unlock, not by the user. It is
     shown instead of the error when the server cannot be reached, and a
     conflict is left for a press of Sync: nobody asked for a question.
+    ``register_again``: the user said so (ask_register_again).
 
     A vault that fails does not stop the others (SEC-64): it is left alone
     for the rest of this sync, and named with the reason at the end.
@@ -53,7 +55,7 @@ def run_sync(app, offline_hint=""):
                "offline_hint": offline_hint}
 
     def work():
-        server = account_sync.logged_in(account)
+        server = account_sync.logged_in(account, register_again=register_again)
         try:
             changes = account_sync.reconcile_vaults(account, server,
                                                     keep_going=True)
@@ -127,7 +129,31 @@ def _failed(app, attempt, error):
     if attempt.get("offline_hint") and isinstance(
             error, sync_client.ServerUnreachable):
         return _finish(app, attempt["offline_hint"], "warn")
+    if isinstance(error, account_sync.LoginForgotten) \
+            and not attempt.get("offline_hint"):
+        _finish(app, "Not synced: the server does not know this account's "
+                     "login any more", "warn")
+        if ask_register_again(app) and app.account is not None:
+            run_sync(app, register_again=True)
+        return
     _finish(app, str(error), "error")
+
+
+def ask_register_again(app) -> bool:
+    """account_sync.LoginForgotten, put to the user: only they can find out
+    whether a backup from before 6.0 was put back. True to hand the login in
+    once more."""
+    session = getattr(app, "_session", 0)
+    return app._confirm(
+        "The server has forgotten this login",
+        "This account has logged in to this server with SecretSpace 6.0 "
+        "before. The server now says that it does not know that login.\n\n"
+        "This is right only if the server's admin put back a backup from "
+        "before the update to 6.0. Ask them first. If they did, choose "
+        "“Register again”.\n\n"
+        "If nobody put back a backup, choose “Cancel”: this may not be the "
+        "real server. Your vaults stay on this PC either way.",
+        ok_text="Register again", enter_confirms=False) and getattr(app, "_session", 0) == session
 
 
 def _next_vault(app, run, attempt):
@@ -387,7 +413,8 @@ def server_dialog(app, on_done=None):
          "it.") if editing else
         "The server keeps this account's vault encrypted — it never gets your "
         "master password, your Secret Key or anything it could open your "
-        "vault with. It needs SecretSpace Server 2.1 or newer.")
+        "vault with. It needs SecretSpace Server "
+        f"{account_sync.MIN_SERVER} or newer.")
     wrap = shell.body
 
     url_entry = field(wrap, "Server address", placeholder="http://192.168.1.50:8787")
@@ -417,11 +444,11 @@ def server_dialog(app, on_done=None):
          "The token is the one the server's setup shows (the same one 2.x "
          "vaults use). It lets you make an account there; it does not open "
          "anyone's vault.", shell.text_width, size=T.caption, pady=(SP.m, 0))
-    status = ctk.CTkLabel(wrap, text="", font=F(T.small), text_color=MUTED,
+    status = MessageLabel(wrap, text="", font=F(T.small), text_color=MUTED,
                           wraplength=shell.text_width, justify="left", anchor="w")
     status.pack(anchor="w", fill="x", pady=(SP.m, 0))
 
-    def connect():
+    def connect(register_again=False):
         url = url_entry.get().strip()
         if not url.startswith(("http://", "https://")):
             return status.configure(text="Enter the server address, starting "
@@ -429,13 +456,14 @@ def server_dialog(app, on_done=None):
                                     text_color=DANGER)
         token, ca_file = token_entry.get().strip(), ca_entry.get().strip()
         if editing and url.rstrip("/") == account.server["url"] and \
-                ca_file == account.server.get("ca_file", "") and not token:
+                ca_file == account.server.get("ca_file", "") and \
+                not token and not register_again:
             top.destroy()
             return app.toast("Nothing changed")
         if ca_file and not os.path.isfile(ca_file):
             return status.configure(text=f"There is no file {ca_file}.",
                                     text_color=DANGER)
-        if not plain_http_ok(app, url):
+        if not register_again and not plain_http_ok(app, url):
             return
         status.configure(text="Contacting the server…", text_color=MUTED)
 
@@ -449,9 +477,16 @@ def server_dialog(app, on_done=None):
                       "Connected to the server — syncing…")
             run_sync(app)
 
-        _in_background(app, lambda: account_sync.connect(account, url, ca_file, token),
-                       done, on_error=lambda e: status.configure(
-                           text=str(e), text_color=DANGER))
+        def failed(e):
+            if isinstance(e, account_sync.LoginForgotten):
+                status.configure(text="")
+                if ask_register_again(app):
+                    connect(register_again=True)
+                return
+            status.configure(text=str(e), text_color=DANGER)
+
+        _in_background(app, lambda: account_sync.connect(
+            account, url, ca_file, token, register_again), done, on_error=failed)
 
     ghost_button(shell.buttons, "Cancel", top.destroy, width=110).pack(side="left")
     accent_button(shell.buttons, "Save & sync" if editing else "Connect & sync",
@@ -491,11 +526,11 @@ def sign_in_dialog(app):
                       placeholder="A4-XXXXX-XXXXX-…")
     note(wrap, "Already have this account on this PC? Leave the Secret Key "
          "empty; this PC keeps it.", shell.text_width, size=T.caption, pady=(SP.s, 0))
-    status = ctk.CTkLabel(wrap, text="", font=F(T.small), text_color=DANGER,
+    status = MessageLabel(wrap, text="", font=F(T.small), text_color=DANGER,
                           wraplength=shell.text_width, justify="left", anchor="w")
     status.pack(anchor="w", fill="x", pady=(SP.m, 0))
 
-    def sign_in(convert=False):
+    def sign_in(convert=False, register_again=False):
         url = url_entry.get().strip()
         username = user_entry.get().strip()
         password = pw_entry.get()
@@ -506,14 +541,14 @@ def sign_in_dialog(app):
         if not (username and password):
             return status.configure(text="Enter your username and master password.",
                                     text_color=DANGER)
-        if not plain_http_ok(app, url):
+        if not register_again and not plain_http_ok(app, url):
             return
         status.configure(text="Signing in — this takes a moment…", text_color=MUTED)
 
         def work():
             return account_sync.sign_in(url, ca_entry.get().strip(), username,
                                         password, key_entry.get().strip() or None,
-                                        convert)
+                                        convert, register_again)
 
         def done(payload):
             account, data = payload
@@ -531,7 +566,12 @@ def sign_in_dialog(app):
                 import conversion_ui    # late: it imports this module's users
                 status.configure(text="")
                 if conversion_ui.ask_conversion(app, username, on_server=True):
-                    sign_in(convert=True)
+                    sign_in(convert=True, register_again=register_again)
+                return
+            if isinstance(e, account_sync.LoginForgotten):
+                status.configure(text="")
+                if ask_register_again(app):
+                    sign_in(convert, register_again=True)
                 return
             if isinstance(e, accounts.SecretKeyNeeded):
                 text = ("Enter the Secret Key from your Emergency Kit — this PC "

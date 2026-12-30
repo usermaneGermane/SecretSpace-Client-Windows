@@ -706,7 +706,7 @@ def test_sign_up_and_recovery_send_the_signature(request, which, device, lying):
 
     def fn(honest, method, path, body):
         if method == "POST":
-            bodies[path] = body
+            bodies[path] = body("-") if callable(body) else body
         return honest()
     lying(fn)
     new = new_account("anna")

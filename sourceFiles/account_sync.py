@@ -9,6 +9,12 @@ read: it gets the Login Key (derived from master password + Secret Key, and
 useless for opening anything), the recovery proof (which it keeps as a hash)
 and blobs it cannot decrypt.
 
+From 6.0 the Login Key alone opens no session: a login also carries a
+signature over a one-time number and over the server this device is really
+connected to, so what one server gets is worth nothing at another
+(DESIGN-SEC-6.0.md; :meth:`AccountServer._signed`). A new password and a
+recovery carry one by the account's signing key.
+
 What lives here:
 
 - :class:`AccountServer`, the HTTP calls, on sync_client's transport;
@@ -33,6 +39,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import urllib.parse
 
 import account_crypto
@@ -43,7 +50,7 @@ import vault
 import version
 from account_crypto import CryptoError
 from sync import merge_vaults, resolve, merged_vault
-from sync_client import (Conflict409, ServerUnreachable, SyncClient,
+from sync_client import (Conflict409, ServerUnreachable, SignAgain, SyncClient,
                          SyncError)
 
 #: The server API this module speaks. A server lists the ones it has in
@@ -70,7 +77,7 @@ FEATURE_SIGNED_KEYS = "signed-keys"
 #: This version syncs with nothing older than MIN_SERVER, the first release
 #: that has it (the README's Compatibility table says the same; a test checks).
 FEATURE_FORMAT_2 = "format-2"
-MIN_SERVER = "5.0.0"
+MIN_SERVER = "6.0.0"
 
 #: The server's admin page (DESIGN-ADMIN-WEB.md, 5.1): served by the server
 #: itself on its own HTTPS port. The app only links to it (Settings -> Sync);
@@ -96,6 +103,13 @@ FEATURE_PQ2 = "pq2"
 #: writes nothing else, so it needs that server (MIN_SERVER).
 FEATURE_PQ_ONLY = "pq-only"
 
+#: ... and of SecretSpace Server 6.0, where a login is signed for the server
+#: it is made to. This version logs in no other way.
+FEATURE_LOGIN_SIG = "login-sig"
+
+#: A one-time number as a server gives it out (base64).
+_NONCE = re.compile(r"[A-Za-z0-9+/]{16,200}={0,2}")
+
 #: What sharing with an account that has no post-quantum keys says.
 NO_PQ_KEYS = ("“{name}” has no post-quantum keys yet, and SecretSpace 5.0 "
               "shares vaults only post-quantum. Ask {name} to update "
@@ -109,6 +123,22 @@ class NeedsNewerApp(SyncError):
 
 class LoginFailed(SyncError):
     """The server did not take this username + password + Secret Key."""
+
+
+class LoginForgotten(SyncError):
+    """
+    The server says it has never seen this account's login signature,
+    though this device knows it has. It is not handed in again unasked: that
+    is what a server would say to get back to the login of 5.x. The honest
+    cause is a backup from before 6.0 that was put back; then the user says
+    so (``register_again``).
+    """
+
+    def __init__(self):
+        super().__init__(
+            "This server does not know this account's login any more, though "
+            "it knew it before. Nothing was changed. Press Sync in the app: "
+            "it says what that can mean and what you can do.")
 
 
 class KeyNotTrusted(SyncError):
@@ -164,7 +194,8 @@ class AccountServer(SyncClient):
 
     #: Calls that are not made with the session (or that end it): a 401 on
     #: them is an answer, not an expired login.
-    _NO_RELOGIN = ("/v2/login", "/v2/logout", "/v2/prelogin/", "/v2/recovery")
+    _NO_RELOGIN = ("/v2/login", "/v2/logout", "/v2/prelogin/", "/v2/recovery",
+                   "/v2/challenge")
 
     def _request(self, method: str, path: str, body=None, headers=None) -> dict:
         if method != "GET" and path.startswith("/v2/vaults/"):
@@ -202,6 +233,8 @@ class AccountServer(SyncClient):
             message = ""
         if e.code == 401:
             return LoginFailed(message or "The server did not accept the login.")
+        if e.code == 412:
+            return SignAgain(message or "The login took too long. Try again.")
         if e.code in (409, 428):
             return Conflict409(message or "The vault changed on the server.")
         return SyncError(message or f"Server error {e.code}.")
@@ -224,7 +257,8 @@ class AccountServer(SyncClient):
                             "again. Nothing was changed.")
         if API_VERSION not in (health.get("api") or [1]) or \
                 FEATURE_FORMAT_2 not in self._features or \
-                FEATURE_PQ_ONLY not in self._features:
+                FEATURE_PQ_ONLY not in self._features or \
+                FEATURE_LOGIN_SIG not in self._features:
             raise SyncError("This server is too old for this SecretSpace: it "
                             f"needs SecretSpace Server {MIN_SERVER} or newer. Update "
                             "the server, then sync again. Nothing was "
@@ -283,8 +317,17 @@ class AccountServer(SyncClient):
         return self._request("GET", "/v2/recovery/" + urllib.parse.quote(
             username, safe=""))
 
-    def recover(self, body: dict) -> dict:
-        return self._request("POST", "/v2/recovery", body=body)
+    def recover(self, username: str, keyset: dict, login_seed: bytes,
+                body: dict) -> dict:
+        """``body`` holds the account under its new password and phrase;
+        ``keyset`` is the open one, whose signing key vouches for it."""
+        public = account_crypto.login_public_of(login_seed)
+        return self._signed(
+            "POST", "/v2/recovery", account_crypto.RECOVER, username,
+            lambda message: account_crypto.sign(keyset, message),
+            account_crypto.recover_extra(public, body["keyset"],
+                                         body["recovery"]),
+            {**body, "username": username, "login_public": public})
 
     def put_recovery_proof(self, proof: bytes) -> None:
         self._request("PUT", "/v2/me/recovery-proof", body={
@@ -368,13 +411,73 @@ class AccountServer(SyncClient):
         finally:
             self.token = session
 
-    def login(self, username: str, login_key: bytes) -> None:
-        reply = self._request("POST", "/v2/login", body={
-            "username": username,
-            "login_key": base64.b64encode(login_key).decode("ascii")})
+    # -- logging in (6.0) ------------------------------------------------------
+    def challenge(self) -> str:
+        """A one-time number for one signature."""
+        nonce = self._request("GET", "/v2/challenge").get("nonce")
+        if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
+            raise SyncError("The server's answer to the login cannot be used. "
+                            "Nothing was changed.")
+        return nonce
+
+    def _signed(self, method: str, path: str, what: str, username: str, sign,
+                extra: str, body: dict) -> dict:
+        """
+        A request with a signature that is good once and for this server
+        only: ``sign`` (message -> base64) signs account_crypto.login_message.
+        The certificate in it is the one of the very connection the request
+        goes over, as this device sees it (SyncClient._request). A number
+        that was refused is replaced once.
+        """
+        origin = sync_client.origin_of(self.url)
+        for attempt in (1, 2):
+            nonce = self.challenge()
+
+            def made(certificate, nonce=nonce):
+                return {**body, "nonce": nonce, "certificate": certificate,
+                        "origin": origin,
+                        "signature": sign(account_crypto.login_message(
+                            what, username, nonce, certificate, origin,
+                            extra))}
+            try:
+                return self._request(method, path, body=made)
+            except SignAgain:
+                if attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
+
+    def login(self, username: str, login_key: bytes, login_seed: bytes) -> bool:
+        """
+        Open a session. True when the server says it does not have this
+        login's public key ("enrol": an account from before 6.0): the session
+        can then only hand it in (:func:`_enrol`).
+        """
+        reply = self._signed(
+            "POST", "/v2/login", account_crypto.LOGIN, username,
+            lambda message: account_crypto.sign_login(login_seed, message), "-",
+            {"username": username, "login_key": account_crypto._b64(login_key)})
         self.token = reply["session"]
         self._members = {}
         self._listed = {}
+        return bool(reply.get("enrol"))
+
+    def _put_login(self, path: str, username: str, keyset: dict,
+                   login_seed: bytes, body: dict) -> None:
+        """A request that says how the account logs in from now on, with the
+        account's signing key (in ``keyset``) vouching for it."""
+        public = account_crypto.login_public_of(login_seed)
+        self._signed("PUT", path, account_crypto.LOGIN_KEY, username,
+                     lambda message: account_crypto.sign(keyset, message),
+                     public, {**body, "login_public": public})
+
+    def put_login_key(self, username: str, keyset: dict,
+                      login_seed: bytes) -> None:
+        """The login's public key, for an account that has none there. Set
+        once (409 for another one). The account's signing key comes along:
+        an account that never synced since 3.0 has none there either."""
+        self._put_login("/v2/me/login-key", username, keyset, login_seed, {
+            "signing_key": account_crypto._b64(
+                account_crypto.signing_key_of(keyset))})
 
     def logout(self) -> None:
         """End the session and close the connection (5.1.4: one connection
@@ -405,9 +508,11 @@ class AccountServer(SyncClient):
         asked, or something about it was sent since)."""
         return self._listed.get(vault_id)
 
-    def put_keyset(self, login_key: bytes, sealed_keyset: str) -> None:
-        self._request("PUT", "/v2/me/keyset", body={
-            "login_key": base64.b64encode(login_key).decode("ascii"),
+    def put_keyset(self, username: str, keyset: dict, login_key: bytes,
+                   login_seed: bytes, sealed_keyset: str) -> None:
+        """``keyset`` is what ``sealed_keyset`` holds, open."""
+        self._put_login("/v2/me/keyset", username, keyset, login_seed, {
+            "login_key": account_crypto._b64(login_key),
             "keyset": sealed_keyset})
 
     def get_vault(self, vault_id: str) -> dict:
@@ -701,25 +806,28 @@ def server_for(account: accounts.Account) -> AccountServer:
     return AccountServer(found["url"], found.get("ca_file", ""))
 
 
-def logged_in(account: accounts.Account, server: AccountServer = None) -> AccountServer:
-    """A server session for an open account."""
+def logged_in(account: accounts.Account, server: AccountServer = None,
+              register_again: bool = False) -> AccountServer:
+    """A server session for an open account. ``register_again``: the user
+    confirmed what LoginForgotten asks about."""
     server = server or server_for(account)
-    if account.login_key is None:
+    if account.login_key is None or account.login_seed is None:
         raise SyncError("Lock and unlock the account once, then sync.")
     server.check_api()
     account.server_version = server.version
     account.server_features = list(server._features or [])
     account.server_admin_port = server.admin_port
 
-    def log_in():
+    def log_in(register_again=False):
         try:
-            _login(server, account)
+            _login(server, account, register_again)
         except LoginFailed:
             raise LoginFailed(
                 "The server did not accept this account's login. If the master "
                 "password was changed on another device, use “Sign in from a "
                 "server” on the login screen with the new password.") from None
-    log_in()
+        account.note_login_known(server.url)
+    log_in(register_again)
     server.relogin = log_in
     return server
 
@@ -790,21 +898,52 @@ def admin_page_url(server_url: str, port: int = ADMIN_PAGE_PORT):
     return f"https://{where}{ADMIN_PAGE_PATH}"
 
 
-def _login(server: AccountServer, account: accounts.Account) -> None:
+def _enrol(server: AccountServer, username: str, keyset: dict,
+           login_key: bytes, login_seed: bytes) -> None:
     """
-    Log in. An account converted from SecretSpace 3 has a new login key; a
+    An account from before 6.0, just logged in with ``login_key``: hand in
+    the public key of its login, after which the session is a full one.
+    """
+    try:
+        server.put_login_key(username, keyset, login_seed)
+    except Conflict409:
+        # Another device was quicker, with the login of another password: then
+        # this one fails now, as it should. Else the server is in step.
+        if server.login(username, login_key, login_seed):
+            raise
+
+
+def _login(server: AccountServer, account: accounts.Account,
+           register_again: bool = False) -> None:
+    """
+    Log in, and hand in the login's public key where the server has none: an
+    account from before 6.0, at the first login of its first device. A server
+    that had it before is refused (LoginForgotten) unless the user said to
+    ``register_again``.
+
+    An account converted from SecretSpace 3 has a new login key; a
     server that has not heard of the conversion still expects the old one.
     Then log in with that, and hand over the converted keyset and the new
     login key -- from here on the server holds the account in the current
     format. If another device was first, the new key simply works.
     """
+    used = account.login_key
     try:
-        server.login(account.username, account.login_key)
+        enrol = server.login(account.username, used, account.login_seed)
     except LoginFailed:
         if account.old_login_key is None:
             raise
-        server.login(account.username, account.old_login_key)
-        server.put_keyset(account.login_key, account.sealed_files()["keyset"])
+        used = account.old_login_key
+        enrol = server.login(account.username, used, account.login_seed)
+    if enrol:
+        if account.login_known(server.url) and not register_again:
+            server.logout()
+            raise LoginForgotten()
+        _enrol(server, account.username, account.keyset, used,
+               account.login_seed)
+    if used is not account.login_key:
+        server.put_keyset(account.username, account.keyset, account.login_key,
+                          account.login_seed, account.sealed_files()["keyset"])
     if account.server_conversion_pending:
         account.server_converted()
 
@@ -813,20 +952,21 @@ def _login(server: AccountServer, account: accounts.Account) -> None:
 # An account made here goes onto a server
 # ---------------------------------------------------------------------------
 def connect(account: accounts.Account, url: str, ca_file: str,
-            server_token: str) -> str:
+            server_token: str, register_again: bool = False) -> str:
     """
     Put ``account`` on the server at ``url`` and remember it.
 
     If the server already has this account (set up from another device)
     the login simply works. Otherwise the account is created there with the
     server's token as the sign-up code. Returns "created" or "joined".
-    Nothing is remembered unless it worked.
+    Nothing is remembered unless it worked. ``register_again``: as for
+    :func:`logged_in`.
     """
     server = AccountServer(url, ca_file)
     server.check_api()
     outcome = "joined"
     try:
-        _login(server, account)
+        _login(server, account, register_again)
     except LoginFailed:
         if not server_token:
             raise LoginFailed("The server has no such account yet. Enter the "
@@ -836,6 +976,8 @@ def connect(account: accounts.Account, url: str, ca_file: str,
             server.sign_up(server_token, {
                 "username": account.username,
                 "login_key": base64.b64encode(account.login_key).decode("ascii"),
+                "login_public": account_crypto.login_public_of(
+                    account.login_seed),
                 "keyset": files["keyset"], "recovery": files["recovery"],
                 **({"recovery_sig": files["recovery_sig"]}
                    if files["recovery_sig"] else {}),
@@ -854,7 +996,10 @@ def connect(account: accounts.Account, url: str, ca_file: str,
                 "someone else's. Nothing was changed.") from None
         except LoginFailed:
             raise LoginFailed("The server did not accept that token.") from None
-        server.login(account.username, account.login_key)
+        if server.login(account.username, account.login_key,
+                        account.login_seed):
+            server.logout()
+            raise LoginForgotten()      # it got it a moment ago
         outcome = "created"
     if server.me()["personal_vault"] != account.vault_id.hex():
         raise SyncError(f"The server's account “{account.username}” has a "
@@ -866,6 +1011,7 @@ def connect(account: accounts.Account, url: str, ca_file: str,
     server.logout()
     account.set_server(url, ca_file)
     account.set_pq_published(published)     # (after: a new server forgets it)
+    account.note_login_known(url)
     return outcome
 
 
@@ -1142,7 +1288,7 @@ def ends_sync(error) -> bool:
     vault, and the others are still synced (SEC-64).
     """
     return not isinstance(error, SyncError) \
-        or isinstance(error, (ServerUnreachable, LoginFailed))
+        or isinstance(error, (ServerUnreachable, LoginFailed, LoginForgotten))
 
 
 def not_synced(name: str, why: str) -> str:
@@ -2058,7 +2204,8 @@ def convert_vaults(account: accounts.Account, server: AccountServer,
 # Signing in from a server
 # ---------------------------------------------------------------------------
 def sign_in(url: str, ca_file: str, username: str, password: str,
-            secret_key_text: str = None, convert: bool = False):
+            secret_key_text: str = None, convert: bool = False,
+            register_again: bool = False, login_known: bool = False):
     """
     Bring an account from the server onto this device -- a new device, or
     this one after the master password was changed on another.
@@ -2075,6 +2222,10 @@ def sign_in(url: str, ca_file: str, username: str, password: str,
     (account, vault data or None when the server has no vault yet). A
     device that already had the account keeps its own vault files; the
     caller syncs to merge them.
+
+    An account from before 6.0 hands in its login's public key here, unless
+    this device (or the caller: ``login_known``) knows that the server has
+    it: LoginForgotten, until the user says ``register_again``.
     """
     server = AccountServer(url, ca_file)
     server.check_api()
@@ -2092,23 +2243,23 @@ def sign_in(url: str, ca_file: str, username: str, password: str,
     try:
         salt = base64.b64decode(kdf["salt"])
         cost = (int(kdf["passes"]), int(kdf["memory_kib"]), int(kdf["lanes"]))
-        auk, login = account_crypto.derive_account_keys(
+        auk, login, seed = account_crypto.derive_account_keys(
             password, secret, username, salt, *cost)
     except (KeyError, TypeError, ValueError) as e:
         if isinstance(e, CryptoError):
             raise
         raise SyncError("The server sent sign-in details this version cannot "
                         "use.") from e
-    old_auk = None
+    old_auk, used = None, login
     try:
-        server.login(username, login)
+        enrol = server.login(username, used, seed)
     except LoginFailed:
         # The same password and Secret Key give another login key in the
         # format of SecretSpace 3: an account no device has converted yet.
-        old_auk, old_login = account_crypto.derive_account_keys(
+        old_auk, used, _ = account_crypto.derive_account_keys(
             password, secret, username, salt, *cost, account_crypto.OLD)
         try:
-            server.login(username, old_login)
+            enrol = server.login(username, used, seed)
         except LoginFailed:
             raise LoginFailed("Wrong username, master password or Secret "
                               "Key.") from None
@@ -2121,19 +2272,29 @@ def sign_in(url: str, ca_file: str, username: str, password: str,
     except CryptoError:
         raise SyncError("The server's copy of the account does not open with "
                         "these details. Nothing was changed.") from None
+    sealed = me["keyset"]
+    if enrol:
+        if not register_again and (login_known or accounts.login_known_here(
+                username, keyset, server.url)):
+            server.logout()
+            raise LoginForgotten()
+        _enrol(server, username, keyset, used, seed)
     if old_auk is not None:
         # Converted here and now: the same keys, sealed in the current
         # format with the same salt, and the server told at once.
         sealed = account_crypto.seal_keyset(auk, keyset, salt,
                                             account_crypto.KDF_ARGON2ID, *cost)
-        server.put_keyset(login, sealed)
-        me = dict(me)
-        me["keyset"] = sealed
+        server.put_keyset(username, keyset, login, seed, sealed)
+    if enrol:
+        me = server.me()            # the whole of it: it was cut until now
+    # The keyset that opened, or the one made from it; never one unseen.
+    me = dict(me, keyset=sealed)
 
     had_it = accounts.account_exists(username)
     account = accounts.adopt_from_server(
         username, me, keyset, secret, login, password,
-        {"url": url.rstrip("/"), "ca_file": ca_file or ""})
+        {"url": url.rstrip("/"), "ca_file": ca_file or ""}, seed)
+    account.note_login_known(server.url)
     data = None
     if not had_it or not account.has_vault_file:
         stored = server.get_vault(me["personal_vault"])
@@ -2173,7 +2334,8 @@ def change_password(account: accounts.Account, new_password: str) -> None:
     server = logged_in(account)
     try:
         account.change_password(
-            new_password, before_write=lambda sealed, login:
-            server.put_keyset(login, sealed))
+            new_password, before_write=lambda sealed, login, seed:
+            server.put_keyset(account.username, account.keyset, login, seed,
+                              sealed))
     finally:
         server.logout()
