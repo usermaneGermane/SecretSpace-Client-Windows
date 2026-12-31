@@ -2,6 +2,18 @@
 
 Every released version of SecretSpace-Client-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases). From 5.3.6 on, a release's text is its file in [`release-notes/`](release-notes/). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## [6.0.1](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v6.0.1) - 2026-12-31
+
+### New in 6.0.1: syncs by itself
+
+- **A sync after every change.** Three seconds after you add, edit, archive, restore, delete, move or import something, SecretSpace syncs by itself. It does so quietly: only the *Synced* time moves on. *Settings → Sync and server → Sync after every change*, on until you turn it off, on this PC only.
+- **It never asks in the middle of your work.** When the same entry was changed on two devices, the question waits until you press **Sync**. When the server cannot be reached, the status says *Not synced yet, will try again*, and SecretSpace tries again every five minutes and after the next unlock.
+- **No edit is lost to a sync.** Something you saved while a sync was running could be overwritten by what the sync brought. That is fixed for every sync, also the one behind the button.
+- **Log out of this device** takes the place of *Delete this account* for an account on a server (*Settings → Backup and export*). It syncs first. If something is only on this PC, it says what would be lost before anything is removed. The account stays on your server and on your other devices.
+- **Changed your master password on another device?** After a wrong master password the login screen offers **Changed it on another device?**: enter the new one, and SecretSpace gets it from your server. You no longer have to remove the account and sign in again.
+
+*Works with:* Server 6.0.0 and newer, and every 6.x app (Windows, Linux, Android, iPhone). The server stays on 6.0.0 and the browser extension on 5.4.0. No change to the vault format or its encryption. Restart your AI tools after the update, as they still run the old connection.
+
 ## [6.0.0](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v6.0.0) - 2026-12-30
 
 ### New in 6.0.0: a login for one server only
