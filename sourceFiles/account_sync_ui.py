@@ -683,23 +683,28 @@ def new_password_dialog(app, username):
         "connection to the server once.")
     wrap = shell.body
     new_entry = field(wrap, "New master password", show="•")
-    old_entry = key_entry = None
+    old_entry = None
+    state = {"busy": False, "key": None}
+
+    def ask_key(label, why):
+        """The field for a Secret Key from the Emergency Kit."""
+        state["key"] = field(wrap, label, placeholder="A4-XXXXX-XXXXX-…")
+        state["key"].bind("<Return>", lambda e: go())
+        note(wrap, why, shell.text_width, size=T.caption, pady=(SP.s, 0))
+
     if needs == accounts.OLD_PASSWORD:
         old_entry = field(wrap, "Old master password", show="•")
     if needs != accounts.NOTHING:
-        key_entry = field(
-            wrap, "Or your Secret Key (from the Emergency Kit)"
+        ask_key(
+            "Or your Secret Key (from the Emergency Kit)"
             if old_entry else "Secret Key (from the Emergency Kit)",
-            placeholder="A4-XXXXX-XXXXX-…")
-        note(wrap, "The Secret Key stored on this PC opens with your old "
-             "master password. If you do not know that any more, enter the "
-             "Secret Key instead." if old_entry else
-             "This PC cannot read the Secret Key it stored.",
-             shell.text_width, size=T.caption, pady=(SP.s, 0))
+            "The Secret Key stored on this PC opens with your old "
+            "master password. If you do not know that any more, enter the "
+            "Secret Key instead." if old_entry else
+            "This PC cannot read the Secret Key it stored.")
     status = MessageLabel(wrap, text="", font=F(T.small), text_color=DANGER,
                           wraplength=shell.text_width, justify="left", anchor="w")
     status.pack(anchor="w", fill="x", pady=(SP.m, 0))
-    state = {"busy": False}
 
     def tell(text, color=DANGER):
         if top.winfo_exists():
@@ -710,7 +715,7 @@ def new_password_dialog(app, username):
             return
         new = new_entry.get()
         old = old_entry.get() if old_entry else ""
-        key = key_entry.get().strip() if key_entry else ""
+        key = state["key"].get().strip() if state["key"] else ""
         if not new:
             return tell("Enter the new master password.")
         if needs != accounts.NOTHING and not (old or key):
@@ -778,9 +783,20 @@ def new_password_dialog(app, username):
                         "This PC cannot read the Secret Key it stored. Enter "
                         "it from your Emergency Kit.")
             elif isinstance(e, account_sync.LoginFailed):
-                text = ("Your server does not accept this new master password"
-                        + (" with this Secret Key." if key else ".")
-                        if "Wrong username" in str(e) else str(e))
+                text = str(e)
+                if "Wrong username" in text:
+                    text = "Your server does not accept this new master " \
+                        "password" + (" with this Secret Key." if key else ".")
+                    if state["key"] is None:
+                        # A recovery on a device that could not read the old
+                        # Secret Key made a new one.
+                        status.pack_forget()
+                        ask_key("Secret Key (from the Emergency Kit)",
+                                "Only if the account was recovered with its "
+                                "12 words: it may have a new Secret Key since "
+                                "then.")
+                        status.pack(anchor="w", fill="x", pady=(SP.m, 0))
+                        app._fit_modal(top)
             elif isinstance(e, sync_client.ServerUnreachable):
                 text = ("Your server cannot be reached. Check that this PC is "
                         "on the server's network or VPN, then try again.")
@@ -794,7 +810,7 @@ def new_password_dialog(app, username):
 
     ghost_button(shell.buttons, "Cancel", top.destroy, width=110).pack(side="left")
     accent_button(shell.buttons, "Unlock", go, width=140).pack(side="right")
-    for box in (new_entry, old_entry, key_entry):
+    for box in (new_entry, old_entry):
         if box is not None:
             box.bind("<Return>", lambda e: go())
     top.bind("<Escape>", lambda e: top.destroy())

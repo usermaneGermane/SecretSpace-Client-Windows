@@ -170,8 +170,8 @@ one or more vaults.
   is still there. You get a **new phrase** (the old one stops working) and,
   when this PC could not keep the old Secret Key (a new PC), a new Emergency
   Kit. On a PC that does not have the account, the account comes from its
-  server. An account on a server is changed there first; other devices then
-  sign in again with the new password. *Settings → Security → Recovery phrase → New
+  server. An account on a server is changed there first; on your other devices
+  enter the new password and choose **Changed it on another device?** *Settings → Security → Recovery phrase → New
   phrase…* replaces a phrase that was lost or seen.
 - **Importing a 2.x vault.** *Import* lists the 2.x vaults on this PC (or
   takes a `.vault.enc` file) and copies every entry with its history and
@@ -1489,7 +1489,8 @@ server* with your Secret Key.
 **The master password was changed on another device** *(6.0.1)*. This PC still
 knows the old one. Enter the new one, and after the refusal choose **Changed
 it on another device?**: SecretSpace gets the change from your server. What
-you had not synced yet is still there and goes up afterwards.
+you had not synced yet is still there and goes up afterwards. If the account
+was recovered with its 12 words and got a new Secret Key, it asks for that too.
 
 Sync merges per entry. A change made on only one device is taken
 silently — there is nothing to decide. Only when the **same entry changed on

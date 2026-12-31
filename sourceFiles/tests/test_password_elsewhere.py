@@ -179,6 +179,40 @@ def test_a_secret_key_this_windows_user_cannot_read(locked, monkeypatch):
     assert locked.account is not None
 
 
+@pytest.mark.parametrize("asks", [accounts.NOTHING, accounts.OLD_PASSWORD])
+def test_after_a_recovery_with_a_new_secret_key(window, monkeypatch, asks):  # noqa: F811,E501
+    """The other device could not read the Secret Key and made a new one. The
+    one stored here is of no use then: the new one can be entered."""
+    import recovery
+    monkeypatch.setattr(accounts, "secret_needs", lambda name: asks)
+    monkeypatch.setattr(accounts, "stored_secret",
+                        lambda name, password: window.account_secret)
+    window.account_secret = window.account._secret
+    add(window, "Only here")
+    window.device("b")
+    phrase = recovery.NewPhrase(window.other)
+    phrase.save()
+    opened = recovery.open_with_phrase("alice", phrase.recovery_phrase)
+    with monkeypatch.context() as other:
+        other.setattr(secret_store, "unprotect", lambda *a: (
+            _ for _ in ()).throw(secret_store.Unavailable("no")))
+        pending = recovery.prepare(opened, NEW)
+    pending.save()
+    window.device("a")
+    assert pending.new_secret
+    window.lock_vault()
+    try_password(window, NEW)
+    top, fields = dialog(window, NEW, PW)
+    press(top, "Unlock")
+    assert "does not accept this new master password." in refused(window, top)
+    assert "Secret Key" in text_of(top)
+    fields = [w for w in everything(top) if isinstance(w, gui.ctk.CTkEntry)]
+    fields[-1].insert(0, pending.secret_key_text)
+    press(top, "Unlock")
+    assert window.account is not None and "Only here" in names(window.vault)
+    assert account_sync.unsynced(window.account) == []
+
+
 # --- it does not ------------------------------------------------------------------------
 def refused(window, top):                                       # noqa: F811
     assert window.account is None and top.winfo_exists()
