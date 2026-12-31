@@ -1469,7 +1469,9 @@ account. *Settings → Sync and server* has two switches, both for this PC only:
 *Sync after every change* (on until you turn it off) and *Sync when I unlock*
 (off until you turn it on), which also brings what your other devices changed.
 A sync that starts by itself says nothing and asks nothing: a question about a
-conflict waits until you press **Sync**.
+conflict waits until you press **Sync**. When the server refuses the login,
+SecretSpace says so once and does not try again by itself until the next unlock
+or until you press **Sync**.
 
 **Offline.** The account and its vaults are files on this PC. You can open
 them, read and copy passwords and make changes with no network at all; the

@@ -603,6 +603,29 @@ def test_sync_waits_for_the_app(server, device, alice):      # noqa: F811
         assert "in use" in run("sync", code=1).trouble
 
 
+def test_a_sync_the_app_left_behind_undoes_no_command(server, device, alice):  # noqa: F811
+    """The app was locked while its sync still ran, so the command may write;
+    what that sync would write afterwards is left out (6.0.1)."""
+    import account_sync
+    run("sync")
+    device("b")
+    account_sync.sign_in(server.url, "", "alice", PW, alice.kit)
+    run("add", "From b", "-g")
+    run("sync")
+    device("a")
+    app = accounts.unlock("alice", PW)
+    late = account_sync.AccountSync(app)
+    late.prepare(None)
+    app.close()                                 # the lock
+    run("add", "Mail", "-g")
+    with pytest.raises(accounts.AccountClosed):
+        late.commit(None)
+    late.close()
+    assert set(live(alice)) == {"Mail"}
+    run("sync")
+    assert set(live(alice)) == {"Mail", "From b"}
+
+
 def test_a_server_that_is_down(server, device, alice):       # noqa: F811
     server.shutdown()
     server.server_close()

@@ -2560,7 +2560,9 @@ def sign_in_again(username: str, password: str, old_password: str = "",
         try:
             secret = accounts.stored_secret(
                 username, old_password if needs == accounts.OLD_PASSWORD else "")
-        except accounts.SecretKeyNeeded:
+        except accounts.SecretKeyNeeded as e:
+            if getattr(e, "reason", ""):
+                raise           # Linux: the login keyring cannot be read now
             raise OldPasswordWrong(
                 "The old master password is not right.") from None
         secret_key_text = account_crypto.format_secret_key(secret)

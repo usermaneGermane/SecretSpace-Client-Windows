@@ -771,6 +771,12 @@ def new_password_dialog(app, username):
             if isinstance(e, account_sync.OldPasswordWrong):
                 lockout.record_failure(username)
                 text = "The old master password is not right."
+            elif isinstance(e, accounts.SecretKeyNeeded):
+                reason = getattr(e, "reason", "")
+                text = (f"{reason} Unlock it and try again, or enter the "
+                        "Secret Key from your Emergency Kit." if reason else
+                        "This PC cannot read the Secret Key it stored. Enter "
+                        "it from your Emergency Kit.")
             elif isinstance(e, account_sync.LoginFailed):
                 text = ("Your server does not accept this new master password"
                         + (" with this Secret Key." if key else ".")

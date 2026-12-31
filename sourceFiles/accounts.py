@@ -1796,10 +1796,11 @@ def secret_needs(username: str) -> str:
         record = _read_any_info(username).get("secret_key")
     except (ValueError, OSError):
         return KIT
-    if not isinstance(record, dict):
-        return KIT
-    if record.get("scheme") != secret_store.SCHEME_DPAPI:
+    scheme = record.get("scheme") if isinstance(record, dict) else None
+    if scheme == secret_store.SCHEME_PASSWORD:
         return OLD_PASSWORD
+    if scheme != secret_store.SCHEME_DPAPI:
+        return KIT
     try:
         secret_store.unprotect(record, username, "")
         return NOTHING
