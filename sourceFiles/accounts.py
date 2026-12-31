@@ -252,6 +252,12 @@ def account_format(username: str) -> int:
 def _write_raw(username: str, raw: dict) -> None:
     _write_text(_path(username, ACCOUNT_FILE),
                 json.dumps(raw, indent=2, sort_keys=True))
+    _info_writes[username.lower()] = _info_writes.get(username.lower(), 0) + 1
+
+
+#: How often this program wrote each account.json: how an open account knows
+#: that another object (a sync from before a lock) did (Account.fresh_info).
+_info_writes = {}
 
 
 def _write_info(username: str, info: dict, keyset: dict) -> dict:
@@ -480,8 +486,7 @@ def _with_lock(method):
     @functools.wraps(method)
     def locked(self, *args, **kwargs):
         with self.lock:
-            if self.closed:
-                self.reload_info()      # another object may have written it
+            self.fresh_info()
             return method(self, *args, **kwargs)
     return locked
 
@@ -503,6 +508,7 @@ class Account:
         # any more, and what it knows may be older than what is on disk.
         self.closed = False
         self.info = info
+        self._info_seen = None          # (_info_writes when it was read)
         self.keyset = keyset
         self._secret = secret
         # What logs this account in to its server (account_sync). Derived at
@@ -542,6 +548,18 @@ class Account:
     def save_info(self, info: dict) -> None:
         """``info`` into account.json (and as :attr:`info`, once written)."""
         self.info = _write_info(self.username, info, self.keyset)
+        self._info_seen = _info_writes.get(self.username.lower())
+
+    def fresh_info(self) -> dict:
+        """:attr:`info`, read again when something else than this object
+        wrote it, so that is not written away. With :attr:`lock` held."""
+        written = _info_writes.get(self.username.lower())
+        if self.closed or (
+                self._info_seen != written
+                and os.path.exists(_path(self.username, ACCOUNT_FILE))):
+            self.reload_info()
+            self._info_seen = written
+        return self.info
 
     def reload_info(self) -> None:
         """account.json as it is now: another program may have changed it."""

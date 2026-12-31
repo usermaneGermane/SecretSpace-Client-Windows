@@ -321,7 +321,7 @@ def test_a_password_changed_on_one_device_reaches_the_other(server, device, alic
 
     device("b")
     stale = accounts.unlock("alice", PW)                   # b still has the old
-    with pytest.raises(LoginFailed, match="Sign in from a server"):
+    with pytest.raises(LoginFailed, match="Changed it on another device"):
         account_sync.AccountSync(stale).prepare(stale.load_vault())
     # b signs in again with the new password. Where the Secret Key is kept
     # under the password (the scheme forced here, and Linux's own), it was

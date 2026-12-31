@@ -222,7 +222,7 @@ def is_enabled(account) -> bool:
 
 def set_enabled(account, on: bool) -> None:
     with account.lock:
-        info = dict(account.info)
+        info = dict(account.fresh_info())
         info.pop(SETTING, None)
         if on:
             info[SETTING] = True

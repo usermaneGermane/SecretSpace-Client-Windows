@@ -353,6 +353,94 @@ def test_any_other_error_is_said_once_and_not_repeated(auto, monkeypatch):
     assert account_sync.unsynced(auto.account) == []
 
 
+# --- the server refuses the login -----------------------------------------------------
+@pytest.fixture
+def logins(auto, monkeypatch):
+    """The names of the logins sent to the server."""
+    sent, real = [], account_sync.AccountServer.login
+
+    def login(self, username, *args):
+        sent.append(username)
+        return real(self, username, *args)
+    monkeypatch.setattr(account_sync.AccountServer, "login", login)
+    return sent
+
+
+def refuse(auto):                                  # noqa: F811
+    """The password was changed on the other device; returns the key that
+    lets this one in again."""
+    auto.device("b")
+    account_sync.change_password(auto.other, "a new and longer password")
+    auto.device("a")
+    return auto.other.login_key, auto.other.login_seed
+
+
+def test_three_edits_after_a_refused_login_are_one_login(auto, logins,
+                                                         monkeypatch):
+    keys = refuse(auto)
+    logins.clear()
+    for name in ("One", "Two", "Three"):
+        add(auto, name)
+        if auto.timers.jobs:
+            auto.timers.fire()
+    assert logins == ["alice"]
+    (said, kind), = auto.toasts
+    assert kind == "warn" and said == (
+        "The server did not accept this account's login. If the master "
+        "password was changed on another device, lock SecretSpace, enter the "
+        "new password and choose “Changed it on another device?”.")
+    assert not auto.timers.jobs
+    assert auto.sync_status.cget("text") == "Not synced yet"
+    # Nor when the setting is switched off and on.
+    for on in (False, True):
+        account_sync.set_sync_after_change(auto.account, on)
+        auto.auto_sync.switched()
+        assert not auto.timers.jobs
+    # A press that is refused, or finds no server, changes nothing.
+    auto.press_sync()
+    with monkeypatch.context() as away:
+        down(away)
+        auto.press_sync()
+    add(auto, "Four")
+    assert not auto.timers.jobs and logins == ["alice"] * 2
+    assert auto.sync_status.cget("text") == "Not synced yet"
+    # One that works turns it on again.
+    auto.account.login_key, auto.account.login_seed = keys
+    auto.press_sync()
+    assert account_sync.unsynced(auto.account) == []
+    assert not auto.timers.jobs
+    add(auto, "Five")
+    assert auto.timers.delays == [3000]
+    auto.timers.fire()
+    assert {"One", "Two", "Three", "Four", "Five"} <= names(
+        on_the_other_device(auto))
+
+
+def test_a_refused_login_is_forgotten_at_the_next_unlock(auto):
+    refuse(auto)
+    add(auto, "One")
+    auto.timers.fire()
+    add(auto, "Two")
+    assert not auto.timers.jobs
+    unlock_again(auto)
+    assert auto.timers.delays == [0]
+
+
+def test_a_change_during_the_sync_that_gets_in_again_goes_too(auto,
+                                                              monkeypatch):
+    auto.auto_sync.refused()
+    add(auto, "One")
+    assert not auto.timers.jobs
+    once(monkeypatch, account_sync.AccountServer, "me",
+         lambda: add(auto, "Two"))
+    once(monkeypatch, accounts.VaultFile, "save_base",
+         lambda: add(auto, "Three"), after=True)
+    auto.press_sync()
+    assert auto.timers.delays == [3000]
+    auto.timers.fire()
+    assert account_sync.unsynced(auto.account) == []
+
+
 # --- what is on screen stays ------------------------------------------------------------
 def test_the_open_entry_is_not_touched_by_a_sync_that_changed_another(auto):
     auto._select(by_name(auto.vault, "Personal 3")["id"])

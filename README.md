@@ -1562,8 +1562,9 @@ signing key never leaves the device; the server has only its public half.
 
 Change it as usual in *Settings → Security → Master password → Change…*. The server
 must be reachable: the account is changed there in the same step, and if it
-cannot be reached nothing changes. Your other devices then sign in again
-with the new password. The Secret Key and the recovery phrase stay the same.
+cannot be reached nothing changes. On your other devices enter the new
+password on the login screen, then choose **Changed it on another device?**
+*(6.0.1)*. The Secret Key and the recovery phrase stay the same.
 
 ### Deleting is archiving
 

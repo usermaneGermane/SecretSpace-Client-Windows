@@ -6,6 +6,8 @@ what the other devices did. The real window on a withdrawn root, against the
 real (test copy of the) sync server.
 """
 
+import contextlib
+import threading
 import time
 
 import pytest
@@ -369,6 +371,38 @@ def test_a_vault_made_and_a_setting_changed_during_a_sync(window, monkeypatch):
     again = accounts.unlock("alice", PW)
     assert made[0] in again.vault_ids()
     assert account_sync.sync_on_unlock(again)
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_a_late_login_and_the_next_unlock_write_the_same_file(window,
+                                                              monkeypatch, held):
+    """A sync that outlives a lock notes its login while the account, opened
+    again, stores a setting: held up between its read and its write. Without
+    the lock (``held`` False) the setting is lost, so the lock is needed."""
+    late = window.account
+    late.close()
+    again = accounts.unlock("alice", PW)
+    if not held:
+        late.lock = again.lock = contextlib.nullcontext()
+    reading, go_on = threading.Event(), threading.Event()
+    real = accounts._write_info
+
+    def slow(*args):
+        if threading.current_thread() is thread:
+            reading.set()
+            go_on.wait(1 if held else 30)
+        return real(*args)
+    monkeypatch.setattr(accounts, "_write_info", slow)
+    thread = threading.Thread(target=late.note_login_known,
+                              args=("https://other.example",))
+    thread.start()
+    assert reading.wait(30)
+    account_sync.set_sync_on_unlock(again, True)    # waits for the lock
+    go_on.set()
+    thread.join(30)
+    now = accounts.unlock("alice", PW)
+    assert now.login_known("https://other.example")
+    assert account_sync.sync_on_unlock(now) is held
 
 
 # --- the real threads ---------------------------------------------------------------------

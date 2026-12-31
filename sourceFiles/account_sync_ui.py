@@ -84,6 +84,8 @@ def run_sync(app, offline_hint="", register_again=False, quiet=False,
         server, changes, vault_ids = payload
         if not _still_open(app, attempt):
             return _logout_in_background(server)
+        if getattr(app, "auto_sync", None) is not None:
+            app.auto_sync.logged_in()
         app.load_vaults()               # vaults that just arrived, or left
         # "skip": vaults nothing more is done with in this sync. One whose key
         # is not to be trusted must not have anything sent under it.
@@ -172,6 +174,10 @@ def _end(app, attempt, message, kind="info", outcome=DONE):
 
 
 def _failed(app, attempt, error):
+    if isinstance(error, (account_sync.LoginFailed,
+                          account_sync.LoginForgotten)) \
+            and getattr(app, "auto_sync", None) is not None:
+        app.auto_sync.refused()
     if isinstance(error, sync_client.ServerUnreachable):
         return _end(app, attempt, attempt.get("offline_hint") or str(error),
                     "warn" if attempt.get("offline_hint") else "error", LATER)

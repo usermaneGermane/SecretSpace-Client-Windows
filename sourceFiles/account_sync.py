@@ -834,8 +834,9 @@ def logged_in(account: accounts.Account, server: AccountServer = None,
         except LoginFailed:
             raise LoginFailed(
                 "The server did not accept this account's login. If the master "
-                "password was changed on another device, use “Sign in from a "
-                "server” on the login screen with the new password.") from None
+                "password was changed on another device, lock SecretSpace, "
+                "enter the new password and choose “Changed it on another "
+                "device?”.") from None
         account.note_login_known(server.url)
     log_in(register_again)
     server.relogin = log_in
