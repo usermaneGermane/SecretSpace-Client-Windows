@@ -1474,7 +1474,7 @@ conflict waits until you press **Sync**.
 **Offline.** The account and its vaults are files on this PC. You can open
 them, read and copy passwords and make changes with no network at all; the
 changes go up at the next sync. With *Sync after every change* the status
-under the button says *Not synced yet, will try again*, and SecretSpace tries
+next to your account's name says *Not synced yet, will try again*, and SecretSpace tries
 every five minutes while it is unlocked, and after the next unlock.
 
 **Log out of this device** *(6.0.1)*. *Settings → Backup and export → Log out…*
