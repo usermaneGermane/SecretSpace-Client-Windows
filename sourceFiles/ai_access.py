@@ -73,8 +73,7 @@ def is_enabled(account) -> bool:
 
 
 def set_enabled(account, on: bool) -> None:
-    info = dict(account.info, ai_enabled=bool(on))
-    account.save_info(info)
+    account.change_info(ai_enabled=bool(on))
 
 
 def names_only(account) -> bool:
@@ -84,7 +83,7 @@ def names_only(account) -> bool:
 
 
 def set_names_only(account, on: bool) -> None:
-    account.save_info(dict(account.info, ai_names_only=bool(on)))
+    account.change_info(ai_names_only=bool(on))
 
 
 def allowed_vaults(account) -> list:
@@ -101,10 +100,8 @@ def marked_vaults(account) -> list:
 
 
 def allow_vault(account, vault_id: str, on: bool) -> None:
-    info = dict(account.info)
     keep = [v for v in marked_vaults(account) if v != vault_id]
-    info["ai_vaults"] = keep + [vault_id] if on else keep
-    account.save_info(info)
+    account.change_info(ai_vaults=keep + [vault_id] if on else keep)
 
 
 # ---------------------------------------------------------------------------

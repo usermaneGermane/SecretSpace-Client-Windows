@@ -221,11 +221,12 @@ def is_enabled(account) -> bool:
 
 
 def set_enabled(account, on: bool) -> None:
-    info = dict(account.info)
-    info.pop(SETTING, None)
-    if on:
-        info[SETTING] = True
-    account.save_info(info)
+    with account.lock:
+        info = dict(account.info)
+        info.pop(SETTING, None)
+        if on:
+            info[SETTING] = True
+        account.save_info(info)
     if not on:
         forget(account.username)
 

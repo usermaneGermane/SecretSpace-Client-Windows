@@ -447,6 +447,7 @@ def _import_2x(app, path, label):
             err.configure(text="Wrong password, or not a SecretSpace vault file.")
             return
         import copy
+        account, into = app.account, app.active_vault_id
         trial = copy.deepcopy(app.vault)
         added, skipped = vault.import_entries(trial, data)
         top.destroy()
@@ -463,7 +464,11 @@ def _import_2x(app, path, label):
                 "stay with it.")
         if not app._confirm("Import a 2.x vault", msg, danger=False):
             return
-        app.vault = trial
+        # Into the vault as it is now: a sync may have changed it while the
+        # question was open.
+        if app.account is not account or into not in app.vaults:
+            return
+        added, _ = vault.import_entries(app.vaults[into], data)
         if app._save():
             app.refresh_account_list()
             app.toast(f"Imported {added} entr{'y' if added == 1 else 'ies'}")
@@ -513,11 +518,14 @@ def _finish_import(app, parsed, path):
                 ", which SecretSpace cannot store. Keep the original file "
                 "until you have checked you still have them.")
     msg += f"\n\nAdd them to {app.vault_phrase()}?"
+    account, into = app.account, app.active_vault_id
     if not app._confirm("Import accounts", msg, danger=False):
         return
+    if app.account is not account or into not in app.vaults:
+        return                          # locked, or the vault went meanwhile
 
     for item in new_items:
-        add_account(app.vault, item.site, item.username, item.password,
+        add_account(app.vaults[into], item.site, item.username, item.password,
                     notes=item.notes, totp=item.totp,
                     url=weblink.storable(item.url))
     app._save()
@@ -721,26 +729,49 @@ def account_dialog(app, acc):
 
     err = error_label(wrap, shell.text_width)
 
-    def save():
-        # A sync may have made the vault read-only while this was open:
-        # keep the form, and what was typed, rather than lose it.
+    account = app.account
+
+    def typed_now():
+        return {"site": site_entry.get(), "url": url_entry.get(),
+                "username": user_entry.get(), "password": pw_entry.get(),
+                "totp": totp_entry.get(), "notes": notes_box.get("1.0", "end")}
+
+    # What the form was opened with, as the entry had it and as the fields
+    # show it: only a field the user changed is the user's.
+    was, shown = dict(acc) if editing else {}, typed_now()
+
+    def place():
+        """
+        (vault the entry is in, the entry as it is now, vault it goes to), or
+        None once the reason is shown. A sync while the form was open replaced
+        the entry it was opened with, and a change to that one would be lost;
+        it may also have made the vault read-only: keep the form, and what
+        was typed.
+        """
         home = app._vault_id_of(acc["id"]) if editing else target["id"]
-        # The entry as it is now: a sync while the form was open replaced
-        # the one it was opened with, and a change to that would be lost.
         current = vault.find_entry(app.vaults[home], acc["id"]) \
             if editing and home else None
         if editing and (current is None or vault.is_archived(current)):
             err.configure(text="This entry is no longer here: it was archived, "
                           "moved or deleted on another device. What you typed "
-                          "was not saved."); return
-        moving = editing and target["id"] not in (started_in, home)
-        into = target["id"] if moving else home
+                          "was not saved."); return None
+        into = target["id"] if editing and \
+            target["id"] not in (started_in, home) else home
         for vault_id in (home, into):
             if vault_id not in app.vaults:
                 err.configure(text="That vault is no longer here. Pick "
-                              "another one."); return
+                              "another one."); return None
             if not app.account.can_write(vault_id):
-                err.configure(text=app.read_only_reason(vault_id=vault_id)); return
+                err.configure(text=app.read_only_reason(vault_id=vault_id))
+                return None
+        return home, current, into
+
+    def save():
+        found = place()
+        if found is None:
+            return
+        home, current, into = found
+        moving = into != home
         site = site_entry.get().strip()
         if not site:
             err.configure(text="Name is required."); return
@@ -771,14 +802,31 @@ def account_dialog(app, acc):
                 "Move to another vault",
                 _move_question(app, site, home, into), danger=False):
             return
+        # Again, after the questions: a sync may have ended behind them.
+        if app.account is not account or not top.winfo_exists():
+            return
+        asked, found = (home, into), place()
+        if found is None:
+            return
+        home, current, into = found
+        if (home, into) != asked:
+            err.configure(text="This entry was moved on another device "
+                          "meanwhile. Check the vault, then save again.")
+            return
+        fields = {"site": site, "username": username, "password": password,
+                  "notes": notes, "totp": totp_secret, "url": url}
         if editing:
+            # Not touched here, and changed on another device while the form
+            # was open: that change stays.
+            now = typed_now()
+            fields.update({f: current.get(f, "") for f in fields
+                           if now[f] == shown[f]
+                           and current.get(f, "") != was.get(f, "")})
             # Through update_entry, so the version being replaced is kept in
             # the entry's history, and saving with no real change records
             # nothing. It also stamps updated_at -- shown in the conflict
             # dialog, never used by the merge, which goes by the sync base.
-            update_entry(current, site=site, username=username,
-                         password=password, notes=notes, totp=totp_secret,
-                         url=url)
+            update_entry(current, **fields)
         else:
             add_account(app.vaults[into], site, username,
                         password, notes=notes, totp=totp_secret, url=url)
@@ -1061,6 +1109,20 @@ def _sync_section(app, page, body, hint):
         at_unlock.pack()
         if account_sync.sync_on_unlock(app.account):
             at_unlock.select()
+
+        def set_after_change():
+            account_sync.set_sync_after_change(app.account,
+                                               bool(after_change.get()))
+            app.auto_sync.switched()
+
+        after_change = ctk.CTkSwitch(
+            setting_row(syn, "Sync after every change",
+                        "On this PC. Questions wait until you press Sync.",
+                        hint),
+            text="", width=46, progress_color=GREEN, command=set_after_change)
+        after_change.pack()
+        if account_sync.sync_after_change(app.account):
+            after_change.select()
         _page_button(
             setting_row(syn, "Server address or certificate",
                         "Change one or both - no token needed; your vaults "

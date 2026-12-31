@@ -304,7 +304,7 @@ def members_dialog(app, vault_id, changed=None):
                 ok_text="Remove"):
             return
         run(lambda server: account_sync.change_key(
-            account, server, vault_id, app.vaults[vault_id], remove=[who]),
+            account, server, vault_id, None, remove=[who]),
             f"Removing {who} and changing the key…", [who], True)
 
     def change_key():
@@ -316,7 +316,7 @@ def members_dialog(app, vault_id, changed=None):
                 + unchecked(), danger=False):
             return
         run(lambda server: account_sync.change_key(
-            account, server, vault_id, app.vaults[vault_id]),
+            account, server, vault_id, None),
             "Changing the key…", rekey=True)
 
     def check_person(who):
@@ -479,7 +479,7 @@ def check_members_dialog(app, vault_id, leaving=(), rekey=False) -> bool:
                 "; removed: " + ", ".join(gone) if gone else ""))
 
         _with_server(app, lambda server: account_sync.change_key(
-            account, server, vault_id, app.vaults[vault_id], remove=gone),
+            account, server, vault_id, None, remove=gone),
             changed, failed)
 
     status_label = ctk.CTkLabel(shell.buttons, text="Asking the server…",

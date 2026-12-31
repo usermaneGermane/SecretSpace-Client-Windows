@@ -238,6 +238,23 @@ def _revision_line(app, panel, line, acc, rev):
                     "kept here, so this can be undone")
 
 
+def _as_it_is_now(app, acc):
+    """The entry in the open vault: a sync may have replaced the one this
+    panel was built with, and a change to that one would be lost. None when
+    it is gone."""
+    vaults = getattr(app, "vaults", None)
+    if vaults is None:
+        return acc
+    return next((found for found in (vault.find_entry(data, acc["id"])
+                                     for data in vaults.values())
+                 if found is not None), None)
+
+
+def _gone(app):
+    app.refresh_account_list()
+    app.toast("This entry is no longer here", "warn")
+
+
 def _revert(app, acc, rev):
     when = local_time(rev.get("replaced_at", ""))
     if not app._confirm(
@@ -246,6 +263,9 @@ def _revert(app, acc, rev):
             "current again?\n\nThe current version is kept in this entry's "
             "history, so you can switch back.", danger=False):
         return
+    acc = _as_it_is_now(app, acc)
+    if acc is None:
+        return _gone(app)
     if vault.revert_entry(acc, rev["rid"]):
         app._save()
         app.refresh_account_list()
@@ -260,6 +280,9 @@ def _clear(app, acc):
             "their next sync. Worth doing if an old password was exposed.",
             ok_text="Clear"):
         return
+    acc = _as_it_is_now(app, acc)
+    if acc is None:
+        return _gone(app)
     vault.clear_history(acc)
     app._save()
     app.refresh_account_list()

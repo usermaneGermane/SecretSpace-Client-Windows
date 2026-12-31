@@ -49,7 +49,7 @@ import sync_client
 import vault
 import version
 from account_crypto import CryptoError
-from sync import merge_vaults, resolve, merged_vault
+from sync import fold, merge_vaults, resolve, merged_vault
 from sync_client import (Conflict409, ServerUnreachable, SignAgain, SyncClient,
                          SyncError)
 
@@ -794,8 +794,18 @@ def sync_on_unlock(account: accounts.Account) -> bool:
 
 
 def set_sync_on_unlock(account: accounts.Account, on: bool) -> None:
-    info = dict(account.info, sync_on_unlock=bool(on))
-    account.save_info(info)
+    account.change_info(sync_on_unlock=bool(on))
+
+
+def sync_after_change(account: accounts.Account) -> bool:
+    """Settings -> Sync: sync by itself after every change made here. On
+    unless the user turns it off (owner, 2026-12-31)."""
+    return bool(account.server) \
+        and account.info.get("sync_after_change") is not False
+
+
+def set_sync_after_change(account: accounts.Account, on: bool) -> None:
+    account.change_info(sync_after_change=bool(on))
 
 
 def server_for(account: accounts.Account) -> AccountServer:
@@ -1023,6 +1033,11 @@ class AccountSync:
     sync_client.SyncSession for an account: :meth:`prepare` pulls and merges,
     :meth:`commit` saves, pushes and records the base. There is no password
     dance here -- the vault key does not change with the master password.
+
+    ``local_vault`` may be None: the vault as it is saved on this device. The
+    app always syncs that, never the vault it has open, and goes on saving
+    while the sync asks the server: what was saved meanwhile is folded into
+    what the sync writes (:meth:`_save_here`), never overwritten.
     """
 
     def __init__(self, account: accounts.Account, server: AccountServer = None,
@@ -1036,6 +1051,7 @@ class AccountSync:
         self.first_push = False
         self.base_ignored = False
         self._fingerprint = None
+        self._local = self._found = None
         self._remote_log = []
         self._log_in = self._log_out = False
         # Post-quantum seals on the log (DESIGN-PQC.md §13, step 2b).
@@ -1048,7 +1064,7 @@ class AccountSync:
         # Set by prepare() when the vault was in step and not downloaded.
         self.skipped = False
 
-    def prepare(self, local_vault: dict):
+    def prepare(self, local_vault: dict = None):
         # A server handed in is the sync's logged-in session: used as it is
         # (it logs in again by itself if the session expired). Logging in
         # once per vault cost a health check, a login (the server's scrypt)
@@ -1056,6 +1072,12 @@ class AccountSync:
         if self.server is None:
             self.server = logged_in(self.account)
         self.skipped = False
+        with self.account.lock:
+            self._found = self.file.stored()
+            if local_vault is None:
+                local_vault = self.file.load() if self.file.has_file \
+                    else {"accounts": []}
+        self._local = local_vault
         unchanged = self._unchanged(local_vault)
         if unchanged is not None:
             # Nothing moved on either side since the last sync: the server
@@ -1079,8 +1101,29 @@ class AccountSync:
                 raise SyncError(f"The vault on the server cannot be read: {e}") from e
             self._reformat = account_crypto.vault_header(blob)["format"] \
                 < self.file.fmt.number
-        return self._merge(local_vault, stored["revision"], remote,
-                           self.file.load_base() if blob is not None else None)
+        base = self.file.load_base() if blob is not None else None
+        result = self._merge(local_vault, stored["revision"], remote, base)
+        if blob is not None and not self.has_work() \
+                and not (self._log_out or self._seals_out):
+            self._note_agreed(local_vault, base)
+        return result
+
+    def _note_agreed(self, local_vault: dict, base) -> None:
+        """
+        Both sides hold the same and the base is not that: a sync ended
+        between its upload and its last write. Written now, or this device
+        would believe forever that it has something to send (unsynced).
+        """
+        origin = sync_client.base_origin_for(self.server.url, self.revision)
+        agreed = {k: v for k, v in (base or {}).items()
+                  if k != vault.BASE_ORIGIN_KEY}
+        if vault.base_origin(base) == origin and json.dumps(
+                agreed, sort_keys=True) == json.dumps(local_vault,
+                                                      sort_keys=True):
+            return
+        with self.account.lock:
+            self._still_here()
+            self.file.save_base(local_vault, origin)
 
     def _unchanged(self, local_vault: dict):
         """
@@ -1223,9 +1266,40 @@ class AccountSync:
             or ((self._log_out or self._reformat or self._seals_out
                  or self._seal_due) and self.file.can_write)
 
-    def commit(self, local_vault: dict, choices=None) -> dict:
+    def _still_here(self) -> None:
+        """(The lock is held.) Nothing is written for an account that was
+        locked meanwhile, a vault that went, or under a key it had before."""
+        if self.account.closed:
+            raise accounts.AccountClosed("The account was locked meanwhile.")
+        if self.file.personal:
+            return
+        if self.file.hex not in self.account.vault_ids():
+            raise SyncError("The vault is no longer on this PC.")
+        if self.account.vault_file(self.file.hex)._key != self.file._key:
+            raise Conflict409("The vault got a new key meanwhile. Press Sync "
+                              "again.")
+
+    def _save_here(self, merged: dict) -> None:
+        """The merge into the vault's file. Was the vault saved here since
+        prepare() read it, the file gets both: those changes are not in
+        ``merged`` nor in the base, so they are what the next sync sends."""
+        with self.account.lock:
+            self._still_here()
+            now = self.file.stored()
+            if now is not None and now != self._found:
+                before = self.file.decrypt(self._found) \
+                    if self._found is not None else {"accounts": []}
+                self.file.save(fold(before, self.file.decrypt(now), merged))
+            else:
+                self.file.save(merged)
+
+    def commit(self, local_vault: dict = None, choices=None) -> dict:
+        """Returns what this device and the server now agree on. The file
+        here may hold more: see :meth:`_save_here`."""
         if self.result is None:
             raise SyncError("Nothing prepared to commit.")
+        if local_vault is None:
+            local_vault = self._local
         if sync_client.SyncSession.fingerprint(local_vault) != self._fingerprint:
             raise SyncError("The vault changed while the sync was open. "
                             "Press Sync again to merge the newer version.")
@@ -1238,7 +1312,7 @@ class AccountSync:
         sealed = self._seal(local_vault, merged, log)
         # Saved here first, then pushed: if the network fails in between,
         # this device holds the merge and the next sync pushes it.
-        self.file.save(merged)
+        self._save_here(merged)
         # A reader only ever takes: the server would refuse its upload, and
         # it has nothing of its own to give.
         if (self.result.needs_push or self.first_push or self._log_out
@@ -1247,8 +1321,10 @@ class AccountSync:
             self.revision = self.server.put_vault(
                 self.file.hex, self.file.encrypt_for_server(merged),
                 self.revision)
-        self.file.save_base(merged, sync_client.base_origin_for(
-            self.server.url, self.revision))
+        with self.account.lock:
+            self._still_here()
+            self.file.save_base(merged, sync_client.base_origin_for(
+                self.server.url, self.revision))
         return merged
 
     def close(self) -> None:
@@ -1625,6 +1701,106 @@ def syncable_vaults(account: accounts.Account, server: AccountServer) -> list:
                 and not account.vault_record(v).get("gone_from_server"))]
 
 
+# ---------------------------------------------------------------------------
+# What is only on this device
+# ---------------------------------------------------------------------------
+#: Unsynced.why: changes of this device's own; a vault that never was on the
+#: server; one that is not there any more; one whose files do not tell.
+CHANGED, NOT_THERE, GONE, UNKNOWN = "changed", "not there", "gone", "unknown"
+
+
+class Unsynced:
+    """A vault that holds something the account's server does not have."""
+
+    def __init__(self, vault_id: str, name: str, why: str, entries=None):
+        self.vault_id = vault_id
+        self.name = name
+        self.why = why
+        #: How many entries differ, or None: not known, or none of them (a
+        #: new name for the vault, a line of its log).
+        self.entries = entries
+
+    @property
+    def for_sync(self) -> bool:
+        """Can a sync do something about it? Not for a vault that is gone
+        from the server: what happens to that one is the user's decision."""
+        return self.why != GONE
+
+    def __repr__(self):
+        return f"<Unsynced {self.name!r} {self.why} {self.entries}>"
+
+
+def _own_changes(local: dict, base: dict):
+    """How many entries of ``local`` the server does not have like this, if
+    it holds ``base``; None when it is in step."""
+    result = merge_vaults(base, local, base)
+    if result.needs_push:
+        return result.stats["push"] + result.stats["history_out"]
+    here = changelog.merge(changelog.lines_of(local), changelog.lines_of(base))
+    if {l["id"] for l in here} != {l["id"] for l in changelog.lines_of(base)}:
+        return 0
+    return None
+
+
+def unsynced(account: accounts.Account) -> list:
+    """
+    The vaults with something on this device that its server does not have, as
+    :class:`Unsynced`. Decided by comparing each vault with the state last
+    agreed with the server (its base), never by a flag that could be lost.
+    What cannot be read or compared counts as unsynced: this also decides
+    what a log out would lose. Asks no server.
+    """
+    if not account.server:
+        return []
+    found = []
+    for vault_id in account.vault_ids():
+        personal = vault_id == account.personal_id
+        name = accounts.PERSONAL_NAME if personal else \
+            str(account.vault_record(vault_id).get("name", ""))
+        try:
+            one = _unsynced_vault(account, vault_id, name)
+        except Exception:               # noqa: BLE001 - whatever it is
+            one = Unsynced(vault_id, name, UNKNOWN)
+        if one is not None:
+            found.append(one)
+    return found
+
+
+def _unsynced_vault(account, vault_id, name):
+    with account.lock:
+        record = account.vault_record(vault_id)
+        file = account.vault_file(vault_id)
+        there = file.personal or bool(record.get("on_server"))
+        gone = bool(record.get("gone_from_server"))
+        if there and not gone and \
+                account.vault_role(vault_id) == accounts.ROLE_READER:
+            return None                 # nothing in it is this account's own
+        if not file.has_file:
+            if there and not gone and not file.personal \
+                    and file.load_base() is None:
+                return None             # listed, and not fetched yet
+            return Unsynced(vault_id, name, UNKNOWN)
+        # The file itself: load() would take its .bak for a damaged one, and
+        # what only the damaged one held would go unmentioned.
+        local, base = file.decrypt(file.stored()), file.load_base()
+    count = len(local["accounts"])
+    if gone:
+        return Unsynced(vault_id, name, GONE, count)
+    if not there:
+        return Unsynced(vault_id, name, NOT_THERE, count)
+    origin = vault.base_origin(base) or {}
+    if base is None or not sync_client.same_server(
+            origin.get("url") or "", account.server["url"]):
+        # Never agreed with this server, as far as this device knows.
+        return Unsynced(vault_id, name, CHANGED, count)
+    changed = _own_changes(local, base)
+    if changed is not None:
+        return Unsynced(vault_id, name, CHANGED, changed or None)
+    if record.get("rename_pending"):
+        return Unsynced(vault_id, name, CHANGED)
+    return None
+
+
 def delete_vault(account: accounts.Account, vault_id: str) -> None:
     """
     Delete a vault for good. On a server it is deleted there first: if the
@@ -1982,7 +2158,8 @@ def upgrade_vaults(account: accounts.Account, server: AccountServer,
     nobody removed), which writes only hybrid wraps. At most once per vault
     per sync: the caller runs this once, after the vaults are synced.
 
-    ``local_vaults`` maps vault id to its data here. Returns {vault id: its
+    ``local_vaults`` maps vault id to its data here (None: as it is saved).
+    Returns {vault id: its
     data afterwards} for the vaults upgraded. A vault that cannot be
     upgraded yet (a member without PQ keys, a sync decision pending, a key
     changed on another device meanwhile) is left for a later sync; nothing
@@ -2058,7 +2235,7 @@ def list_members(account: accounts.Account, server: AccountServer,
 
 
 def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
-               local_vault: dict, remove=()) -> dict:
+               local_vault: dict = None, remove=()) -> dict:
     """
     Give a vault a new key, removing ``remove`` (usernames) in the same
     step -- what "Remove" does, so that a removed member can open nothing
@@ -2067,7 +2244,9 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
 
     The vault is synced first, so the copy that goes under the new key is
     the one everybody agrees on; a sync that needs the user's decision stops
-    this with nothing changed. Returns the vault's data as it now is here.
+    this with nothing changed. Returns the vault's data as the server now has
+    it; the file here also holds what was saved meanwhile (AccountSync).
+    ``local_vault`` None: the vault as it is saved on this device.
 
     The new key goes only to members confirmed for this vault on this device
     (:func:`is_confirmed`); with anyone else staying it is not made at all:
@@ -2148,8 +2327,10 @@ def change_key(account: accounts.Account, server: AccountServer, vault_id: str,
     account.mark_vault(vault_id, key_signer=account.username)
     _note_wrap_kinds(account, vault_id, {
         n: account_crypto.wrap_kind(w) for n, w in wrapped.items()}, replace=True)
-    account.vault_file(vault_id).save_base(merged, sync_client.base_origin_for(
-        server.url, int(view.get("revision", sync.revision + 1))))
+    with account.lock:
+        account.vault_file(vault_id).save_base(
+            merged, sync_client.base_origin_for(
+                server.url, int(view.get("revision", sync.revision + 1))))
     account.mark_vault(vault_id, members=len(staying), check_members=False)
     account.keep_confirmed(vault_id, staying)
     return merged
@@ -2174,7 +2355,8 @@ def convert_vaults(account: accounts.Account, server: AccountServer,
     (:func:`change_key` with nobody removed), which writes the key for each
     member, its signature, the name and the vault itself anew in one step.
 
-    ``local_vaults`` maps vault id to its data on this device. Returns
+    ``local_vaults`` maps vault id to its data on this device (None: as it
+    is saved). Returns
     {vault id: its data afterwards} for the vaults that were converted. A
     vault that cannot be converted yet -- a member has not updated, or it
     needs a sync decision first -- is left for the next sync; nothing here

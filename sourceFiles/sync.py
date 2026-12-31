@@ -457,3 +457,33 @@ def merged_vault(local, accounts, extra=None) -> dict:
     out.update(extra or {})
     out["accounts"] = accounts
     return out
+
+
+def fold(before, mine, theirs) -> dict:
+    """
+    Two versions of a vault on THIS device brought together, both made from
+    ``before``: ``mine`` with what the user changed meanwhile, ``theirs`` as
+    a sync left it. Asks nothing and drops nothing the user did: where both
+    changed an entry the user's version stands, with the other one as its
+    most recent earlier version, and an entry only one side still has stays
+    when it was changed. (``mine`` and ``theirs`` are not changed.)
+    """
+    result = merge_vaults(before, mine, theirs)
+    accounts = list(result.accounts)
+    for conflict in result.conflicts:
+        if conflict.local is None:
+            accounts.append(conflict.remote)
+        elif conflict.remote is not None:
+            accounts.append(_winner(conflict.local, conflict.remote))
+        elif conflict.kind != "missing":
+            accounts.append(conflict.local)
+        # "missing": not touched here, and the sync decided that it goes.
+    merged = merged_vault(mine, accounts, result.extra)
+    log = changelog.merge(changelog.lines_of(mine), changelog.lines_of(theirs))
+    if log or changelog.CHANGES_KEY in merged:
+        merged[changelog.CHANGES_KEY] = log
+    seals = changelog.merge_seals(changelog.seals_of(mine),
+                                  changelog.seals_of(theirs), log=log)
+    if seals or changelog.SEALS_KEY in merged:
+        merged[changelog.SEALS_KEY] = seals
+    return merged
