@@ -165,6 +165,7 @@ def test_with_the_secret_key_instead_of_the_old_password(locked,
     assert locked.account is not None and "Only here" in names(locked.vault)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows only")
 def test_a_secret_key_this_windows_user_cannot_read(locked, monkeypatch):
     def cannot(*_a, **_k):
         raise secret_store.Unavailable("another PC")
