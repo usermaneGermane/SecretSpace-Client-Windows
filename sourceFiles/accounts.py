@@ -1755,6 +1755,40 @@ def stored_secret(username: str, password: str) -> bytes:
         raise SecretKeyNeeded(username) from None
 
 
+def server_of(username: str):
+    """{"url", "ca_file"} of the server an account of this PC is on, or None;
+    also while it is locked."""
+    try:
+        found = _read_any_info(username).get("server")
+    except (ValueError, OSError):
+        return None
+    return found if isinstance(found, dict) and found.get("url") else None
+
+
+#: How this device can get at an account's stored Secret Key while the
+#: account is locked (:func:`secret_needs`).
+NOTHING, OLD_PASSWORD, KIT = "nothing", "old password", "kit"
+
+
+def secret_needs(username: str) -> str:
+    """NOTHING: this Windows user can read it. OLD_PASSWORD: it is sealed
+    under the master password that opened the account here last. KIT: it cannot
+    be read at all, so it must be typed from the Emergency Kit."""
+    try:
+        record = _read_any_info(username).get("secret_key")
+    except (ValueError, OSError):
+        return KIT
+    if not isinstance(record, dict):
+        return KIT
+    if record.get("scheme") != secret_store.SCHEME_DPAPI:
+        return OLD_PASSWORD
+    try:
+        secret_store.unprotect(record, username, "")
+        return NOTHING
+    except (secret_store.Unavailable, CryptoError):
+        return KIT
+
+
 def adopt_from_server(username: str, me: dict, keyset: dict, secret: bytes,
                       login_key: bytes, password: str, server: dict,
                       login_seed: bytes = None) -> Account:

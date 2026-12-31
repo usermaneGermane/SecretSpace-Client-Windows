@@ -17,6 +17,7 @@ from tkinter import filedialog
 import account_crypto
 import account_sync
 import accounts
+import lockout
 import sync_client
 from sync_ui import _in_background, _still_open, conflict_dialog
 from theme import T, SP, F, MUTED, GREEN, DANGER
@@ -653,3 +654,138 @@ def sign_in_dialog(app):
     pw_entry.bind("<Return>", lambda e: sign_in())
     top.bind("<Escape>", lambda e: top.destroy())
     app._fit_modal(top)
+
+
+# ==========================================================================
+# The login screen: the master password was changed on another device
+# ==========================================================================
+def new_password_dialog(app, username):
+    """
+    "Changed it on another device?", offered after a wrong master password:
+    the account's new keyset comes from the server it is stored with
+    (account_sync.sign_in_again). The address is shown, so the user sees
+    where the login goes.
+    """
+    server = accounts.server_of(username)
+    if not server:
+        return
+    needs = accounts.secret_needs(username)
+    top = app._modal("New master password from another device", 540, 480)
+    shell = dialog_shell(
+        top, "New master password from another device",
+        f"SecretSpace gets it from your server: {server['url']}. This needs a "
+        "connection to the server once.")
+    wrap = shell.body
+    new_entry = field(wrap, "New master password", show="•")
+    old_entry = key_entry = None
+    if needs == accounts.OLD_PASSWORD:
+        old_entry = field(wrap, "Old master password", show="•")
+    if needs != accounts.NOTHING:
+        key_entry = field(
+            wrap, "Or your Secret Key (from the Emergency Kit)"
+            if old_entry else "Secret Key (from the Emergency Kit)",
+            placeholder="A4-XXXXX-XXXXX-…")
+        note(wrap, "The Secret Key stored on this PC opens with your old "
+             "master password. If you do not know that any more, enter the "
+             "Secret Key instead." if old_entry else
+             "This PC cannot read the Secret Key it stored.",
+             shell.text_width, size=T.caption, pady=(SP.s, 0))
+    status = MessageLabel(wrap, text="", font=F(T.small), text_color=DANGER,
+                          wraplength=shell.text_width, justify="left", anchor="w")
+    status.pack(anchor="w", fill="x", pady=(SP.m, 0))
+    state = {"busy": False}
+
+    def tell(text, color=DANGER):
+        if top.winfo_exists():
+            status.configure(text=text, text_color=color)
+
+    def go(convert=False, register_again=False):
+        if state["busy"]:
+            return
+        new = new_entry.get()
+        old = old_entry.get() if old_entry else ""
+        key = key_entry.get().strip() if key_entry else ""
+        if not new:
+            return tell("Enter the new master password.")
+        if needs != accounts.NOTHING and not (old or key):
+            return tell("Enter your old master password, or your Secret Key."
+                        if old_entry else "Enter your Secret Key.")
+        if key:
+            try:
+                account_crypto.parse_secret_key(key)
+            except ValueError as e:
+                return tell(str(e))
+        wait = lockout.remaining(username)
+        if old_entry and not key and wait:
+            return tell(f"Too many attempts. Try again in {wait} second(s).")
+        if not app._hold_account(username):
+            return tell("This account is in use: open in another SecretSpace "
+                        "window, or by the command line.")
+        state["busy"] = True
+        tell("Asking your server…", MUTED)
+        session = getattr(app, "_session", 0)
+
+        def current():
+            """Did nobody open an account meanwhile?"""
+            state["busy"] = False
+            return app.account is None and \
+                getattr(app, "_session", 0) == session
+
+        def work():
+            account = account_sync.sign_in_again(
+                username, new, old, key or None, convert, register_again)
+            return account, account.load_vault()
+
+        def done(payload):
+            account, loaded = payload
+            if not current():
+                return
+            top.destroy()
+            lockout.reset(username)
+            app.open_account(account, loaded, new)
+            run_sync(app)               # what was changed here meanwhile
+
+        def failed(e):
+            if not current():
+                return
+            app._release_account()
+            if not top.winfo_exists():
+                return
+            if isinstance(e, accounts.NeedsConversion):
+                import conversion_ui    # late: it imports this module's users
+                tell("")
+                if conversion_ui.ask_conversion(app, username, on_server=True):
+                    go(convert=True, register_again=register_again)
+                return
+            if isinstance(e, account_sync.LoginForgotten):
+                tell("")
+                if ask_register_again(app):
+                    go(convert, register_again=True)
+                return
+            if isinstance(e, account_sync.OldPasswordWrong):
+                lockout.record_failure(username)
+                text = "The old master password is not right."
+            elif isinstance(e, account_sync.LoginFailed):
+                text = ("Your server does not accept this new master password"
+                        + (" with this Secret Key." if key else ".")
+                        if "Wrong username" in str(e) else str(e))
+            elif isinstance(e, sync_client.ServerUnreachable):
+                text = ("Your server cannot be reached. Check that this PC is "
+                        "on the server's network or VPN, then try again.")
+            else:
+                text = str(e)
+            if "Nothing was changed" not in text:
+                text = text.rstrip() + " Nothing on this PC was changed."
+            tell(text)
+
+        _in_background(app, work, done, on_error=failed)
+
+    ghost_button(shell.buttons, "Cancel", top.destroy, width=110).pack(side="left")
+    accent_button(shell.buttons, "Unlock", go, width=140).pack(side="right")
+    for box in (new_entry, old_entry, key_entry):
+        if box is not None:
+            box.bind("<Return>", lambda e: go())
+    top.bind("<Escape>", lambda e: top.destroy())
+    top.after(200, lambda: new_entry.winfo_exists() and new_entry.focus())
+    app._fit_modal(top)
+    return top

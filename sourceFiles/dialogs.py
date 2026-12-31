@@ -28,6 +28,7 @@ import browser_access
 import browser_ui
 import appconfig
 import importers
+import logout_ui
 import moves
 import weblink
 import sync_client
@@ -1260,6 +1261,8 @@ def _backup_section(app, page, body, hint):
     purge_menu.pack()
     purge_menu.set(days_label(vault.archive_purge_days(app.vault)))
 
+    if app.account.server:
+        return _this_device(app, body, hint)
     # ---- danger zone ----
     ctk.CTkLabel(body, text="Danger zone", font=F(T.body, "bold"),
                  text_color=DANGER, anchor="w").pack(anchor="w",
@@ -1276,6 +1279,21 @@ def _backup_section(app, page, body, hint):
                            width=CONTROL_WIDTH)
     button.configure(height=38, font=F(T.body, "bold"))
     button.pack()
+
+
+def _this_device(app, body, hint):
+    """For an account on a server, in place of the danger zone (6.0.1):
+    nothing is deleted there, so nothing here is red."""
+    ctk.CTkLabel(body, text="This device", font=F(T.body, "bold"),
+                 text_color=TEXT, anchor="w").pack(anchor="w",
+                                                   pady=(SP.xxl, SP.s))
+    card = page_card(body)
+    card.pack(fill="x")
+    _page_button(
+        setting_row(card, logout_ui.TITLE,
+                    f"Removes “{app.current_user}” from this PC. The account "
+                    "stays on your server.", hint, first=True),
+        "Log out…", lambda: logout_ui.log_out_dialog(app)).pack()
 
 
 def _about_section(app, page, body, hint):
@@ -1502,6 +1520,29 @@ def build_master_password(top, title, subtitle, action, check, done):
     return SimpleNamespace(password=pw, ok=ok, cancel=cancel, error=err)
 
 
+def account_removed(app, message):
+    """The open account's files are gone from this PC: forget the rest of it
+    (browser approvals, AI access, Windows Hello, the account's lock), and
+    back to the login screen."""
+    username = app.current_user
+    app._cancel_idle_timer()
+    app._cancel_totp()
+    app._session += 1                   # a sync that ends now does nothing
+    app.auto_sync.locked()
+    if getattr(app, "browser_guard", None) is not None:
+        app.browser_guard.forget(username)
+    if hasattr(app, "forget_hello"):    # only the Windows app has it
+        app.forget_hello(username)
+    app.vault = app.master_password = app.current_user = None
+    app.account = None
+    app._close_ai()
+    app._release_account()
+    app._selected_id = None
+    app.search_query = ""
+    app.show_login_screen()
+    app.toast(message)
+
+
 def _delete_user_flow(app, parent_top):
     top = app._modal("Delete account", 440, 300)
     shell = dialog_shell(top, f"Delete “{app.current_user}”",
@@ -1521,14 +1562,7 @@ def _delete_user_flow(app, parent_top):
         top.destroy()
         if parent_top is not None and parent_top.winfo_exists():
             parent_top.destroy()
-        if getattr(app, "browser_guard", None) is not None:
-            app.browser_guard.forget(app.current_user)
-        app.vault = app.master_password = app.current_user = None
-        app.account = None
-        app._close_ai()
-        app._release_account()
-        app.show_login_screen()
-        app.toast("Account deleted")
+        account_removed(app, "Account deleted")
 
     app._ghost_button(shell.buttons, "Cancel", top.destroy,
                       width=110).pack(side="left")

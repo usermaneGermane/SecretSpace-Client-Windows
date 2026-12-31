@@ -892,6 +892,12 @@ class PasswordManagerGUI:
                                         text_color=DANGER, height=20,
                                         wraplength=LOGIN_WIDTH)
         self.login_error.pack(fill="x", pady=(SP.s, SP.s))
+        # Only after a wrong password, for an account on a server.
+        self.elsewhere_button = ctk.CTkButton(
+            pad, text="Changed it on another device?", width=10, height=28,
+            command=lambda: account_sync_ui.new_password_dialog(
+                self, self._login_user), fg_color="transparent",
+            hover_color=CARD_HOVER, text_color=GREEN, font=F(T.body))
 
         self.unlock_button = self._accent_button(
             pad, self._unlock_text(), self.unlock_vault, width=LOGIN_WIDTH)
@@ -1020,6 +1026,7 @@ class PasswordManagerGUI:
         self._draw_login_tiles(accounts.list_accounts())
         self._pw_label.configure(text=self._password_label())
         self._show_hello()
+        self.elsewhere_button.pack_forget()
         self._cancel_lockout_timer()
         wait = lockout.remaining(name)
         if wait:
@@ -1036,6 +1043,16 @@ class PasswordManagerGUI:
         if hello.can_unlock(self._login_user):
             self.hello_button.pack(fill="x", pady=(0, SP.l),
                                    after=self.unlock_button)
+
+    def _offer_elsewhere(self, username):
+        """A wrong master password may be the one from before: it was
+        changed on another device, and this PC has not heard of it."""
+        self.elsewhere_button.pack_forget()
+        if accounts.server_of(username):
+            self.elsewhere_button.pack(pady=(0, SP.s), after=self.login_error)
+
+    def forget_hello(self, username):
+        hello.forget(username)
 
     def hello_setting(self, parent, hint):
         hello_ui.setting(self, parent, hint)
@@ -1236,6 +1253,7 @@ class PasswordManagerGUI:
                 self._login_error("The master password was changed. Enter "
                                   "the new one.")
                 return
+            self._offer_elsewhere(username)
             wait = lockout.record_failure(username)
             if wait:
                 self._begin_lockout(username, wait)

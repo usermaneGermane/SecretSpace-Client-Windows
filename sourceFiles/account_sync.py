@@ -49,7 +49,7 @@ import sync_client
 import vault
 import version
 from account_crypto import CryptoError
-from sync import fold, merge_vaults, resolve, merged_vault
+from sync import fold, merge_vaults, resolve, merged_vault, same
 from sync_client import (Conflict409, ServerUnreachable, SignAgain, SyncClient,
                          SyncError)
 
@@ -1735,7 +1735,13 @@ def _own_changes(local: dict, base: dict):
     it holds ``base``; None when it is in step."""
     result = merge_vaults(base, local, base)
     if result.needs_push:
-        return result.stats["push"] + result.stats["history_out"]
+        here, there = ({e["id"]: e for e in data["accounts"]}
+                       for data in (local, base))
+        return sum(1 for i in {*here, *there}
+                   if i not in here or i not in there
+                   or not same(here[i], there[i])
+                   or vault.history_signature(here[i])
+                   != vault.history_signature(there[i]))
     here = changelog.merge(changelog.lines_of(local), changelog.lines_of(base))
     if {l["id"] for l in here} != {l["id"] for l in changelog.lines_of(base)}:
         return 0
@@ -1799,6 +1805,29 @@ def _unsynced_vault(account, vault_id, name):
     if record.get("rename_pending"):
         return Unsynced(vault_id, name, CHANGED)
     return None
+
+
+def log_out(account: accounts.Account, anyway: bool = False) -> list:
+    """
+    Remove an account that is on a server from this device; the server keeps
+    it. Compared and removed in one go, so nothing can be saved in between.
+    With something that is only here nothing is removed and it is returned
+    (:func:`unsynced`), unless ``anyway``: the user saw it and said so.
+    Returns [] once the account is gone from this device.
+    """
+    if not account.server:
+        raise ValueError("This account is only on this device.")
+    with account.lock:
+        left = [] if anyway else unsynced(account)
+        if left:
+            return left
+        account.close()             # a sync still running writes no more
+        try:
+            accounts.delete_account(account.username)
+        except BaseException:
+            account.closed = False
+            raise
+    return []
 
 
 def delete_vault(account: accounts.Account, vault_id: str) -> None:
@@ -2500,6 +2529,55 @@ def sign_in(url: str, ca_file: str, username: str, password: str,
                 server.url, stored["revision"]))
     server.logout()
     return account, data
+
+
+class OldPasswordWrong(ValueError):
+    """The master password that is to open the Secret Key stored on this
+    device does not."""
+
+
+def sign_in_again(username: str, password: str, old_password: str = "",
+                  secret_key_text: str = None, convert: bool = False,
+                  register_again: bool = False) -> accounts.Account:
+    """
+    An account of this device whose master password was changed on another
+    one: :func:`sign_in` with the server, certificate and name it is stored
+    with, and with the Secret Key stored here -- which may be sealed under
+    the password from before (``old_password``) -- or ``secret_key_text``.
+    What this device has not synced yet stays in its vaults.
+
+    Raises what sign_in does, and OldPasswordWrong. Then nothing on this
+    device has changed.
+    """
+    found = accounts.server_of(username)
+    if not found:
+        raise SyncError("This account is only on this device.")
+    if not secret_key_text:
+        needs = accounts.secret_needs(username)
+        if needs == accounts.KIT:
+            raise accounts.SecretKeyNeeded(username)
+        try:
+            secret = accounts.stored_secret(
+                username, old_password if needs == accounts.OLD_PASSWORD else "")
+        except accounts.SecretKeyNeeded:
+            raise OldPasswordWrong(
+                "The old master password is not right.") from None
+        secret_key_text = account_crypto.format_secret_key(secret)
+    before = _stored_keyset(username)
+    try:
+        return sign_in(found["url"], found.get("ca_file", ""), username,
+                       password, secret_key_text, convert, register_again)[0]
+    except Exception:
+        # The connection broke after this device had taken the new password:
+        # the account opens with it, and the sync that follows does the rest.
+        if _stored_keyset(username) == before:
+            raise
+        return accounts.unlock(username, password, secret_key_text)
+
+
+def _stored_keyset(username: str) -> str:
+    return accounts._read_optional(accounts._path(username,
+                                                  accounts.KEYSET_FILE))
 
 
 # ---------------------------------------------------------------------------
