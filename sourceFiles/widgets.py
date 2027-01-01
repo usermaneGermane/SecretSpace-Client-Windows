@@ -507,15 +507,28 @@ def error_box(form, message):
     return top
 
 
+#: The message box's width, and the space around what is in it.
+MESSAGE_WIDTH = 340
+MESSAGE_PAD = SP.xl
+
+
 def message_box(root, title, message):
-    """Something to read, and Close."""
-    top = modal(root, title, CONFIRM_WIDTH, 200,
+    """Something to read, and Close: small, and on one background, without
+    the header and footer bars of a dialog (the owner, 1 Jan 2027)."""
+    top = modal(root, title, MESSAGE_WIDTH, 120,
                 getattr(root, "pm_icon", None))
-    shell = dialog_shell(top, title)
-    note(shell.body, message, shell.text_width, color=TEXT, size=T.label,
-         pady=(SP.l, 0))
-    accent_button(shell.buttons, "Close", top.destroy, width=110).pack(
-        side="right")
+    top.pm_fit_exact = True
+    box = ctk.CTkFrame(top, fg_color=BG, corner_radius=0, border_width=1,
+                       border_color=BORDER)
+    box.pack(fill="both", expand=True)
+    inner = ctk.CTkFrame(box, fg_color="transparent")
+    inner.pack(fill="both", expand=True, padx=MESSAGE_PAD, pady=SP.l)
+    width = MESSAGE_WIDTH - 2 * MESSAGE_PAD
+    note(inner, title, width, color=TEXT, size=T.lead).configure(
+        font=F(T.lead, "bold"))
+    note(inner, message, width, color=TEXT, size=T.label, pady=(SP.s, SP.l))
+    small_button(inner, "Close", top.destroy, width=84, accent=True).pack(
+        anchor="e")
     for key in ("<Return>", "<Escape>"):
         top.bind(key, lambda e: top.destroy())
     fit_modal(root, top)
