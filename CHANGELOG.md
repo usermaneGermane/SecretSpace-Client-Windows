@@ -2,7 +2,7 @@
 
 Every released version of SecretSpace-Client-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases). From 5.3.6 on, a release's text is its file in [`release-notes/`](release-notes/). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
-## [6.0.1](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v6.0.1) - 2026-12-31
+## [6.0.1](https://github.com/usermaneGermane/SecretSpace-Client-Windows/releases/tag/v6.0.1) - 2027-01-01
 
 ### New in 6.0.1: syncs by itself
 
