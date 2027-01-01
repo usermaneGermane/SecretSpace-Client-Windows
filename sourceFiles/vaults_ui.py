@@ -108,13 +108,19 @@ def vaults_dialog(app):
             child.destroy()
         sharing_ui.fingerprint_card(app, listing, shell.text_width)
         for i, vault_id in enumerate(account.vault_ids(), start=1):
-            _vault_row(app, listing, i, vault_id, changed)
+            _vault_row(app, listing, i, vault_id, changed, for_the_server)
+
+    def for_the_server():
+        # Kept in account.json, so no save of a vault says so.
+        if getattr(app, "auto_sync", None) is not None:
+            app.auto_sync.changed()
 
     def new_vault():
         name = _ask_name(app, "New vault", "What should it be called? You can "
                          "change the name later.", "", "Create vault",
                          lambda text: account.create_vault(text))
         if name:
+            for_the_server()
             changed(f"Vault “{name}” created" + (
                 " — it goes to the server with the next sync"
                 if account.server else ""))
@@ -126,7 +132,8 @@ def vaults_dialog(app):
     top.bind("<Escape>", lambda e: top.destroy())
 
 
-def _vault_row(app, parent, index, vault_id, changed):
+def _vault_row(app, parent, index, vault_id, changed,
+               for_the_server=lambda: None):
     account = app.account
     personal = vault_id == account.personal_id
     name = app.vault_name(vault_id)
@@ -186,6 +193,7 @@ def _vault_row(app, parent, index, vault_id, changed):
                         "your devices after they sync.", name, "Rename",
                         lambda text: account.rename_vault(vault_id, text))
         if new:
+            for_the_server()
             changed(f"Renamed to “{new}”")
 
     def put_back():
@@ -195,6 +203,7 @@ def _vault_row(app, parent, index, vault_id, changed):
             account_sync.put_vault_back(account, vault_id)
         except (ValueError, OSError) as e:      # its file cannot be read
             return app.toast(f"Not put back: {e}", "error")
+        for_the_server()
         changed(f"“{name}” goes back onto the server with the next sync")
 
     def delete():

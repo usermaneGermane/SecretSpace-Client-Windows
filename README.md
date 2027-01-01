@@ -121,8 +121,9 @@ one or more vaults.
   longer synced, until you delete it there too or put it back.
 - **Sync through your own server.** *Settings → Sync and server → Set up…* puts the
   account on a SecretSpace Server **6.0.0** or newer, with the server's token
-  as the sign-up code; after that the **Sync** button keeps every vault in
-  step, each with its own merge and conflict questions. On another device,
+  as the sign-up code; after that every change is synced by itself, and the
+  **Sync** button does it at once. Each vault has its own merge and conflict
+  questions. On another device,
   *Sign in from a server* on the login screen asks for the address, your
   username and master password and — once per device — the Secret Key. The
   server stores only what it cannot open: no master password, no Secret
@@ -169,8 +170,8 @@ one or more vaults.
   is still there. You get a **new phrase** (the old one stops working) and,
   when this PC could not keep the old Secret Key (a new PC), a new Emergency
   Kit. On a PC that does not have the account, the account comes from its
-  server. An account on a server is changed there first; other devices then
-  sign in again with the new password. *Settings → Security → Recovery phrase → New
+  server. An account on a server is changed there first; on your other devices
+  enter the new password and choose **Changed it on another device?** *Settings → Security → Recovery phrase → New
   phrase…* replaces a phrase that was lost or seen.
 - **Importing a 2.x vault.** *Import* lists the 2.x vaults on this PC (or
   takes a `.vault.enc` file) and copies every entry with its history and
@@ -181,9 +182,20 @@ one or more vaults.
 **Not yet:** adding someone to a vault before they have an account (they
 make the account first, then you share), a company setup (an admin console,
 invites, recovery with an admin's approval), moving an entry from one vault
-to another, and *Sync when I unlock* (2.x had it; here you press **Sync**).
+to another. (Moving came in a later version, and so did *Sync when I unlock*
+and *Sync after every change*.)
 [SecretSpace for Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux)
 1.0.0 is the same release for Linux.
+
+## New in 6.0.1: syncs by itself
+
+- **A sync after every change.** Three seconds after you add, edit, archive, restore, delete, move or import something, SecretSpace syncs by itself. It does so quietly: only the *Synced* time moves on. *Settings → Sync and server → Sync after every change*, on until you turn it off, on this PC only.
+- **It never asks in the middle of your work.** When the same entry was changed on two devices, the question waits until you press **Sync**. When the server cannot be reached, the status says *Not synced yet, will try again*, and SecretSpace tries again every five minutes and after the next unlock.
+- **No edit is lost to a sync.** Something you saved while a sync was running could be overwritten by what the sync brought. That is fixed for every sync, also the one behind the button.
+- **Log out of this device** takes the place of *Delete this account* for an account on a server (*Settings → Backup and export*). It syncs first. If something is only on this PC, it says what would be lost before anything is removed. The account stays on your server and on your other devices.
+- **Changed your master password on another device?** After a wrong master password the login screen offers **Changed it on another device?**: enter the new one, and SecretSpace gets it from your server. You no longer have to remove the account and sign in again.
+
+The server stays on 6.0.0 and the browser extension on 5.4.0.
 
 ## New in 6.0.0: a login for one server only
 
@@ -1392,6 +1404,8 @@ SecretSpace-Client-Windows/
     ├── accounts.py      3.0: account folders, unlock, password change, Emergency Kit
     ├── account_sync.py  3.0: the account on a server (API v2): connect, sync, sign in
     ├── account_sync_ui.py  3.0: its screens (Set up, Sync, Sign in from a server)
+    ├── auto_sync.py     when a sync starts by itself (Sync after every change)
+    ├── logout_ui.py     Log out of this device
     ├── secret_store.py  3.0: how this PC keeps the Secret Key (DPAPI)
     ├── bip39_words.py   the BIP39 word list for the recovery phrase
     ├── importers.py     CSV/JSON parsing from other password managers
@@ -1447,14 +1461,36 @@ key for and never sees your master password, your Secret Key or a vault key.
   uploaded.
 - **Every other device:** *Sign in from a server* on the login screen:
   the address, your username and master password, and — once per device —
-  the Secret Key from your Emergency Kit. After that, **Sync** on any
-  device.
+  the Secret Key from your Emergency Kit.
 
-Sync is by hand: press **Sync**. It covers every vault of the account.
+**When it syncs.** By itself, three seconds after the last change you made
+*(6.0.1)*, and whenever you press **Sync**. Either covers every vault of the
+account. *Settings → Sync and server* has two switches, both for this PC only:
+*Sync after every change* (on until you turn it off) and *Sync when I unlock*
+(off until you turn it on), which also brings what your other devices changed.
+A sync that starts by itself says nothing and asks nothing: a question about a
+conflict waits until you press **Sync**. When the server refuses the login,
+SecretSpace says so once and does not try again by itself until the next unlock
+or until you press **Sync**.
 
 **Offline.** The account and its vaults are files on this PC. You can open
 them, read and copy passwords and make changes with no network at all; the
-changes go up at the next Sync.
+changes go up at the next sync. With *Sync after every change* the status
+next to your account's name says *Not synced yet, will try again*, and SecretSpace tries
+every five minutes while it is unlocked, and after the next unlock.
+
+**Log out of this device** *(6.0.1)*. *Settings → Backup and export → Log out…*
+removes an account that is on a server from this PC. It asks for the master
+password, syncs, and compares every vault with the server's. Is something only
+on this PC, or did the sync fail, then it says what would be lost and removes
+nothing until you choose **Log out anyway**. To come back, *Sign in from a
+server* with your Secret Key.
+
+**The master password was changed on another device** *(6.0.1)*. This PC still
+knows the old one. Enter the new one, and after the refusal choose **Changed
+it on another device?**: SecretSpace gets the change from your server. What
+you had not synced yet is still there and goes up afterwards. If the account
+was recovered with its 12 words and got a new Secret Key, it asks for that too.
 
 Sync merges per entry. A change made on only one device is taken
 silently — there is nothing to decide. Only when the **same entry changed on
@@ -1529,8 +1565,9 @@ signing key never leaves the device; the server has only its public half.
 
 Change it as usual in *Settings → Security → Master password → Change…*. The server
 must be reachable: the account is changed there in the same step, and if it
-cannot be reached nothing changes. Your other devices then sign in again
-with the new password. The Secret Key and the recovery phrase stay the same.
+cannot be reached nothing changes. On your other devices enter the new
+password on the login screen, then choose **Changed it on another device?**
+*(6.0.1)*. The Secret Key and the recovery phrase stay the same.
 
 ### Deleting is archiving
 

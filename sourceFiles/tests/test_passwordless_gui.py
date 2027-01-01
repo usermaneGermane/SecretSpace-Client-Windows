@@ -66,13 +66,12 @@ def test_a_new_entry_saves_without_a_password(app, frame_modal, no_questions):
     assert [a["password"] for a in on_disk if a["site"] == "Forum"] == [""]
 
 
-def test_the_name_is_still_needed(app, frame_modal, no_questions):
+def test_the_name_is_still_needed(app, frame_modal, no_questions, error_boxes):
     before = len(personal(app)["accounts"])
     top = dialogs.account_dialog(app, None)
     save_button(top.form).invoke()
     assert len(personal(app)["accounts"]) == before
-    assert "Name is required." in texts_of(top)
-    assert "Password is required." not in texts_of(top)
+    assert error_boxes == ["Name is required."]
 
 
 def test_an_edit_can_remove_the_password_and_keeps_the_old_one(

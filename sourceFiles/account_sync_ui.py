@@ -17,8 +17,9 @@ from tkinter import filedialog
 import account_crypto
 import account_sync
 import accounts
+import lockout
 import sync_client
-from sync_ui import _in_background, _still_open, _finish, conflict_dialog
+from sync_ui import _in_background, _still_open, conflict_dialog
 from theme import T, SP, F, MUTED, GREEN, DANGER
 from widgets import (MessageLabel, ghost_button, accent_button, field, note,
                      dialog_shell)
@@ -27,7 +28,13 @@ from widgets import (MessageLabel, ghost_button, accent_button, field, note,
 # ==========================================================================
 # The Sync button
 # ==========================================================================
-def run_sync(app, offline_hint="", register_again=False):
+#: How a sync ended (auto_sync.finished): everything is in step;
+#: the server was not there; something is left that needs the user.
+DONE, LATER, STOPPED = "done", "later", "stopped"
+
+
+def run_sync(app, offline_hint="", register_again=False, quiet=False,
+             then=None):
     """
     One press of Sync: log in once, make the list of vaults the same here
     and on the server (account_sync.reconcile_vaults), then sync each vault
@@ -37,6 +44,14 @@ def run_sync(app, offline_hint="", register_again=False):
     shown instead of the error when the server cannot be reached, and a
     conflict is left for a press of Sync: nobody asked for a question.
     ``register_again``: the user said so (ask_register_again).
+    ``quiet``: started by itself after a change (auto_sync). It says nothing
+    when it went well or the server is not there, asks nothing, and says
+    anything else once.
+    ``then(outcome, message)``: called at the end instead of saying it. Not
+    called when the account was locked meanwhile.
+
+    The user goes on working meanwhile: what is saved while the sync asks
+    the server is kept, here and on disk (AccountSync, gui._with_disk).
 
     A vault that fails does not stop the others (SEC-64): it is left alone
     for the rest of this sync, and named with the reason at the end.
@@ -49,10 +64,11 @@ def run_sync(app, offline_hint="", register_again=False):
     if getattr(app, "_syncing", False):
         return app.toast("A sync is already running")
     app._syncing = True
-    app.toast("Syncing…")
+    if not quiet and then is None:
+        app.toast("Syncing…")
     account = app.account
     attempt = {"session": getattr(app, "_session", 0),
-               "offline_hint": offline_hint}
+               "offline_hint": offline_hint, "quiet": quiet, "then": then}
 
     def work():
         server = account_sync.logged_in(account, register_again=register_again)
@@ -68,6 +84,8 @@ def run_sync(app, offline_hint="", register_again=False):
         server, changes, vault_ids = payload
         if not _still_open(app, attempt):
             return _logout_in_background(server)
+        if getattr(app, "auto_sync", None) is not None:
+            app.auto_sync.logged_in()
         app.load_vaults()               # vaults that just arrived, or left
         # "skip": vaults nothing more is done with in this sync. One whose key
         # is not to be trusted must not have anything sent under it.
@@ -113,7 +131,7 @@ def check_membership(app):
         app._syncing = False
         if removed:
             app.load_vaults()
-            app.refresh_account_list()
+            _refresh(app)
             app.toast("No longer shared with you, so removed from this "
                       "device: " + ", ".join(removed), "warn")
 
@@ -125,18 +143,62 @@ def check_membership(app):
                    done, on_error=failed)
 
 
+def _refresh(app):
+    """The list after a sync; the open entry only when it changed."""
+    getattr(app, "refresh_after_sync", app.refresh_account_list)()
+
+
+def _asks(attempt) -> bool:
+    """May this sync put a question to the user? One that started by itself
+    leaves it for a press of Sync."""
+    return not (attempt.get("offline_hint") or attempt.get("quiet"))
+
+
+def _end(app, attempt, message, kind="info", outcome=DONE):
+    """The end of every sync: what it says, the "Synced 07:31" line, and
+    what the automatic one does next."""
+    app._syncing = False
+    auto = getattr(app, "auto_sync", None)
+    if attempt.get("quiet"):
+        if kind != "info" and outcome != LATER and auto is not None:
+            auto.say(message)
+    elif attempt.get("then") is None:
+        app.toast(message, kind)
+    finished = getattr(app, "sync_finished", None)
+    if finished is not None:
+        finished(kind)
+    if auto is not None:
+        auto.finished(outcome, kind == "info")
+    if attempt.get("then") is not None:
+        attempt["then"](outcome, message)
+
+
 def _failed(app, attempt, error):
-    if attempt.get("offline_hint") and isinstance(
-            error, sync_client.ServerUnreachable):
-        return _finish(app, attempt["offline_hint"], "warn")
-    if isinstance(error, account_sync.LoginForgotten) \
-            and not attempt.get("offline_hint"):
-        _finish(app, "Not synced: the server does not know this account's "
-                     "login any more", "warn")
+    if isinstance(error, (account_sync.LoginFailed,
+                          account_sync.LoginForgotten)) \
+            and getattr(app, "auto_sync", None) is not None:
+        app.auto_sync.refused()
+    if isinstance(error, sync_client.ServerUnreachable):
+        return _end(app, attempt, attempt.get("offline_hint") or str(error),
+                    "warn" if attempt.get("offline_hint") else "error", LATER)
+    if isinstance(error, account_sync.LoginForgotten) and _asks(attempt):
+        then = attempt.get("then")
+        if then is None:
+            _end(app, attempt, "Not synced: the server does not know this "
+                 "account's login any more", "warn", STOPPED)
+        else:
+            app._syncing = False
         if ask_register_again(app) and app.account is not None:
-            run_sync(app, register_again=True)
+            run_sync(app, register_again=True, then=then)
+        elif then is not None and app.account is not None:
+            then(STOPPED, "The server does not know this account's login any "
+                 "more.")
         return
-    _finish(app, str(error), "error")
+    # Another device was faster twice in a row: nothing is wrong, and a later
+    # sync merges what both did.
+    _end(app, attempt, str(error), "error",
+         LATER if attempt.get("quiet") and isinstance(
+             error, sync_client.Conflict409) else STOPPED)
 
 
 def ask_register_again(app) -> bool:
@@ -183,7 +245,7 @@ def _convert_step(app, run, attempt):
                and account.vault_role(v) == accounts.ROLE_OWNER]
     if not waiting:
         return _upgrade_step(app, run, attempt)
-    local = {v: app.vaults[v] for v in waiting}
+    local = dict.fromkeys(waiting)      # as they are saved on this device
 
     def done(converted):
         if not _still_open(app, attempt):
@@ -215,8 +277,8 @@ def _upgrade_step(app, run, attempt):
                and account.vault_record(v).get("on_server")
                and not account.vault_record(v).get("gone_from_server")]
     if not waiting:
-        return _all_done(app, run)
-    local = {v: app.vaults[v] for v in waiting}
+        return _all_done(app, run, attempt)
+    local = dict.fromkeys(waiting)
 
     def done(upgraded):
         if not _still_open(app, attempt):
@@ -226,11 +288,11 @@ def _upgrade_step(app, run, attempt):
         run["upgraded"] = [app.vault_name(v) for v in upgraded]
         run["check"] = [app.vault_name(v) for v in waiting
                         if account.vault_record(v).get("check_members")]
-        _all_done(app, run)
+        _all_done(app, run, attempt)
 
     _in_background(app, lambda: account_sync.upgrade_vaults(
         account, run["server"], local), done,
-        on_error=lambda e: _all_done(app, run)
+        on_error=lambda e: _all_done(app, run, attempt)
         if _still_open(app, attempt) else _logout_in_background(run["server"]))
 
 
@@ -239,7 +301,8 @@ def _sync_step(app, run, attempt, vault_id, retry_allowed):
         if not _still_open(app, attempt):
             return _logout_in_background(run["server"])
         if isinstance(error, sync_client.Conflict409) and retry_allowed:
-            app.toast("The server moved on — merging again")
+            if _asks(attempt) and attempt.get("then") is None:
+                app.toast("The server moved on — merging again")
             return _sync_step(app, run, attempt, vault_id, retry_allowed=False)
         if isinstance(error, account_sync.NeedsNewerApp):
             run["too_new"].append(app.vault_name(vault_id))    # on with the rest
@@ -249,12 +312,14 @@ def _sync_step(app, run, attempt, vault_id, retry_allowed):
             run["failed"].append((app.vault_name(vault_id), str(error)))
             return _next_vault(app, run, attempt)
         _logout_in_background(run["server"])
-        app.refresh_account_list()
+        _refresh(app)
         _failed(app, attempt, error)
 
     def work():
+        # None: the vault as it is saved on this device, not the open one,
+        # which the user may be changing at this moment.
         session = account_sync.AccountSync(run["account"], run["server"], vault_id)
-        return session, session.prepare(app.vaults[vault_id])
+        return session, session.prepare(None)
 
     def prepared(payload):
         session, result = payload
@@ -263,7 +328,7 @@ def _sync_step(app, run, attempt, vault_id, retry_allowed):
         if not session.has_work():
             return _next_vault(app, run, attempt)
         choices = None
-        if result.conflicts and attempt.get("offline_hint"):
+        if result.conflicts and not _asks(attempt):
             run["skip"].add(vault_id)               # on with the rest
             run["undecided"].append(app.vault_name(vault_id))
             return _next_vault(app, run, attempt)
@@ -271,15 +336,17 @@ def _sync_step(app, run, attempt, vault_id, retry_allowed):
             choices = conflict_dialog(
                 app, result, app.vault_name(vault_id) if run["many"] else "")
             if choices is None:
+                if not _still_open(app, attempt):
+                    return _logout_in_background(run["server"])
                 _logout_in_background(run["server"])
-                app.refresh_account_list()
-                return _finish(
-                    app, "Sync cancelled — nothing changed" + (
+                _refresh(app)
+                return _end(
+                    app, attempt, "Sync cancelled — nothing changed" + (
                         f" in “{app.vault_name(vault_id)}”" if run["many"] else ""),
-                    "warn")
+                    "warn", STOPPED)
 
         def commit():
-            return session.commit(app.vaults[vault_id], choices)
+            return session.commit(None, choices)
 
         def committed(merged):
             if not _still_open(app, attempt):
@@ -300,12 +367,14 @@ def _sync_step(app, run, attempt, vault_id, retry_allowed):
     _in_background(app, work, prepared, on_error=failed)
 
 
-def _all_done(app, run):
+def _all_done(app, run, attempt=None):
+    attempt = attempt or {}
     _logout_in_background(run["server"])
-    app.refresh_account_list()
     changes, updated = run["changes"], run["updated"]
     converted = run.get("converted") or []
     upgraded = run.get("upgraded") or []
+    if not attempt.get("quiet") or updated or changes or converted or upgraded:
+        _refresh(app)
     # What was left out, each as its own sentence after the rest.
     left = [f"“{name}” was changed here and on another device — press Sync "
             "to choose what to keep" for name in run["undecided"]]
@@ -313,7 +382,7 @@ def _all_done(app, run):
     if not run["many"] and not changes and not converted and not upgraded \
             and not run["too_new"] and not left:
         # An account with only its personal vault: what phase 2 said.
-        return _finish(app, run["summary"] or "Already up to date")
+        return _end(app, attempt, run["summary"] or "Already up to date")
     parts = []
     if updated:
         parts.append(f"{len(updated)} vault{'s' if len(updated) != 1 else ''} "
@@ -342,7 +411,7 @@ def _all_done(app, run):
         parts.append("not on the server, kept on this PC only: " +
                      ", ".join(changes.gone) + " (see Vaults)")
         kind = "warn"
-    if run.get("check"):
+    if run.get("check") and _asks(attempt):
         parts.append("check the members of: " + ", ".join(run["check"]) +
                      " (see Vaults)")
         kind = "warn"
@@ -356,10 +425,11 @@ def _all_done(app, run):
         kind = "warn"
     if left:
         done = ["Synced — " + "; ".join(parts)] if parts else []
-        return _finish(app, ". ".join(s.rstrip(".") for s in done + left),
-                       "error" if run["failed"] else "warn")
-    _finish(app, "Synced — " + "; ".join(parts) if parts else "Already up to date",
-            kind)
+        return _end(app, attempt, ". ".join(s.rstrip(".") for s in done + left),
+                    "error" if run["failed"] else "warn", STOPPED)
+    _end(app, attempt,
+         "Synced — " + "; ".join(parts) if parts else "Already up to date",
+         kind, STOPPED if run["too_new"] else DONE)
 
 
 def plain_http_ok(app, url) -> bool:
@@ -498,6 +568,9 @@ def server_dialog(app, on_done=None):
 def forget_server(app):
     """Stop syncing this account from this device. The server keeps its copy."""
     app.account.set_server(None)
+    if getattr(app, "auto_sync", None) is not None:
+        app.auto_sync.locked()          # nothing waits for that server now
+        app.show_sync_status()
     app.toast("This PC no longer syncs the account. The server's copy is kept.")
 
 
@@ -587,3 +660,160 @@ def sign_in_dialog(app):
     pw_entry.bind("<Return>", lambda e: sign_in())
     top.bind("<Escape>", lambda e: top.destroy())
     app._fit_modal(top)
+
+
+# ==========================================================================
+# The login screen: the master password was changed on another device
+# ==========================================================================
+def new_password_dialog(app, username):
+    """
+    "Changed it on another device?", offered after a wrong master password:
+    the account's new keyset comes from the server it is stored with
+    (account_sync.sign_in_again). The address is shown, so the user sees
+    where the login goes.
+    """
+    server = accounts.server_of(username)
+    if not server:
+        return
+    needs = accounts.secret_needs(username)
+    top = app._modal("New master password from another device", 540, 480)
+    shell = dialog_shell(
+        top, "New master password from another device",
+        f"SecretSpace gets it from your server: {server['url']}. This needs a "
+        "connection to the server once.")
+    wrap = shell.body
+    new_entry = field(wrap, "New master password", show="•")
+    old_entry = None
+    state = {"busy": False, "key": None}
+
+    def ask_key(label, why):
+        """The field for a Secret Key from the Emergency Kit."""
+        state["key"] = field(wrap, label, placeholder="A4-XXXXX-XXXXX-…")
+        state["key"].bind("<Return>", lambda e: go())
+        note(wrap, why, shell.text_width, size=T.caption, pady=(SP.s, 0))
+
+    if needs == accounts.OLD_PASSWORD:
+        old_entry = field(wrap, "Old master password", show="•")
+    if needs != accounts.NOTHING:
+        ask_key(
+            "Or your Secret Key (from the Emergency Kit)"
+            if old_entry else "Secret Key (from the Emergency Kit)",
+            "The Secret Key stored on this PC opens with your old "
+            "master password. If you do not know that any more, enter the "
+            "Secret Key instead." if old_entry else
+            "This PC cannot read the Secret Key it stored.")
+    status = MessageLabel(wrap, text="", font=F(T.small), text_color=DANGER,
+                          wraplength=shell.text_width, justify="left", anchor="w")
+    status.pack(anchor="w", fill="x", pady=(SP.m, 0))
+
+    def tell(text, color=DANGER):
+        if top.winfo_exists():
+            status.configure(text=text, text_color=color)
+
+    def go(convert=False, register_again=False):
+        if state["busy"]:
+            return
+        new = new_entry.get()
+        old = old_entry.get() if old_entry else ""
+        key = state["key"].get().strip() if state["key"] else ""
+        if not new:
+            return tell("Enter the new master password.")
+        if needs != accounts.NOTHING and not (old or key):
+            return tell("Enter your old master password, or your Secret Key."
+                        if old_entry else "Enter your Secret Key.")
+        if key:
+            try:
+                account_crypto.parse_secret_key(key)
+            except ValueError as e:
+                return tell(str(e))
+        wait = lockout.remaining(username)
+        if old_entry and not key and wait:
+            return tell(f"Too many attempts. Try again in {wait} second(s).")
+        if not app._hold_account(username):
+            return tell("This account is in use: open in another SecretSpace "
+                        "window, or by the command line.")
+        state["busy"] = True
+        tell("Asking your server…", MUTED)
+        session = getattr(app, "_session", 0)
+
+        def current():
+            """Did nobody open an account meanwhile?"""
+            state["busy"] = False
+            return app.account is None and \
+                getattr(app, "_session", 0) == session
+
+        def work():
+            account = account_sync.sign_in_again(
+                username, new, old, key or None, convert, register_again)
+            return account, account.load_vault()
+
+        def done(payload):
+            account, loaded = payload
+            if not current():
+                return
+            top.destroy()
+            lockout.reset(username)
+            app.open_account(account, loaded, new)
+            run_sync(app)               # what was changed here meanwhile
+
+        def failed(e):
+            if not current():
+                return
+            app._release_account()
+            if not top.winfo_exists():
+                return
+            if isinstance(e, accounts.NeedsConversion):
+                import conversion_ui    # late: it imports this module's users
+                tell("")
+                if conversion_ui.ask_conversion(app, username, on_server=True):
+                    go(convert=True, register_again=register_again)
+                return
+            if isinstance(e, account_sync.LoginForgotten):
+                tell("")
+                if ask_register_again(app):
+                    go(convert, register_again=True)
+                return
+            if isinstance(e, account_sync.OldPasswordWrong):
+                lockout.record_failure(username)
+                text = "The old master password is not right."
+            elif isinstance(e, accounts.SecretKeyNeeded):
+                reason = getattr(e, "reason", "")
+                text = (f"{reason} Unlock it and try again, or enter the "
+                        "Secret Key from your Emergency Kit." if reason else
+                        "This PC cannot read the Secret Key it stored. Enter "
+                        "it from your Emergency Kit.")
+            elif isinstance(e, account_sync.LoginFailed):
+                text = str(e)
+                if "Wrong username" in text:
+                    text = "Your server does not accept this new master " \
+                        "password" + (" with this Secret Key." if key else ".")
+                    if state["key"] is None:
+                        # A recovery on a device that could not read the old
+                        # Secret Key made a new one.
+                        status.pack_forget()
+                        ask_key("Secret Key (from the Emergency Kit)",
+                                "Only if the account was recovered with its "
+                                "12 words: it may have a new Secret Key since "
+                                "then.")
+                        status.pack(anchor="w", fill="x", pady=(SP.m, 0))
+                        app._fit_modal(top)
+            elif isinstance(e, sync_client.ServerUnreachable):
+                text = ("Your server cannot be reached. Check that this PC is "
+                        "on the server's network or VPN, then try again.")
+            else:
+                text = str(e)
+            if "Nothing was changed" not in text:
+                text = text.rstrip() + " Nothing on this PC was changed."
+            tell(text)
+
+        _in_background(app, work, done, on_error=failed)
+
+    ghost_button(shell.buttons, "Cancel", top.destroy, width=110).pack(side="left")
+    accent_button(shell.buttons, "Unlock", go, width=140).pack(side="right")
+    for box in (new_entry, old_entry):
+        if box is not None:
+            box.bind("<Return>", lambda e: go())
+    top.bind("<Escape>", lambda e: top.destroy())
+    top.after(200, lambda: new_entry.winfo_exists() and new_entry.focus())
+    app._fit_modal(top)
+    return top

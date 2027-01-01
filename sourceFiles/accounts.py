@@ -36,10 +36,12 @@ The cryptography is account_crypto; this module is files and lifecycle.
 """
 
 import json
+import functools
 import hashlib
 import os
 import re
 import shutil
+import threading
 
 import account_crypto
 import legacy_names
@@ -250,6 +252,12 @@ def account_format(username: str) -> int:
 def _write_raw(username: str, raw: dict) -> None:
     _write_text(_path(username, ACCOUNT_FILE),
                 json.dumps(raw, indent=2, sort_keys=True))
+    _info_writes[username.lower()] = _info_writes.get(username.lower(), 0) + 1
+
+
+#: How often this program wrote each account.json: how an open account knows
+#: that another object (a sync from before a lock) did (Account.fresh_info).
+_info_writes = {}
 
 
 def _write_info(username: str, info: dict, keyset: dict) -> dict:
@@ -362,6 +370,14 @@ class VaultFile:
     def has_file(self) -> bool:
         return os.path.exists(self.path)
 
+    def stored(self):
+        """The file as it is written, still encrypted, or None: every save
+        makes it another one, so two of these tell whether it was saved."""
+        try:
+            return _read_text(self.path)
+        except (OSError, ValueError):
+            return None
+
     @property
     def can_write(self) -> bool:
         """May this account change the vault (owner or editor), and does
@@ -449,6 +465,37 @@ class VaultFile:
 # ---------------------------------------------------------------------------
 # An open account
 # ---------------------------------------------------------------------------
+_locks = {}
+_locks_guard = threading.Lock()
+
+
+def files_lock(username: str):
+    """
+    Held while an account's files are read, changed and written back. A sync
+    works on its own thread while the user goes on in the window: without it
+    one of the two would write back what it read before the other wrote. Per
+    username, so an account locked and unlocked again shares it with a sync
+    from before. Never held while a server is asked.
+    """
+    with _locks_guard:
+        return _locks.setdefault(username.lower(), threading.RLock())
+
+
+def _with_lock(method):
+    """An Account method that reads, changes and writes account.json."""
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with self.lock:
+            self.fresh_info()
+            return method(self, *args, **kwargs)
+    return locked
+
+
+class AccountClosed(RuntimeError):
+    """The account was locked or removed from this PC while a sync was still
+    running: what that sync would write now is left out."""
+
+
 class Account:
     """An unlocked account: its keys in memory, its files on disk."""
 
@@ -456,7 +503,12 @@ class Account:
                  login_key: bytes = None, old_login_key: bytes = None,
                  login_seed: bytes = None):
         self.username = username
+        self.lock = files_lock(username)
+        # Set at a lock (:meth:`close`): this object is not the open account
+        # any more, and what it knows may be older than what is on disk.
+        self.closed = False
         self.info = info
+        self._info_seen = None          # (_info_writes when it was read)
         self.keyset = keyset
         self._secret = secret
         # What logs this account in to its server (account_sync). Derived at
@@ -482,9 +534,32 @@ class Account:
         # ... and the port of its admin page, 0 = off (None = not asked).
         self.server_admin_port = None
 
+    def close(self) -> None:
+        """The account was locked, or is about to be removed: a sync still
+        running with this object changes no vault here any more."""
+        with self.lock:
+            self.closed = True
+
+    @_with_lock
+    def change_info(self, **fields) -> None:
+        """Set these fields of account.json, whatever else changes in it."""
+        self.save_info(dict(self.info, **fields))
+
     def save_info(self, info: dict) -> None:
         """``info`` into account.json (and as :attr:`info`, once written)."""
         self.info = _write_info(self.username, info, self.keyset)
+        self._info_seen = _info_writes.get(self.username.lower())
+
+    def fresh_info(self) -> dict:
+        """:attr:`info`, read again when something else than this object
+        wrote it, so that is not written away. With :attr:`lock` held."""
+        written = _info_writes.get(self.username.lower())
+        if self.closed or (
+                self._info_seen != written
+                and os.path.exists(_path(self.username, ACCOUNT_FILE))):
+            self.reload_info()
+            self._info_seen = written
+        return self.info
 
     def reload_info(self) -> None:
         """account.json as it is now: another program may have changed it."""
@@ -540,6 +615,7 @@ class Account:
         except (KeyError, CryptoError):
             return None
 
+    @_with_lock
     def remember_contact(self, username: str, public_key: bytes,
                          signing_key: bytes, verified: bool,
                          mlkem_public: bytes = None,
@@ -565,6 +641,7 @@ class Account:
         found = self._extra().get(vault_id, {}).get("confirmed_members")
         return dict(found) if isinstance(found, dict) else {}
 
+    @_with_lock
     def confirm_member(self, vault_id: str, username: str,
                        fingerprint: str) -> None:
         """The user saw this fingerprint and wants them in this vault."""
@@ -573,6 +650,7 @@ class Account:
         kept[username] = fingerprint
         self.mark_vault(vault_id, confirmed_members=kept)
 
+    @_with_lock
     def keep_confirmed(self, vault_id: str, names) -> None:
         """Whoever is not in ``names`` is no member any more: should they
         come back, the user is asked again."""
@@ -624,6 +702,7 @@ class Account:
         goes by :attr:`pq_keys_seen`, which never goes back.)"""
         return self.info.get("pq_published") is True
 
+    @_with_lock
     def set_pq_published(self, published: bool) -> None:
         if self.pq_published != bool(published) \
                 or (published and not self.pq_keys_seen):
@@ -674,6 +753,7 @@ class Account:
         hold the old keyset and login key."""
         return bool((self.info.get("convert") or {}).get("server"))
 
+    @_with_lock
     def server_converted(self) -> None:
         """The server holds the converted account (told by this device, or
         found so because another device was first)."""
@@ -878,12 +958,15 @@ class Account:
                    for v, r in self._extra().items() if v != except_id)
 
     def _write_vaults(self, extra: dict, keys_seen: dict = None) -> None:
+        if self.closed:
+            raise AccountClosed("The account was locked meanwhile.")
         info = dict(self.info)
         info["vaults"] = extra
         if keys_seen is not None:
             info["vault_keys_seen"] = keys_seen
         self.save_info(info)
 
+    @_with_lock
     def create_vault(self, name: str) -> VaultFile:
         """
         A further vault, empty, on this device. Its key is random and kept
@@ -907,6 +990,7 @@ class Account:
         self._vault_keys[made.hex] = key
         return made
 
+    @_with_lock
     def renew_vault(self, vault_id: str) -> VaultFile:
         """
         This device's copy of a vault as a new vault: a new id, a new key,
@@ -936,6 +1020,7 @@ class Account:
         old.remove_files()
         return made
 
+    @_with_lock
     def adopt_vault(self, vault_id: str, wrapped_key: str, sealed_name: str,
                     role: str = ROLE_OWNER, key_generation: int = 0,
                     members: int = 1) -> VaultFile:
@@ -972,6 +1057,7 @@ class Account:
         self._vault_keys[vault_id] = key
         return self.vault_file(vault_id)
 
+    @_with_lock
     def rekey_vault(self, vault_id: str, wrapped_key: str, generation: int) -> None:
         """
         The vault has a new key (a member was removed, here or by another
@@ -1020,6 +1106,7 @@ class Account:
         if base is not None and origin:
             new.save_base(base, origin)
 
+    @_with_lock
     def rename_vault(self, vault_id: str, name: str, pending: bool = True) -> None:
         """``pending`` marks a name the server has not been told yet."""
         name = clean_vault_name(name)
@@ -1034,6 +1121,7 @@ class Account:
         extra[vault_id] = record
         self._write_vaults(extra)
 
+    @_with_lock
     def mark_vault(self, vault_id: str, **flags) -> None:
         """Set on_server / gone_from_server / rename_pending for a vault. An
         owner's vault stays marked ``was_owner`` whatever the role becomes."""
@@ -1047,6 +1135,7 @@ class Account:
         extra[vault_id] = record
         self._write_vaults(extra)
 
+    @_with_lock
     def delete_vault(self, vault_id: str) -> None:
         """Forget a further vault on this device: its record and its files.
         The caller has checked the password (and told the server first)."""
@@ -1088,6 +1177,7 @@ class Account:
         found = self.info.get("server")
         return found if isinstance(found, dict) and found.get("url") else None
 
+    @_with_lock
     def set_server(self, url, ca_file: str = "") -> None:
         """
         Remember the server (None forgets it). account.json only.
@@ -1131,6 +1221,7 @@ class Account:
         (account_sync.LoginForgotten)."""
         return _login_known(self.info, url)
 
+    @_with_lock
     def note_login_known(self, url: str) -> None:
         """This server has the login's public key. Never forgotten, also when
         the account leaves the server and comes back."""
@@ -1176,15 +1267,15 @@ class Account:
             account_crypto.ARGON2_LANES)
         if before_write is not None:
             before_write(sealed, login, seed)
-        info = dict(self.info)
         # Under the password scheme the stored Secret Key is sealed with the
         # password too; DPAPI does not care, but re-protecting is harmless.
-        info["secret_key"] = secret_store.protect(self._secret, self.username,
-                                                  new_password)
-        _write_text(_path(self.username, KEYSET_FILE), sealed)
-        self.save_info(info)
+        record = secret_store.protect(self._secret, self.username, new_password)
+        with self.lock:                 # (not while the server was asked)
+            _write_text(_path(self.username, KEYSET_FILE), sealed)
+            self.change_info(secret_key=record)
         self.login_key, self.login_seed = login, seed
 
+    @_with_lock
     def set_recovery(self, sealed_recovery: str) -> None:
         """A new recovery copy made on this device (a new phrase); the old
         copy is replaced, not kept -- a .bak of it would still open with the
@@ -1194,6 +1285,7 @@ class Account:
             account_crypto.sign_recovery(self.keyset, self.username,
                                          sealed_recovery)))
 
+    @_with_lock
     def take_recovery(self, sealed_recovery, signature) -> None:
         """The recovery copy the server has, as far as it can be believed
         (:func:`_receive_recovery`)."""
@@ -1679,6 +1771,41 @@ def stored_secret(username: str, password: str) -> bytes:
         return secret_store.unprotect(info.get("secret_key"), username, password)
     except (secret_store.Unavailable, CryptoError):
         raise SecretKeyNeeded(username) from None
+
+
+def server_of(username: str):
+    """{"url", "ca_file"} of the server an account of this PC is on, or None;
+    also while it is locked."""
+    try:
+        found = _read_any_info(username).get("server")
+    except (ValueError, OSError):
+        return None
+    return found if isinstance(found, dict) and found.get("url") else None
+
+
+#: How this device can get at an account's stored Secret Key while the
+#: account is locked (:func:`secret_needs`).
+NOTHING, OLD_PASSWORD, KIT = "nothing", "old password", "kit"
+
+
+def secret_needs(username: str) -> str:
+    """NOTHING: this Windows user can read it. OLD_PASSWORD: it is sealed
+    under the master password that opened the account here last. KIT: it cannot
+    be read at all, so it must be typed from the Emergency Kit."""
+    try:
+        record = _read_any_info(username).get("secret_key")
+    except (ValueError, OSError):
+        return KIT
+    scheme = record.get("scheme") if isinstance(record, dict) else None
+    if scheme == secret_store.SCHEME_PASSWORD:
+        return OLD_PASSWORD
+    if scheme != secret_store.SCHEME_DPAPI:
+        return KIT
+    try:
+        secret_store.unprotect(record, username, "")
+        return NOTHING
+    except (secret_store.Unavailable, CryptoError):
+        return KIT
 
 
 def adopt_from_server(username: str, me: dict, keyset: dict, secret: bytes,

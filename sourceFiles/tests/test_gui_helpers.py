@@ -134,6 +134,26 @@ def test_a_dialog_grows_with_its_message(window, fits, now, monkeypatch):
     assert asked == now
 
 
+def test_an_error_is_a_box_and_a_status_stays_in_the_dialog(monkeypatch):
+    """SEC-104: under the last field of a long form it was missed."""
+    import widgets
+    written, grown, boxes = [], [], []
+    monkeypatch.setattr(widgets.ctk.CTkLabel, "configure",
+                        lambda self, require_redraw=False, **k: written.append(k))
+    monkeypatch.setattr(widgets, "grow_modal", grown.append)
+    monkeypatch.setattr(widgets, "error_box",
+                        lambda form, text: boxes.append((form, text)))
+    label = object.__new__(widgets.MessageLabel)
+    label.winfo_toplevel = lambda: "form"
+    label.cget = lambda name: widgets.DANGER
+    label.configure(text="Asking…", text_color=widgets.MUTED)
+    assert written[-1]["text"] == "Asking…" and grown == ["form"] and not boxes
+    label.configure(text="Address: no")                 # red by default
+    assert written[-1]["text"] == "" and boxes == [("form", "Address: no")]
+    label.configure(text="")
+    assert len(boxes) == 1 and len(grown) == 1
+
+
 def test_every_dialog_that_shows_what_a_server_said_can_grow():
     import inspect
     import account_sync_ui

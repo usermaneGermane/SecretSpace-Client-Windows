@@ -104,8 +104,8 @@ def _password_step(app, opened):
     confirm_entry = app._field(wrap, "Confirm password", show="•")
     pw_entry.bind("<KeyRelease>", lambda e: update_strength(pw_entry.get()))
     if opened.server:
-        note(wrap, "Your other devices then sign in again with it (Sign in "
-             "from a server).", shell.text_width, size=T.caption, pady=(SP.m, 0))
+        note(wrap, "On your other devices enter it on the login screen, then "
+             "choose “Changed it on another device?”.", shell.text_width, size=T.caption, pady=(SP.m, 0))
     err = error_label(wrap, shell.text_width)
     busy = {"on": False}
 

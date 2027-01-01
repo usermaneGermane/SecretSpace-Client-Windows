@@ -455,28 +455,80 @@ def fit_modal(root, top):
 
 class MessageLabel(ctk.CTkLabel):
     """
-    What a dialog says under its fields: a refusal, a status. The dialog was
-    sized while it was empty, so the window grows with what it is told to
-    say (grow_modal); before 6.0 a long message was cut off. What has no
-    room on a low screen is said in a box of its own.
+    What a dialog has to say. An error (DANGER) is a box of its own over the
+    dialog: under the fields, at the bottom of a long form, it was easily
+    missed (SEC-104, 6.0.1). A status ("Asking the server…") stands under
+    the fields, and the window grows with it (grow_modal).
     """
 
     def configure(self, require_redraw=False, **kwargs):
+        text = kwargs.get("text")
+        error = bool(text) and \
+            kwargs.get("text_color", self.cget("text_color")) == DANGER
+        if error:
+            kwargs["text"] = ""             # nor the status from before
         super().configure(require_redraw=require_redraw, **kwargs)
-        text, top = kwargs.get("text"), self.winfo_toplevel()
-        if text and not grow_modal(top) and \
-                self.cget("text_color") == DANGER:      # not a "please wait"
-            message_box(top.master, top.title(), text)
+        if error:
+            error_box(self.winfo_toplevel(), text)
+        elif text:
+            grow_modal(self.winfo_toplevel())
+
+
+#: The heading of every error box.
+ERROR_TITLE = "That did not work"
+
+
+def error_box(form, message):
+    """An error over the dialog ``form``, one at a time. Closed, it gives the
+    dialog back as it was, with the cursor where it stood."""
+    before = getattr(form, "pm_error", None)
+    if before is not None and before.winfo_exists():
+        before.destroy()
+    try:
+        typing = form.focus_get()
+    except KeyError:
+        typing = None                       # a menu's, which has no widget
+    top = form.pm_error = message_box(form, ERROR_TITLE, message)
+    top.pm_message = message                # for the tests
+
+    def closed(event):
+        if event.widget is top and form.pm_error is top:
+            form.pm_error = None
+            form.after(10, back)
+
+    def back():
+        if not form.winfo_exists() or getattr(form, "pm_error", None):
+            return
+        if hasattr(form, "pm_width"):       # a dialog, not the main window
+            form.grab_set()
+        (typing if typing is not None and typing.winfo_exists()
+         else form).focus_set()
+    top.bind("<Destroy>", closed, add="+")
+    return top
+
+
+#: The message box's width, and the space around what is in it.
+MESSAGE_WIDTH = 340
+MESSAGE_PAD = SP.xl
 
 
 def message_box(root, title, message):
-    """Something to read, and Close."""
-    top = modal(root, title, CONFIRM_WIDTH, 200)
-    shell = dialog_shell(top, title)
-    note(shell.body, message, shell.text_width, color=TEXT, size=T.label,
-         pady=(SP.l, 0))
-    accent_button(shell.buttons, "Close", top.destroy, width=110).pack(
-        side="right")
+    """Something to read, and Close: small, and on one background, without
+    the header and footer bars of a dialog (the owner, 1 Jan 2027)."""
+    top = modal(root, title, MESSAGE_WIDTH, 120,
+                getattr(root, "pm_icon", None))
+    top.pm_fit_exact = True
+    box = ctk.CTkFrame(top, fg_color=BG, corner_radius=0, border_width=1,
+                       border_color=BORDER)
+    box.pack(fill="both", expand=True)
+    inner = ctk.CTkFrame(box, fg_color="transparent")
+    inner.pack(fill="both", expand=True, padx=MESSAGE_PAD, pady=SP.l)
+    width = MESSAGE_WIDTH - 2 * MESSAGE_PAD
+    note(inner, title, width, color=TEXT, size=T.lead).configure(
+        font=F(T.lead, "bold"))
+    note(inner, message, width, color=TEXT, size=T.label, pady=(SP.s, SP.l))
+    small_button(inner, "Close", top.destroy, width=84, accent=True).pack(
+        anchor="e")
     for key in ("<Return>", "<Escape>"):
         top.bind(key, lambda e: top.destroy())
     fit_modal(root, top)
@@ -550,7 +602,7 @@ def modal(root, title, w, h, icon_path=None):
     top = ctk.CTkToplevel(root, fg_color=BG)
     top.title(title)
     top.resizable(False, False)
-    top.pm_width = w
+    top.pm_width, top.pm_icon = w, icon_path
     root.update_idletasks()
     x = root.winfo_rootx() + (root.winfo_width() - w) // 2
     y = root.winfo_rooty() + (root.winfo_height() - h) // 2

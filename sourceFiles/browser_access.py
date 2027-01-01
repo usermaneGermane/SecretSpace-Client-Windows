@@ -120,8 +120,7 @@ def is_enabled(account) -> bool:
 
 
 def set_enabled(account, on: bool) -> None:
-    info = dict(account.info, browser_enabled=bool(on))
-    account.save_info(info)
+    account.change_info(browser_enabled=bool(on))
 
 
 # ---------------------------------------------------------------------------

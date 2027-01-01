@@ -76,14 +76,15 @@ def test_pairing_refuse(window, frame):
     assert got == [False]
 
 
-def test_the_master_password_window_for_a_2fa_code(window, frame):
+def test_the_master_password_window_for_a_2fa_code(window, frame,
+                                                   error_boxes):
     got, done = answers()
     built = dialogs.build_master_password(
         frame, "2FA code for the browser", "Chrome wants the 2FA code",
         "Give the code", lambda typed: typed == "right", done)
     built.password.insert(0, "wrong")
     built.ok.invoke()
-    assert got == [] and "Incorrect" in built.error.cget("text")
+    assert got == [] and "Incorrect" in error_boxes[-1]
     assert built.password.get() == ""                 # emptied for a retry
     built.password.insert(0, "right")
     built.ok.invoke()
@@ -103,7 +104,7 @@ PROPOSAL = {"name": "bank.example", "username": "me",
             "twins": []}
 
 
-def test_the_save_window(window, frame):
+def test_the_save_window(window, frame, error_boxes):
     got, done = answers()
     built = browser_ui.build_save(frame, "Chrome", "https://bank.example",
                                   PROPOSAL, done)
@@ -113,7 +114,7 @@ def test_the_save_window(window, frame):
     assert not any("secret" in w.cget("text") for w in _labels(frame))
     built.name.delete(0, "end")
     built.save.invoke()
-    assert got == [] and "name" in built.error.cget("text")
+    assert got == [] and "name" in error_boxes[-1]
     built.name.insert(0, "My bank")
     built.menu._dropdown_callback("Work")          # as a pick in the menu
     built.save.invoke()
