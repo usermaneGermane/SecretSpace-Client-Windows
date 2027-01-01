@@ -3,6 +3,7 @@ SEC-48: account.json keeps vault names, contacts and settings sealed; what a
 damaged file, a failed migration and an older file do.
 """
 
+import base64
 import json
 import os
 
@@ -71,18 +72,48 @@ SECRETS = ("Divorce", "bob", "fingerprint", "verified", "ai_", "browser",
            "wrapped", "public_key", "mode")
 
 
+def assert_hidden(text, box):
+    """No secret in the file's ``text``. Encrypted data is random letters, and
+    those spell "bob" now and then: in them, decoded, only whole secrets are
+    looked for, which chance does not write."""
+    info = json.loads(text)
+    for data in (info["sealed"]["nonce"], info["sealed"]["ciphertext"],
+                 info["secret_key"].get("blob")):
+        if data:
+            assert data in text
+            text = text.replace(data, "")
+            plain = base64.b64decode(data, validate=True)
+            for whole in ("Divorce papers", "bob-the-lawyer", "fingerprint", box):
+                assert whole.encode() not in plain, whole
+    for word in SECRETS + (box,):
+        assert word not in text, word
+
+
 # --- what the file shows -------------------------------------------------------
 def test_only_what_the_unlock_needs_is_readable(acc):
     info = raw()
     assert set(info) == READABLE and info["format"] == 3
     assert set(info["sealed"]) == {"v", "nonce", "ciphertext"}
-    text = content().decode()
-    for word in SECRETS + (acc.box,):
-        assert word not in text, word
+    assert_hidden(content().decode(), acc.box)
     again = accounts.unlock("alice", PW)
     assert again.info == acc.info
     assert again.vault_file(acc.box).name == "Divorce papers"
     assert again.contact("bob-the-lawyer")["verified"]
+
+
+def test_what_counts_as_hidden(acc):
+    """Random letters that spell a short word do; a secret that is only
+    encoded, or stands beside the encrypted data, does not."""
+    info = raw()
+    lucky = base64.b64encode(base64.b64decode("xbob") * 9).decode()
+    assert "bob" in lucky
+    assert_hidden(json.dumps(
+        dict(info, sealed=dict(info["sealed"], ciphertext=lucky))), acc.box)
+    encoded = base64.b64encode(json.dumps(acc.info).encode()).decode()
+    for bad in (dict(info, sealed=dict(info["sealed"], ciphertext=encoded)),
+                dict(info, server="bob")):
+        with pytest.raises(AssertionError):
+            assert_hidden(json.dumps(bad), acc.box)
 
 
 def test_a_field_nobody_thought_of_is_sealed(acc):
