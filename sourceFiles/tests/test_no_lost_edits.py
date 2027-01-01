@@ -421,7 +421,8 @@ def test_typing_on_while_real_syncs_run(window, monkeypatch):
         return real(self, *args, **kwargs)
     monkeypatch.setattr(account_sync.AccountServer, "_request", slow)
     elsewhere(window, lambda d: vault.add_account(d, "Theirs", "me", "x"))
-    root, typed, end = window.root, [], time.monotonic() + 60
+    # Long: late in the whole suite GitHub's machines took 2 s for one save.
+    root, typed, end = window.root, [], time.monotonic() + 300
 
     def step():
         if time.monotonic() > end or (len(typed) == 20

@@ -33,7 +33,7 @@ jobs:
         # the same thing the builder checks.
         run: python -c "import sys; sys.path.insert(0, 'sourceFiles'); import gui"
       - name: Run the tests
-        run: python -m pytest -q
+        run: python -m pytest -q --durations=20
 
   smoke:
     # The real app on the runner's desktop, from source, with a throwaway
