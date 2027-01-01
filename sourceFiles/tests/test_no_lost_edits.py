@@ -409,6 +409,9 @@ def test_a_late_login_and_the_next_unlock_write_the_same_file(window,
 def test_typing_on_while_real_syncs_run(window, monkeypatch):
     """Twenty saves while syncs run on their own thread, as in the app."""
     import sync_ui
+    # Without the one that follows a save by itself: after a pause its timer and
+    # the last step below are due together, and it would start as the loop ends.
+    account_sync.set_sync_after_change(window.account, False)
     monkeypatch.setattr(account_sync_ui, "_in_background",
                         sync_ui._in_background)
     real = account_sync.AccountServer._request
