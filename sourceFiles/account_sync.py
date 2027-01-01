@@ -1183,6 +1183,9 @@ class AccountSync:
         blob_there = remote is not None
         self.revision = revision
         self._fingerprint = sync_client.SyncSession.fingerprint(local_vault)
+        # For the base of a vault this account may only read (commit).
+        self._theirs = None if remote is None or self.file.can_write \
+            else copy.deepcopy(remote)
         self.first_push = not blob_there
         if not blob_there:
             remote = {"accounts": []}
@@ -1322,9 +1325,14 @@ class AccountSync:
             self.revision = self.server.put_vault(
                 self.file.hex, self.file.encrypt_for_server(merged),
                 self.revision)
+        # What a reader has of their own, from before they were one, never got
+        # to the server: the base must not say so, or a log out would lose it
+        # without a word.
+        agreed = self._theirs if self._theirs is not None and (
+            self.result.needs_push or self._log_out) else merged
         with self.account.lock:
             self._still_here()
-            self.file.save_base(merged, sync_client.base_origin_for(
+            self.file.save_base(agreed, sync_client.base_origin_for(
                 self.server.url, self.revision))
         return merged
 
@@ -1706,8 +1714,10 @@ def syncable_vaults(account: accounts.Account, server: AccountServer) -> list:
 # What is only on this device
 # ---------------------------------------------------------------------------
 #: Unsynced.why: changes of this device's own; a vault that never was on the
-#: server; one that is not there any more; one whose files do not tell.
+#: server; one that is not there any more; one whose files do not tell; one
+#: changed here before this account could only read it.
 CHANGED, NOT_THERE, GONE, UNKNOWN = "changed", "not there", "gone", "unknown"
+READ_ONLY = "read only"
 
 
 class Unsynced:
@@ -1724,8 +1734,9 @@ class Unsynced:
     @property
     def for_sync(self) -> bool:
         """Can a sync do something about it? Not for a vault that is gone
-        from the server: what happens to that one is the user's decision."""
-        return self.why != GONE
+        from the server: what happens to that one is the user's decision.
+        Nor for one that became read-only: the server takes nothing for it."""
+        return self.why not in (GONE, READ_ONLY)
 
     def __repr__(self):
         return f"<Unsynced {self.name!r} {self.why} {self.entries}>"
@@ -1781,7 +1792,12 @@ def _unsynced_vault(account, vault_id, name):
         gone = bool(record.get("gone_from_server"))
         if there and not gone and \
                 account.vault_role(vault_id) == accounts.ROLE_READER:
-            return None                 # nothing in it is this account's own
+            # Only what was changed here before it became read-only.
+            base = file.load_base() if file.has_file else None
+            own = None if base is None else \
+                _own_changes(file.decrypt(file.stored()), base)
+            return None if own is None else \
+                Unsynced(vault_id, name, READ_ONLY, own or None)
         if not file.has_file:
             if there and not gone and not file.personal \
                     and file.load_base() is None:

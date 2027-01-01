@@ -166,7 +166,7 @@ def test_with_the_secret_key_instead_of_the_old_password(locked,
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows only")
-def test_a_secret_key_this_windows_user_cannot_read(locked, monkeypatch):
+def test_a_secret_key_this_windows_user_cannot_read(locked, monkeypatch, error_boxes):
     def cannot(*_a, **_k):
         raise secret_store.Unavailable("another PC")
     monkeypatch.setattr(secret_store, "unprotect", cannot)
@@ -174,14 +174,14 @@ def test_a_secret_key_this_windows_user_cannot_read(locked, monkeypatch):
     top, fields = dialog(locked, NEW)
     assert len(fields) == 2
     press(top, "Unlock")
-    assert "Enter your Secret Key." in text_of(top)
+    assert "Enter your Secret Key." in (text_of(top) + " ".join(error_boxes))
     fields[1].insert(0, locked.kit)
     press(top, "Unlock")
     assert locked.account is not None
 
 
 @pytest.mark.parametrize("asks", [accounts.NOTHING, accounts.OLD_PASSWORD])
-def test_after_a_recovery_with_a_new_secret_key(window, monkeypatch, asks):  # noqa: F811,E501
+def test_after_a_recovery_with_a_new_secret_key(window, monkeypatch, asks, error_boxes):  # noqa: F811,E501
     """The other device could not read the Secret Key and made a new one. The
     one stored here is of no use then: the new one can be entered."""
     import recovery
@@ -205,8 +205,8 @@ def test_after_a_recovery_with_a_new_secret_key(window, monkeypatch, asks):  # n
     try_password(window, NEW)
     top, fields = dialog(window, NEW, PW)
     press(top, "Unlock")
-    assert "does not accept this new master password." in refused(window, top)
-    assert "Secret Key" in text_of(top)
+    assert "does not accept this new master password." in refused(window, error_boxes)
+    assert "Secret Key" in (text_of(top) + " ".join(error_boxes))
     fields = [w for w in everything(top) if isinstance(w, gui.ctk.CTkEntry)]
     fields[-1].insert(0, pending.secret_key_text)
     press(top, "Unlock")
@@ -215,15 +215,15 @@ def test_after_a_recovery_with_a_new_secret_key(window, monkeypatch, asks):  # n
 
 
 # --- it does not ------------------------------------------------------------------------
-def refused(window, top):                                       # noqa: F811
-    assert window.account is None and top.winfo_exists()
+def refused(window, error_boxes):                                       # noqa: F811
+    assert window.account is None and window.modals[-1].winfo_exists()
     assert not window._holding
-    text = text_of(top)
+    text = error_boxes[-1]
     assert "Nothing on this PC was changed." in text
     return text
 
 
-def test_three_ways_to_fail_say_three_things(locked, monkeypatch, server):  # noqa: F811,E501
+def test_three_ways_to_fail_say_three_things(locked, monkeypatch, server, error_boxes):  # noqa: F811,E501
     monkeypatch.setattr(secret_store, "default_scheme",
                         lambda: secret_store.SCHEME_PASSWORD)
     account = accounts.unlock("alice", PW)
@@ -233,11 +233,11 @@ def test_three_ways_to_fail_say_three_things(locked, monkeypatch, server):  # no
     try_password(locked, NEW)
     top, fields = dialog(locked, "not the new one", PW)
     press(top, "Unlock")
-    assert "does not accept this new master password." in refused(locked, top)
+    assert "does not accept this new master password." in refused(locked, error_boxes)
     fill_in(fields, (NEW, "not the old one"))
     failures = lockout.failures("alice")
     press(top, "Unlock")
-    assert "The old master password is not right." in refused(locked, top)
+    assert "The old master password is not right." in refused(locked, error_boxes)
     assert lockout.failures("alice") == failures + 1    # no way to guess it
     fill_in(fields, (NEW, PW))
     with monkeypatch.context() as away:
@@ -245,13 +245,13 @@ def test_three_ways_to_fail_say_three_things(locked, monkeypatch, server):  # no
             raise sync_client.ServerUnreachable("no route")
         away.setattr(sync_client.SyncClient, "_request", nobody)
         press(top, "Unlock")
-        assert "Your server cannot be reached." in refused(locked, top)
+        assert "Your server cannot be reached." in refused(locked, error_boxes)
     assert files(accounts.account_dir("alice")) == before
     press(top, "Unlock")                                # ... and then it works
     assert locked.account is not None
 
 
-def test_guessing_the_old_password_is_slowed_down(locked, monkeypatch):
+def test_guessing_the_old_password_is_slowed_down(locked, monkeypatch, error_boxes):
     monkeypatch.setattr(accounts, "secret_needs",
                         lambda name: accounts.OLD_PASSWORD)
     for _ in range(4):
@@ -261,7 +261,7 @@ def test_guessing_the_old_password_is_slowed_down(locked, monkeypatch):
     locked._offer_elsewhere("alice")
     top, _ = dialog(locked, NEW, "guess")
     press(top, "Unlock")
-    assert "Too many attempts." in text_of(top)
+    assert "Too many attempts." in (text_of(top) + " ".join(error_boxes))
 
 
 def test_a_forgotten_login_asks_as_the_sign_in_does(locked, monkeypatch):
@@ -311,9 +311,9 @@ def test_a_connection_that_breaks_after_the_password_was_taken(locked,
     assert accounts.unlock("alice", NEW)
 
 
-def test_in_use_elsewhere(locked, monkeypatch):
+def test_in_use_elsewhere(locked, monkeypatch, error_boxes):
     try_password(locked, NEW)
     top, _ = dialog(locked, NEW, PW)
     monkeypatch.setattr(locked, "_hold_account", lambda name: False)
     press(top, "Unlock")
-    assert locked.account is None and "in use" in text_of(top)
+    assert locked.account is None and "in use" in (text_of(top) + " ".join(error_boxes))

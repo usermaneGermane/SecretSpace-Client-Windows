@@ -561,6 +561,25 @@ def test_a_reader_has_nothing_of_its_own(server, device, team):    # noqa: F811
     assert account_sync.unsynced(bob) == []
 
 
+def test_what_a_reader_changed_before_is_named_at_log_out(
+        server, device, team):                                  # noqa: F811
+    """bob changed a shared vault, and may only read it before his sync."""
+    alice, bob, vault_id = team                                 # noqa: F811
+    device("b")
+    put_entry(bob, vault_id, "Bob's own")
+    device("a")
+    share(alice, vault_id, "bob", "reader")
+    device("b")
+    for _ in range(3):                          # it stays so, sync after sync
+        sync_all(bob)
+        left = account_sync.unsynced(bob)
+        assert [(one.why, one.entries) for one in left] == \
+            [(account_sync.READ_ONLY, 1)]
+        assert not left[0].for_sync             # nor does it start another one
+        assert [one.vault_id for one in account_sync.log_out(bob)] == \
+            [vault_id]
+
+
 def test_a_sync_that_outlives_its_account_writes_nothing(server, alice,
                                                          device):   # noqa: F811
     """Locked while the sync asked the server, and opened again: the late

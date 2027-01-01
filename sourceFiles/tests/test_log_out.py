@@ -92,9 +92,9 @@ def test_an_account_only_here_keeps_what_it_has(app):           # noqa: F811
     assert accounts.account_exists("alice")
 
 
-def test_what_the_dialog_says(out):
+def test_what_the_dialog_says(out, error_boxes):
     out.log_out(tick=False)
-    text = text_of(out.top)
+    text = (text_of(out.top) + " ".join(error_boxes))
     assert ("This removes the account and its vaults from this PC. They stay "
             "on your server and on your other devices. To come back you sign "
             "in with the server address, your master password and your Secret "
@@ -113,11 +113,11 @@ def test_the_kit_can_be_saved_from_the_dialog(out, monkeypatch):
     assert saved == [("alice", out.account.secret_key_text)]
 
 
-def test_a_wrong_password_does_nothing(out, monkeypatch):
+def test_a_wrong_password_does_nothing(out, monkeypatch, error_boxes):
     monkeypatch.setattr(account_sync_ui, "run_sync",
                         lambda *a, **k: pytest.fail("synced"))
     out.log_out(password="wrong")
-    assert "Incorrect master password." in text_of(out.top)
+    assert "Incorrect master password." in (text_of(out.top) + " ".join(error_boxes))
     assert accounts.account_exists("alice")
 
 
@@ -195,7 +195,7 @@ def test_no_exception_removes_anything(out, monkeypatch, error):
     assert len(out.asked) == 1 and still_here(out)
 
 
-def test_a_comparison_that_fails_removes_nothing(out, monkeypatch):
+def test_a_comparison_that_fails_removes_nothing(out, monkeypatch, error_boxes):
     real = account_sync._unsynced_vault
 
     def fails(account, vault_id, name):
@@ -211,7 +211,7 @@ def test_a_comparison_that_fails_removes_nothing(out, monkeypatch):
         raise RuntimeError("broken")
     monkeypatch.setattr(account_sync, "unsynced", broken)
     press(out.top, "Log out")
-    assert "could not be removed: broken" in text_of(out.top)
+    assert "could not be removed: broken" in (text_of(out.top) + " ".join(error_boxes))
     assert accounts.account_exists("alice") and not out.account.closed
 
 

@@ -134,7 +134,7 @@ def only_here_line(one) -> str:
         f"{count} entr{'y' if count == 1 else 'ies'}"
     if one.why == account_sync.UNKNOWN:
         said = "could not be compared, so there may be changes in it"
-    elif one.why == account_sync.CHANGED:
+    elif one.why in (account_sync.CHANGED, account_sync.READ_ONLY):
         said = (entries + " changed here") if count else "changed here"
     else:
         said = ("not on the server any more" if one.why == account_sync.GONE

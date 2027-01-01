@@ -291,7 +291,7 @@ def test_a_wrong_password_or_cancel_keeps_the_secret_masked(app, frame_modal,
     assert form.totp.cget("show") == "•" and form.totp_show.cget("text") == "Show"
 
 
-def test_a_wrong_password_is_refused_by_the_prompt_itself(app):
+def test_a_wrong_password_is_refused_by_the_prompt_itself(app, error_boxes):
     """The prompt's own check (build_master_password, the window the 2FA
     code's Show uses): a wrong password is refused and the field emptied;
     only the right one says yes. Windows Hello plays no part in it."""
@@ -306,7 +306,7 @@ def test_a_wrong_password_is_refused_by_the_prompt_itself(app):
     parts.password.insert(0, "not the password")
     parts.ok.invoke()
     assert outcome == [] and parts.password.get() == ""
-    assert parts.error.cget("text") == "Incorrect master password."
+    assert error_boxes == ["Incorrect master password."]
     parts.password.insert(0, app.master_password)
     parts.ok.invoke()
     assert outcome == [True]
